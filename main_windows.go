@@ -1,0 +1,1093 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+var gdi = syscall.NewLazyDLL("gdi32.dll")
+var comdlg = syscall.NewLazyDLL("comdlg32.dll")
+var win, font, actionFont, headerButtonFont, windowBrush, panelBrush, journalBrush, appIcon, smallAppIcon uintptr
+var controls = map[int]uintptr{}
+var mainMutedLabels map[uintptr]bool
+var interactive []int
+var state State
+var active *coreRun
+var busy bool
+var locked bool
+var exitRequested bool
+var results = make(chan taskResult, 1)
+
+type taskResult struct {
+	msg          string
+	err          error
+	run          *coreRun
+	stopped      bool
+	close        bool
+	newState     *State
+	startup      *bool
+	selectPath   string
+	programPaths programRulePaths
+}
+
+const (
+	idLink     = 101
+	idProfiles = 102
+	idRules    = 103
+	idStatus   = 105
+	idLog      = 106
+	idAdd      = 201
+	idRemove   = 202
+	idBrowse   = 203
+	idDelRule  = 205
+	idTest     = 206
+	idStart    = 208
+	idStop     = 209
+	idHelp     = 212
+	idSwitch   = 213
+	idSpeed    = 214
+	idImport   = 215
+	idExport   = 216
+	idRunning  = 217
+	idCheckAll = 223
+	wmResult   = 0x8001
+)
+
+type wndClass struct {
+	Size, Style                        uint32
+	WndProc                            uintptr
+	ClsExtra, WndExtra                 int32
+	Instance, Icon, Cursor, Background uintptr
+	MenuName, ClassName                *uint16
+	SmallIcon                          uintptr
+}
+type point struct{ X, Y int32 }
+type windowRect struct{ left, top, right, bottom int32 }
+type drawItem struct {
+	controlType, id, item, action, state uint32
+	window, dc                           uintptr
+	rect                                 windowRect
+	data                                 uintptr
+}
+type msg struct {
+	Hwnd           uintptr
+	Message        uint32
+	WParam, LParam uintptr
+	Time           uint32
+	Pt             point
+	Private        uint32
+}
+
+//go:uintptrescapes
+func call(n string, a ...uintptr) uintptr { r, _, _ := user.NewProc(n).Call(a...); return r }
+func message(text string, flags uintptr) uintptr {
+	return call("MessageBoxW", win, uintptr(unsafe.Pointer(utf(text))), uintptr(unsafe.Pointer(utf("XProxy "+appVersion))), flags)
+}
+func textOf(h uintptr) string {
+	n := call("GetWindowTextLengthW", h)
+	if n > 65536 {
+		n = 65536
+	}
+	b := make([]uint16, n+1)
+	call("GetWindowTextW", h, uintptr(unsafe.Pointer(&b[0])), n+1)
+	return syscall.UTF16ToString(b)
+}
+func setText(h uintptr, s string) { call("SetWindowTextW", h, uintptr(unsafe.Pointer(utf(s)))) }
+
+//go:uintptrescapes
+func send(h, m, w, l uintptr) uintptr { return call("SendMessageW", h, m, w, l) }
+func ctrl(class, s string, style, ex uintptr, x, y, w, h, id int) uintptr {
+	v := call("CreateWindowExW", ex, uintptr(unsafe.Pointer(utf(class))), uintptr(unsafe.Pointer(utf(s))), 0x50000000|style, uintptr(scaleMain(x)), uintptr(scaleMain(y)), uintptr(scaleMain(w)), uintptr(scaleMain(h)), win, uintptr(id), 0, 0)
+	if v == 0 {
+		panic("CreateWindowExW failed: " + class)
+	}
+	send(v, 0x30, font, 1)
+	styleNativeControl(v, class)
+	if id != 0 {
+		controls[id] = v
+	}
+	if mainLayoutCollecting {
+		mainLayoutItems = append(mainLayoutItems, mainLayoutItem{v, id, x, y, w, h})
+	}
+	return v
+}
+func label(s string, x, y, w, h int) { ctrl("STATIC", s, 0, 0, x, y, w, h, 0) }
+func button(s string, x, y, w, h, id int) {
+	hwnd := ctrl("BUTTON", s, 0x1000b, 0, x, y, w, h, id)
+	send(hwnd, 0x30, actionFont, 1)
+	interactive = append(interactive, id)
+}
+func makeUI() {
+	mainLayoutItems = nil
+	mainLayoutWidth, mainLayoutHeight, mainColumnExtra = 0, 0, 0
+	mainLayoutCollecting = true
+	programSearchOpen = false
+	initMainFonts()
+	mainMutedLabels = make(map[uintptr]bool)
+	mainSurfaceLabels = make(map[uintptr]bool)
+	mainSiteLabels = make(map[uintptr]bool)
+	if mainSiteBrush == 0 {
+		mainSiteBrush, _, _ = gdi.NewProc("CreateSolidBrush").Call(siteCardColor)
+	}
+	small, section := mainFonts[2], mainFonts[3]
+	surfaceLabel := func(s string, x, y, w, h int, f uintptr, muted, site bool) uintptr {
+		a := ctrl("STATIC", s, 0x4000, 0, x, y, w, h, 0)
+		send(a, 0x30, f, 1)
+		mainSurfaceLabels[a] = true
+		if muted {
+			mainMutedLabels[a] = true
+		}
+		if site {
+			mainSiteLabels[a] = true
+		}
+		return a
+	}
+	headerIcon := ctrl("STATIC", "", 0x03|0x200, 0, 44, 40, 38, 38, 0)
+	mainLogo = headerIcon
+	mainSurfaceLabels[headerIcon] = true
+	resizeDashboardLogo()
+	surfaceLabel("XProxy", 95, 28, 230, 38, mainFonts[4], false, false)
+	statusHandle := ctrl("STATIC", "", 0x4000, 0, 96, 66, 536, 22, idStatus)
+	mainSurfaceLabels[statusHandle] = true
+	button("Настройки", 647, 41, 113, 36, idSettings)
+	button("Подключить", 773, 38, 137, 42, idStart)
+	button("Отключить", 773, 38, 137, 42, idStop)
+	setMainButtonVisible(controls[idStop], false)
+
+	surfaceLabel("Серверы", serverTitleX, 136, 208, 27, section, false, false)
+	button("Добавить сервер", 263, 130, 149, 35, idAdd)
+	profiles := ctrl("LISTBOX", "", 0x00210151, 0, serverListX, serverListY, serverListWidth, serverListHeight, idProfiles)
+	send(profiles, 0x1a0, 0, uintptr(scaleMain(dashboardServerRowHeight)))
+	button("Выбрать", 44, 482, 152, 36, idSwitch)
+	button("Удалить", 204, 482, 83, 36, idRemove)
+	button("Проверки", 297, 482, 115, 36, idServerCheckMenu)
+
+	surfaceLabel("Правила", dashboardRuleBody, 136, 179, 27, section, false, false)
+	button("Из файла…", 643, 130, 103, 35, idBrowse)
+	button("Из запущенных…", 755, 130, 155, 35, idRunning)
+	programCount = surfaceLabel("Исполняемый файл", dashboardRuleBody, 177, 152, 21, small, true, false)
+	mainRuleLabel = surfaceLabel("Путь", dashboardRuleBody+programPathColumn, 177, 115, 21, small, true, false)
+	ctrl("EDIT", "", 0x10080, 0x200, 468, 170, 442, 28, idProgramSearch)
+	setupProgramSearch()
+	call("ShowWindow", controls[idProgramSearch], 0)
+	programs := ctrl("LISTBOX", "", 0x00210151, 0, programTableX, 201, 910-programTableX, 207, idRules)
+	send(programs, 0x1a0, 0, uintptr(scaleMain(dashboardProgramRowHeight)))
+	button("Удалить правило", 468, 416, 158, 35, idDelRule)
+
+	surfaceLabel("Правила сайтов", 482, 474, 245, 21, actionFont, false, true)
+	siteCardState = surfaceLabel("", 635, 474, 142, 20, small, true, true)
+	sitesOverview = surfaceLabel("", 482, 505, 414, 22, small, true, true)
+	button("Настроить…", 784, 473, 112, 31, idSitesInMain)
+	surfaceLabel("Журнал", journalTextX, 577, 540, 22, section, false, false)
+	createJournal()
+	mainLayoutCollecting = false
+	layoutMainWindow(win)
+}
+
+func uiFont(size, weight uintptr) uintptr {
+	h, _, _ := gdi.NewProc("CreateFontW").Call(^size+1, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(utf("Segoe UI"))))
+	return h
+}
+func drawAction(d *drawItem) {
+	drawButtonBuffered(d, func(d *drawItem) {
+		label := textOf(d.window)
+		colors := actionColors(d.id, d.state, d.id == idStop && d.window == controls[idStop], d.window == controls[idAdd] || d.window == controls[idSettings])
+		s := func(px int) int32 { return int32(scaleMain(px)) }
+		buttonFrame(d, colors, s)
+		gdi.NewProc("SetTextColor").Call(d.dc, colors.text)
+		gdi.NewProc("SetBkMode").Call(d.dc, 1)
+		buttonFont := actionFont
+		if d.window != 0 && (d.window == controls[idStart] || d.window == controls[idStop]) && mainFonts[5] != 0 {
+			buttonFont = mainFonts[5]
+		}
+		old, _, _ := gdi.NewProc("SelectObject").Call(d.dc, buttonFont)
+		defer gdi.NewProc("SelectObject").Call(d.dc, old)
+		r := d.rect
+		r.left, r.right = r.left+s(7), r.right-s(7)
+		call("DrawTextW", d.dc, uintptr(unsafe.Pointer(utf(label))), ^uintptr(0), uintptr(unsafe.Pointer(&r)), 0x8825)
+	})
+}
+func sel(id int) int { return int(int32(send(controls[id], 0x188, 0, 0))) }
+func fill(id int, rows []string, index int) {
+	h := controls[id]
+	send(h, 0x184, 0, 0)
+	for _, v := range rows {
+		send(h, 0x180, 0, uintptr(unsafe.Pointer(utf(v))))
+	}
+	if index >= 0 && index < len(rows) {
+		send(h, 0x186, uintptr(index), 0)
+	}
+}
+func refresh() {
+	i := sel(idProfiles)
+	keep := previousVisibleRulePath()
+	if active == nil || !active.alive() {
+		displayedRulePaths = resolveProgramRules(state.Rules, windowsProgramRuleResolver())
+	}
+	if i < 0 && len(state.Profiles) > 0 {
+		i = 0
+		for index, profile := range state.Profiles {
+			if profile.ID == globalServer(state) {
+				i = index
+				break
+			}
+		}
+	}
+	a := []string{}
+	selectedID := globalServer(state)
+	for _, p := range state.Profiles {
+		row := fmt.Sprintf("%s    |    %s    |    %s:%d", p.Name, p.Kind, p.Host, p.Port)
+		if p.ID == selectedID {
+			row = "Выбранный сервер: " + row // Native list accessibility text only; drawing uses the accent fill.
+		}
+		a = append(a, row)
+	}
+	fill(idProfiles, a, i)
+	invalidateServerTableHeader()
+	rebuildProgramList(keep, true)
+	status()
+}
+func hasJournal() bool {
+	_, e := os.Stat(journalPath())
+	return !os.IsNotExist(e) || hasBrowserProxyJournal()
+}
+func status() {
+	s := "Нет активного подключения"
+	if locked {
+		s = "Ошибка чтения профилей — операции заблокированы"
+	} else if active != nil {
+		if active.alive() {
+			if componentWarning != "" {
+				s = componentWarning + " · фильтрация прервана"
+			} else {
+				s = "Подключено"
+			}
+		} else {
+			s = "Xray остановился. Нажмите «Отключить»"
+		}
+	} else if hasJournal() {
+		s = "Прежний сеанс требует восстановления"
+	}
+	if busy {
+		s = "Выполняется операция…"
+	}
+	if h := controls[idStatus]; textOf(h) != s {
+		setText(h, s)
+	}
+	updateSiteCard()
+	setMainButtonVisible(controls[idStart], active == nil && !hasJournal())
+	setMainButtonVisible(controls[idStop], active != nil || hasJournal())
+	profile, rule := sel(idProfiles), selectedRuleIndex()
+	hasSelection := profile >= 0 && profile < len(state.Profiles)
+	hasRule := rule >= 0 && rule < len(state.Rules)
+	canSwitch := hasSelection && globalServer(state) != state.Profiles[profile].ID
+	for _, i := range interactive {
+		enable := !busy && !locked
+		if i == idHelp || i == idSettings {
+			enable = true
+		}
+		if i == idStop {
+			enable = !busy && (active != nil || hasJournal())
+		}
+		switch i {
+		case idTCP, idTest, idSpeed, idCheckAll, idServerCheckMenu:
+			enable = enable && len(state.Profiles) > 0
+		case idRemove:
+			enable = enable && hasSelection
+		case idDelRule:
+			enable = enable && hasRule
+		case idBrowse, idRunning:
+			enable = enable && hasSelection && !(active != nil && active.sitePort != 0 && len(state.Rules) == 0)
+		case idSwitch:
+			enable = enable && canSwitch
+		}
+		if i != idStop && i != idHelp && i != idSettings && i != idServerCheckMenu && i != idTCP && i != idTest && i != idSpeed && i != idCheckAll && i != idSitesInMain && (active != nil || hasJournal()) {
+			enable = enable && (i == idSwitch || i == idAdd || i == idExport || i == idBrowse || i == idRunning || i == idDelRule)
+			enable = enable && !busy && !locked && active != nil && active.alive()
+		}
+		if i == idStart {
+			enable = enable && state.hasRoutes() && globalServer(state) != ""
+		}
+		var e uintptr
+		if enable {
+			e = 1
+		}
+		call("EnableWindow", controls[i], e)
+	}
+}
+func task(f func() taskResult) {
+	if busy {
+		return
+	}
+	busy = true
+	status()
+	go func() { r := f(); results <- r; call("PostMessageW", win, wmResult, 0, 0) }()
+}
+func save(s State) bool {
+	if e := saveState(s); e != nil {
+		message("Не удалось сохранить профили: "+e.Error(), 0x10)
+		return false
+	}
+	state = s
+	refresh()
+	return true
+}
+func chosen() (Profile, bool) {
+	i := sel(idProfiles)
+	if i < 0 || i >= len(state.Profiles) {
+		message("Выберите сервер в списке.", 0x30)
+		return Profile{}, false
+	}
+	return state.Profiles[i], true
+}
+func confirm(s string) bool { return message(s, 0x24) == 6 }
+func cloneState() State {
+	next := state
+	next.Profiles = append([]Profile(nil), state.Profiles...)
+	next.Rules = append([]Rule(nil), state.Rules...)
+	next.Subscriptions = append([]Subscription(nil), state.Subscriptions...)
+	next.Sites.Categories = append([]string(nil), state.Sites.Categories...)
+	next.Sites.Domains = append([]string(nil), state.Sites.Domains...)
+	next.Sites.IPGroups = append([]string(nil), state.Sites.IPGroups...)
+	return next
+}
+func installedRulePath(path string) bool {
+	if f, err := os.Stat(path); err == nil && f.Mode().IsRegular() {
+		return true
+	}
+	return false
+}
+
+type openFile struct {
+	Size                         uint32
+	Owner, Instance              uintptr
+	Filter, CustomFilter         *uint16
+	MaxCustomFilter, FilterIndex uint32
+	File                         *uint16
+	MaxFile                      uint32
+	FileTitle                    *uint16
+	MaxFileTitle                 uint32
+	InitialDir, Title            *uint16
+	Flags                        uint32
+	FileOffset, FileExtension    uint16
+	DefExt                       *uint16
+	CustData, Hook               uintptr
+	Template                     *uint16
+	Reserved                     uintptr
+	Reserved2, FlagsEx           uint32
+}
+
+func browse() string {
+	f := make([]uint16, 32768)
+	filter := []uint16{'E', 'X', 'E', ' ', '(', '*', '.', 'e', 'x', 'e', ')', 0, '*', '.', 'e', 'x', 'e', 0, 0}
+	o := openFile{Owner: win, Filter: &filter[0], File: &f[0], MaxFile: uint32(len(f)), Title: utf("Выберите исполняемый файл программы"), Flags: 0x1000 | 0x800 | 0x8 | 0x80000}
+	o.Size = uint32(unsafe.Sizeof(o))
+	r, _, _ := comdlg.NewProc("GetOpenFileNameW").Call(uintptr(unsafe.Pointer(&o)))
+	if r == 0 {
+		return ""
+	}
+	return syscall.UTF16ToString(f)
+}
+func finishStop(closeApp bool) {
+	r := active
+	task(func() taskResult {
+		e := recoverSession()
+		if e != nil {
+			return taskResult{err: e}
+		}
+		if r != nil {
+			r.stop()
+		}
+		cleanupRuntime()
+		return taskResult{msg: "Фильтр остановлен; исходная конфигурация восстановлена", stopped: true, close: closeApp}
+	})
+}
+func exitApp() {
+	if busy {
+		exitRequested = true
+		return
+	}
+	exitRequested = false
+	if active != nil || hasJournal() {
+		finishStop(true)
+		return
+	}
+	call("DestroyWindow", win)
+}
+func changeServer() {
+	p, ok := chosen()
+	if !ok || globalServer(state) == p.ID {
+		return
+	}
+	applyRuleState(withGlobalServer(cloneState(), p.ID), "Сервер для всех программ: "+p.Name, "")
+}
+func selectRule(path string) {
+	if path == "" {
+		return
+	}
+	for i, r := range displayedPrograms {
+		if strings.EqualFold(r.rulePath, path) || strings.EqualFold(r.path, path) {
+			send(controls[idRules], 0x186, uintptr(i), 0)
+			return
+		}
+	}
+	if h := controls[idProgramSearch]; h != 0 && textOf(h) != "" {
+		setText(h, "")
+		rebuildProgramList(path, true)
+	}
+}
+
+func applyRuleState(next State, msg, path string) {
+	if active == nil {
+		if !hasJournal() && save(next) {
+			selectRule(path)
+			status()
+			log(msg)
+		}
+		return
+	}
+	if !active.alive() {
+		return
+	}
+	previous := cloneState()
+	current := active
+	log("Применяем правила программ…")
+	task(func() taskResult {
+		if err := recoverSession(); err != nil {
+			return taskResult{err: err}
+		}
+		current.stop()
+		if err := saveState(next); err != nil {
+			r := startConnections(previous, true)
+			r.stopped = true
+			if r.err != nil {
+				err = fmt.Errorf("%v; прежний сеанс тоже не запустился: %v", err, r.err)
+			}
+			r.err = fmt.Errorf("Не удалось сохранить правила: %w", err)
+			return r
+		}
+		if !next.hasRoutes() {
+			return taskResult{stopped: true, newState: &next, msg: msg + " · фильтр остановлен"}
+		}
+		r := startConnections(next, true)
+		r.stopped = true
+		r.newState = &next
+		r.selectPath = path
+		if r.err != nil {
+			r.err = fmt.Errorf("Правила сохранены, но переподключение не удалось: %w", r.err)
+		} else {
+			r.msg = msg + " · фильтр переподключён"
+		}
+		return r
+	})
+}
+func handle(id int) {
+	if busy && id != idSettings && id != idHelp {
+		return
+	}
+	if locked && id != idHelp && id != idStop && id != idSettings {
+		return
+	}
+	if active != nil || hasJournal() {
+		switch id {
+		case idStop, idServerCheckMenu, idTCP, idTest, idSpeed, idCheckAll, idHelp, idSwitch, idAdd, idExport, idSettings, idBrowse, idRunning, idDelRule, idSitesInMain:
+		default:
+			return
+		}
+	}
+	switch id {
+	case idAdd:
+		openAddServer()
+	case idSitesInMain:
+		openSiteRules()
+	case idRemove:
+		p, ok := chosen()
+		if !ok {
+			return
+		}
+		if !confirm("Удалить профиль и все его правила?") {
+			return
+		}
+		s := cloneState()
+		s.Profiles = s.Profiles[:0]
+		for _, v := range state.Profiles {
+			if v.ID != p.ID {
+				s.Profiles = append(s.Profiles, v)
+			}
+		}
+		if globalServer(state) == p.ID {
+			replacement := ""
+			if len(s.Profiles) != 0 {
+				replacement = s.Profiles[0].ID
+			}
+			s = withGlobalServer(s, replacement)
+		}
+		if save(s) {
+			log("Профиль удалён")
+		}
+	case idBrowse, idRunning:
+		if active != nil && active.sitePort != 0 && len(state.Rules) == 0 {
+			return
+		}
+		profile, ok := chosen()
+		if !ok {
+			return
+		}
+		pick := browse
+		if id == idRunning {
+			pick = chooseRunningExe
+		}
+		path := pick()
+		if path == "" {
+			return
+		}
+		path = filepath.Clean(path)
+		if !validExe(path) || strings.EqualFold(path, ownExe) {
+			message("Выберите обычный локальный EXE-файл. Системные и сетевые процессы запрещены.", 0x30)
+			return
+		}
+		fi, e := os.Stat(path)
+		if e != nil || fi.IsDir() {
+			message("EXE-файл не найден.", 0x30)
+			return
+		}
+		s := cloneState()
+		found := false
+
+		resolved := resolveProgramRules(s.Rules, windowsProgramRuleResolver())
+		selected := selectedRuleIndex()
+		for i, r := range s.Rules {
+			if strings.EqualFold(r.Path, path) || strings.EqualFold(resolved.lookup(r.Path).path, path) {
+				s.Rules[i].ProfileID = profile.ID
+				found = true
+				break
+			}
+		}
+		// A manually selected EXE can repair the selected missing rule. Don't
+		// replace a now-resolvable rule when adding another application.
+		if !found && selected >= 0 {
+			r := s.Rules[selected]
+			known := resolved.lookup(r.Path)
+			if r.ProfileID == profile.ID && known.path == "" && strings.EqualFold(filepath.Base(r.Path), filepath.Base(path)) {
+				s.Rules[selected] = Rule{path, profile.ID}
+				found = true
+			}
+		}
+		if !found {
+			s.Rules = append(s.Rules, Rule{path, profile.ID})
+		}
+		s = withGlobalServer(s, profile.ID)
+		if slices.Equal(s.Rules, state.Rules) {
+			if active == nil {
+				displayedRulePaths = resolved
+				rebuildProgramList(previousVisibleRulePath(), true)
+			}
+			selectRule(path)
+			status()
+			return
+		}
+		applyRuleState(s, "Добавлена программа: "+filepath.Base(path)+" → "+profile.Name, path)
+	case idDelRule:
+		i := selectedRuleIndex()
+		if i < 0 || i >= len(state.Rules) {
+			message("Выберите правило.", 0x30)
+			return
+		}
+		s := cloneState()
+		name := filepath.Base(s.Rules[i].Path)
+		s.Rules = append(s.Rules[:i], s.Rules[i+1:]...)
+		applyRuleState(s, "Удалена программа: "+name, "")
+	case idTCP, idTest, idSpeed, idCheckAll, idServerCheckMenu:
+		if id == idServerCheckMenu {
+			openServerCheckMenu()
+		} else {
+			probeServers(id)
+		}
+	case idSwitch:
+		changeServer()
+	case idImport, idExport:
+		transferSettings(id == idExport)
+	case idSettings:
+		settingsMenu()
+	case idHelp:
+		message("Добавьте ссылки, выберите сервер и добавьте EXE из файла или запущенных программ. Поиск по списку: Ctrl+F; закрыть и сбросить: Esc. Чтобы поменять сервер для всего списка, выберите его и нажмите «Выбрать». При добавлении или удалении программы XProxy сам переподключает фильтр.\n\nПункты TCP-пинг, HTTPS-пинг и «Скорость загрузки» в меню «Проверки» проверяют все серверы по очереди. «Проверить всё» запускает все проверки. Замер загрузки использует до 100 МБ на сервер. Журнал показывает адреса запросов и ошибки соединения. Импорт и экспорт переносят подключения и программы в защищённом паролем файле.\n\nПри первом подключении XProxy подготовит Xray и сетевой фильтр. Нужные пакеты, которых нет в сборке, скачиваются с сайтов издателей с проверкой SHA-256. Для этой загрузки нужен интернет.\n\nSOCKS5: socks5://user:password@host:1080#Name\n\nПеред подключением закройте другие программы перехвата трафика. DNS и ICMP могут идти напрямую. Kill Switch отсутствует.\n\nЕсли правила сайтов работают в Edge, но не в Chrome, проверьте расширения, которые задают собственный прокси (например, SmartProxy). Они могут переопределять параметры Windows.", 0x40)
+	case idStart:
+		if len(state.Rules) == 0 && state.Sites.Enabled {
+			s := cloneState()
+			task(func() taskResult { return startConnections(s, false) })
+			return
+		}
+		components, err := readFilterCheck()
+		if err != nil {
+			message(err.Error(), 0x10)
+			return
+		}
+		disabled := components.disabledNames()
+		if len(disabled) != 0 && !confirm("Отключены компоненты: "+strings.Join(disabled, ", ")+". Включить их для подключения XProxy?") {
+			return
+		}
+		if !components.filterPresent || !components.driverPresent {
+			prompt := "XProxy настроит сетевой фильтр. Если необходимых пакетов, драйвера или системных библиотек нет, XProxy загрузит их с сайтов издателей. Продолжить?"
+			if len(embeddedPrerequisite(true)) != 0 {
+				prompt = "XProxy настроит встроенный сетевой фильтр и при необходимости установит драйвер и системные библиотеки из EXE. Продолжить?"
+			}
+			if !confirm(prompt) {
+				return
+			}
+		}
+		s := cloneState()
+		task(func() taskResult {
+			if len(disabled) != 0 {
+				if err := repairDisabledComponents(); err != nil {
+					return taskResult{err: err}
+				}
+			}
+			return startConnections(s, components.filterPresent)
+		})
+	case idStop:
+		finishStop(false)
+	}
+}
+func startConnectionsCore(s State, installed bool) (result taskResult) {
+	incident := newDiagIncident()
+	failure := func(kind diagKind) { recordDiagnostic(kind, diagUnknown, diagNoTransport, incident) }
+	s = withGlobalServer(s, globalServer(s))
+	if !s.hasRoutes() {
+		return taskResult{err: fmt.Errorf("Нет правил программ или сайтов")}
+	}
+	if s.SelectedProfileID == "" {
+		return taskResult{err: fmt.Errorf("Сначала выберите сервер")}
+	}
+	if len(s.Rules) == 0 {
+		r, _, e := startCoreWithDiagnostics(s, []string{s.SelectedProfileID}, incident)
+		if e != nil {
+			failure(diagXrayStartup)
+			return taskResult{err: e}
+		}
+		msg := "Правила сайтов активны. Настройте браузер на локальный HTTP-прокси вручную."
+		if r.updateFallback != "" {
+			msg = "Новый Xray " + r.updateFallback + " не прошёл запуск. Сайты подключены на встроенном ядре. Настройте браузер вручную."
+		}
+		return taskResult{run: r, msg: msg}
+	}
+	resolved := resolveProgramRules(s.Rules, windowsProgramRuleResolver())
+	defer func() { result.programPaths = resolved }()
+	var err error
+	s, err = resolved.effectiveState(s)
+	if err != nil {
+		failure(diagRuleMissing)
+		return taskResult{err: err}
+	}
+	ids := ruleProfileIDs(s.Rules)
+	if !installed {
+		if e := installFilter(); e != nil {
+			failure(diagFilterStart)
+			return taskResult{err: e}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
+	defer cancel()
+	if err := ensureFilterDriver(ctx); err != nil {
+		failure(diagDriverStart)
+		return taskResult{err: err}
+	}
+	fs, e := getService()
+	if e != nil || fs.State != "Stopped" || fs.StartMode != "Manual" {
+		failure(diagFilterStart)
+		if e != nil {
+			return taskResult{err: e}
+		}
+		return taskResult{err: fmt.Errorf("Проверьте службу ProxiFyre: текущее состояние %s, тип запуска %s. XProxy запускает остановленную службу с ручным типом запуска", fs.State, fs.StartMode)}
+	}
+	r, f, e := startCoreWithDiagnostics(s, ids, incident)
+	if e != nil {
+		failure(diagXrayStartup)
+		return taskResult{err: e}
+	}
+	if path, err := serviceConfig(fs); err == nil {
+		r.filterLog = newFilterTail(filepath.Join(filepath.Dir(path), "logs", "logfile.txt"))
+	}
+	if e = prepareFilter(f); e == nil {
+		e = serviceCommand("start", "Running")
+	}
+	if e != nil {
+		failure(diagFilterStart)
+		err2 := recoverSession()
+		if err2 != nil {
+			failure(diagRecoveryFailed)
+			return taskResult{run: r, err: fmt.Errorf("%v; восстановление не удалось: %v", e, err2)}
+		}
+		failure(diagRecoverySucceeded)
+		r.stop()
+		return taskResult{err: e}
+	}
+	if !r.alive() {
+		failure(diagXrayExit)
+		if e = recoverSession(); e != nil {
+			failure(diagRecoveryFailed)
+			return taskResult{run: r, err: e}
+		}
+		failure(diagRecoverySucceeded)
+		r.stop()
+		return taskResult{err: fmt.Errorf("Xray остановился при запуске фильтра")}
+	}
+	if r.updateFallback != "" {
+		return taskResult{run: r, msg: "Новый Xray " + r.updateFallback + " не прошёл запуск. Подключено на встроенном ядре."}
+	}
+	return taskResult{run: r, msg: "Фильтр запущен. Для уже открытых программ закройте их и запустите заново."}
+}
+
+func wnd(h, m, w, l uintptr) uintptr {
+	if handleDashboardSplit(h, m, w, l) {
+		if m == 0x20 {
+			return 1
+		} // handled WM_SETCURSOR
+		return 0
+	}
+	if m == taskbarCreated && taskbarCreated != 0 {
+		trayReady = false
+		retryTray()
+		return 0
+	}
+	switch m {
+	case wmAppUpdate:
+		showAppUpdateResult(h)
+		return 0
+	case wmComponentUpdate:
+		showComponentUpdateResult()
+		return 0
+	case wmStartupState:
+		v := <-startupStatusResults
+		if !startupStatusKnown {
+			startupOn, startupStatusKnown = v, true
+		}
+		return 0
+	case 0x2c: // WM_MEASUREITEM
+		item := (*measureItem)(unsafe.Pointer(l))
+		if item.controlType == 1 {
+			item.width, item.height = 300, 34
+
+			return 1
+		}
+	case wmRestoreXProxy:
+		showMainWindow()
+		return 0
+	case wmTray:
+		switch l & 0xffff {
+		case 0x202, 0x203, 0x400, 0x401:
+			showMainWindow()
+		case 0x205, 0x7b:
+			trayMenu()
+		}
+		return 0
+	case 0x2b: // WM_DRAWITEM
+		d := (*drawItem)(unsafe.Pointer(l))
+		if d.controlType == 1 {
+			drawMenuItem(d)
+		} else if d.id == idProfiles {
+			drawButtonBuffered(d, drawServerRow)
+		} else if d.id == idRules {
+			drawButtonBuffered(d, drawProgramRow)
+		} else {
+			drawAction(d)
+		}
+		return 1
+	case 0x24: // WM_GETMINMAXINFO
+		applyMainMinimum(h, l)
+		return 0
+	case 0x231: // WM_ENTERSIZEMOVE
+		placementMoving = true
+		call("KillTimer", h, placementTimerID)
+		return 0
+	case 0x232: // WM_EXITSIZEMOVE
+		placementMoving = false
+		observeMainPlacement(h)
+		flushMainPlacement(h)
+		return 0
+	case 0x03: // WM_MOVE
+		observeMainPlacement(h)
+		return 0
+	case 0x05: // WM_SIZE
+		if w == 1 {
+			flushMainPlacement(h)
+			if win != 0 && trayReady {
+				call("ShowWindow", win, 0)
+			}
+		} else {
+			layoutMainWindow(h)
+			observeMainPlacement(h)
+		}
+		return 0
+	case 0x14: // WM_ERASEBKGND: the buffered WM_PAINT fills the client.
+		if h == win {
+			return 1
+		}
+	case 0x0f: // WM_PAINT
+		if h == win && mainLayoutWidth != 0 {
+			paintDashboard(h)
+			return 0
+		}
+	case 0x133, 0x134, 0x138:
+		return controlColors(int(m), w, l)
+	case 0x7b: // WM_CONTEXTMENU
+		if int(w) != 0 && (w == controls[idProfiles] || w == controls[idRules]) && !busy && !locked {
+			listReorderMenu(w, l)
+			return 0
+		}
+	case 0x111:
+		notification := (w >> 16) & 0xffff
+		if int(w&0xffff) == idProgramSearch && notification == 0x300 { // EN_CHANGE
+			rebuildProgramList(previousVisibleRulePath(), false)
+			status()
+		} else if notification == 0 {
+			handle(int(w & 0xffff))
+		} else if notification == 1 && (int(w&0xffff) == idRules || int(w&0xffff) == idProfiles) {
+			status()
+		}
+		return 0
+	case wmProbe:
+		updateProbe(<-probeResults)
+		return 0
+	case wmResult:
+		r := <-results
+		busy = false
+		if r.stopped {
+			active = nil
+		}
+		if r.run != nil {
+			active = r.run
+		}
+		if r.programPaths != nil {
+			displayedRulePaths = r.programPaths
+		}
+		if r.newState != nil {
+			state = *r.newState
+			refresh()
+			selectRule(r.selectPath)
+		} else if r.programPaths != nil {
+			rebuildProgramList(previousVisibleRulePath(), true)
+		}
+		if r.startup != nil {
+			startupOn, startupStatusKnown = *r.startup, true
+		}
+		if r.err != nil {
+			journalLine("Ошибка: "+r.err.Error(), true)
+			message(r.err.Error(), 0x10)
+		} else if r.msg != "" {
+			log(r.msg)
+		}
+		status()
+		if r.close && r.err == nil {
+			call("DestroyWindow", h)
+		} else if exitRequested {
+			exitApp()
+		}
+		return 0
+	case 0x113:
+		if w == placementTimerID {
+			flushMainPlacement(h)
+			return 0
+		}
+		retryTray()
+		pollActivity(active)
+		recoverLostBrowserProxy()
+		watchFilter()
+		if !busy {
+			status()
+		}
+		return 0
+	case 0x16: // WM_ENDSESSION
+		if w != 0 {
+			browserProxyEndSession()
+		} // The journal remains if Windows prevents restoration.
+		return 0
+	case 0x10:
+		endDashboardSplit(h, true)
+		_ = flushDashboardPanels()
+		observeMainPlacement(h)
+		flushMainPlacement(h)
+		retryTray()
+		if trayReady {
+			call("ShowWindow", h, 0)
+		} else {
+			call("ShowWindow", h, 6)
+		}
+		return 0
+	case 2:
+		endDashboardSplit(h, true)
+		_ = flushDashboardPanels()
+		flushMainPlacement(h)
+		if trayReady {
+			trayCommand(2)
+		}
+		call("PostQuitMessage", 0)
+		return 0
+	}
+	return call("DefWindowProcW", h, m, w, l)
+}
+func main() {
+	runtime.LockOSThread()
+	enableMainDPI()
+	ownExe, _ = os.Executable()
+	if len(os.Args) > 1 && os.Args[1] == appUpdateMode {
+		if err := runAppUpdateInstaller(os.Args[2:]); err != nil {
+			message("Обновление XProxy: "+err.Error(), 0x10)
+		}
+		return
+	}
+	updateReady := appUpdateRestartHandle(os.Args[1:])
+	startup := len(os.Args) > 1 && os.Args[1] == "--startup"
+	if !admin() {
+		args := ""
+		if startup {
+			args = "--startup"
+		}
+		if e := shellOpen("runas", ownExe, args); e != nil {
+			message("Для фильтрации нужны права администратора. "+e.Error(), 0x10)
+		}
+		return
+	}
+	if startup && forwardAppUpdateStartup() {
+		return
+	}
+	mu, e := mutex()
+	if e != nil {
+		other := call("FindWindowW", uintptr(unsafe.Pointer(utf(mainWindowClass))), 0)
+		if other != 0 && call("PostMessageW", other, wmRestoreXProxy, 0, 0) != 0 {
+			return
+		}
+		message(e.Error(), 0x30)
+		return
+	}
+	defer kernel.NewProc("CloseHandle").Call(mu)
+	defer appDiagnostics.flush()
+	defer restoreBrowserProxy()
+	browserRestoreError := restoreBrowserProxy()
+	instance := moduleHandle()
+	name := utf(mainWindowClass)
+	windowBrush, _, _ = gdi.NewProc("CreateSolidBrush").Call(backgroundColor)
+	panelBrush, _, _ = gdi.NewProc("CreateSolidBrush").Call(panelColor)
+	journalBrush, _, _ = gdi.NewProc("CreateSolidBrush").Call(journalBackground)
+	appIcon = call("LoadImageW", instance, 1, 1, 0, 0, 0x40)
+	smallAppIcon = call("LoadImageW", instance, 1, 1, 16, 16, 0)
+	wc := wndClass{Style: 3 | 0x8, WndProc: syscall.NewCallback(wnd), Instance: instance, Cursor: call("LoadCursorW", 0, 32512), Icon: appIcon, SmallIcon: smallAppIcon, Background: windowBrush, ClassName: name}
+	wc.Size = uint32(unsafe.Sizeof(wc))
+	if call("RegisterClassExW", uintptr(unsafe.Pointer(&wc))) == 0 {
+		message("Не удалось зарегистрировать окно", 0x10)
+		return
+	}
+	initDashboardPanels()
+	x, y, width, height := mainWindowBounds()
+	win = call("CreateWindowExW", 0, uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(utf("XProxy "+appVersion+" · Windows x64"))), mainWindowStyle, uintptr(x), uintptr(y), uintptr(width), uintptr(height), 0, 0, instance, 0)
+	if win == 0 {
+		message("Не удалось создать окно", 0x10)
+		return
+	}
+	applyDarkTitle(win)
+	send(win, 0x80, 1, appIcon)
+	send(win, 0x80, 0, smallAppIcon)
+	makeUI()
+	placementReady = true
+	firstMainShow = true
+	if err := initProtected(); err != nil {
+		locked = true
+		message("Не удалось защитить рабочую папку. Операции заблокированы: "+err.Error(), 0x10)
+	}
+	state, e = loadState()
+	if e != nil {
+		locked = true
+		message("Не удалось открыть сохранённые профили. Файл не перезаписывается.\n"+e.Error(), 0x10)
+	}
+	state = withGlobalServer(state, globalServer(state))
+	refresh()
+	if e := readPreferences(); e != nil {
+		log("Не удалось прочитать параметры запуска: " + e.Error())
+	}
+	if !locked && !startup && updateReady == 0 {
+		if err := refreshStartupCopy(); err != nil {
+			log("Не удалось обновить копию для автозапуска: " + err.Error())
+		}
+	}
+	prepareTray()
+	startComponentUpdateCheck(false)
+	startAppUpdateCheck(false)
+	go queryStartupStatus()
+	if startup && prefs.StartInTray && !locked {
+		if !trayReady {
+			trayStartupDeadline = time.Now().Add(8 * time.Second)
+		}
+	} else {
+		showRememberedMainWindow(win)
+		call("UpdateWindow", win)
+	}
+	call("SetTimer", win, 1, 1000, 0)
+
+	log("Готово к настройке.")
+	if browserRestoreError != nil {
+		journalLine("Ошибка восстановления прокси Windows: "+browserRestoreError.Error(), true)
+	}
+	checkComponentsInJournal()
+	if !locked {
+		saved := cloneState()
+		auto := startup && prefs.AutoConnect && saved.hasRoutes() && globalServer(saved) != ""
+		if hasJournal() || auto {
+			task(func() taskResult {
+				if err := recoverSession(); err != nil {
+					return taskResult{err: fmt.Errorf("Не удалось восстановить прежний сеанс: %w", err)}
+				}
+				cleanupRuntime()
+				if auto {
+					if len(saved.Rules) == 0 {
+						return startConnections(saved, false)
+					}
+					c, err := readFilterCheck()
+					if err != nil {
+						return taskResult{err: err}
+					}
+					if !c.filterPresent || !c.driverPresent {
+						return taskResult{err: fmt.Errorf("Для автоподключения сначала настройте сетевой фильтр кнопкой «Подключить»")}
+					}
+					return startConnections(saved, true)
+				}
+				return taskResult{msg: "Прежний сеанс восстановлен автоматически"}
+			})
+		} else {
+			cleanupRuntime()
+		}
+	}
+	if updateReady != 0 {
+		if !locked {
+			signalAppUpdateReady(updateReady)
+			log("Обновление XProxy установлено: " + appVersion)
+			if err := refreshStartupCopy(); err != nil {
+				log("Не удалось обновить копию для автозапуска: " + err.Error())
+			}
+		} else {
+			syscall.CloseHandle(updateReady)
+		}
+	}
+	var m msg
+	for {
+		r := int32(call("GetMessageW", uintptr(unsafe.Pointer(&m)), 0, 0, 0))
+		if r <= 0 {
+			break
+		}
+		if dashboardShortcut(m, call("GetKeyState", 0x11)&0x8000 != 0) {
+			continue
+		}
+		if call("IsDialogMessageW", win, uintptr(unsafe.Pointer(&m))) == 0 {
+			call("TranslateMessage", uintptr(unsafe.Pointer(&m)))
+			call("DispatchMessageW", uintptr(unsafe.Pointer(&m)))
+		}
+	}
+}

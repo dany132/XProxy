@@ -1,0 +1,178 @@
+package main
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+const vless = "vless://11111111-2222-4333-8444-555555555555@example.org:443?encryption=none&"
+
+func TestRealityVision(t *testing.T) {
+	p, e := parseProfile(vless + "type=tcp&security=reality&sni=example.com&fp=chrome&pbk=examplekey&sid=0123&flow=xtls-rprx-vision#Vision")
+	if e != nil {
+		t.Fatal(e)
+	}
+	s := p.Outbound["streamSettings"].(obj)
+	r := s["realitySettings"].(obj)
+	if r["password"] != "examplekey" || r["serverName"] != "example.com" || s["network"] != "tcp" || p.Name != "Vision" {
+		t.Fatal(s)
+	}
+	if p.Outbound["settings"].(obj)["vnext"].([]obj)[0]["users"].([]obj)[0]["flow"] != "xtls-rprx-vision" {
+		t.Fatal("flow")
+	}
+}
+func TestXHTTPReality(t *testing.T) {
+	p, e := parseProfile(vless + "type=xhttp&security=reality&pbk=abc&sni=example.com&path=%2Fa&host=example.com&mode=packet-up&extra=%7B%22noGRPCHeader%22%3Atrue%7D#XHTTP")
+	if e != nil {
+		t.Fatal(e)
+	}
+	s := p.Outbound["streamSettings"].(obj)
+	x := s["xhttpSettings"].(obj)
+	if x["path"] != "/a" || x["mode"] != "packet-up" || x["extra"].(obj)["noGRPCHeader"] != true {
+		t.Fatal(x)
+	}
+}
+func TestXHTTPTLS(t *testing.T) {
+	p, e := parseProfile(vless + "type=xhttp&security=tls&sni=example.com&alpn=h2%2Chttp%2F1.1&path=%2Ftest")
+	if e != nil {
+		t.Fatal(e)
+	}
+	s := p.Outbound["streamSettings"].(obj)
+	if s["tlsSettings"].(obj)["allowInsecure"] != false {
+		t.Fatal(s)
+	}
+}
+func TestXHTTPRealityPanelLink(t *testing.T) {
+	const link = vless + "type=xhttp&security=reality&pbk=abc&sni=example.com&mode=auto&support-x25519mlkem768=true&x_padding_bytes=100-1000"
+	for _, extra := range []string{
+		"",
+		"&extra=%7B%22mode%22%3A%22auto%22%7D",
+		"&extra=%7B%22xPaddingBytes%22%3A%22200-900%22%7D",
+	} {
+		p, err := parseProfile(link + extra)
+		if err != nil {
+			t.Fatal(err)
+		}
+		x := p.Outbound["streamSettings"].(obj)["xhttpSettings"].(obj)
+		if strings.Contains(extra, "xPaddingBytes") {
+			if x["extra"].(obj)["xPaddingBytes"] != "200-900" || x["xPaddingBytes"] != nil {
+				t.Fatal(x)
+			}
+		} else if extra == "" {
+			if x["xPaddingBytes"] != "100-1000" {
+				t.Fatal(x)
+			}
+		} else if x["extra"].(obj)["xPaddingBytes"] != "100-1000" {
+			t.Fatal(x)
+		}
+	}
+}
+func TestSocksCredentials(t *testing.T) {
+	p, e := parseProfile("socks5://user:p%40ss@example.org:1080#SOCKS")
+	if e != nil {
+		t.Fatal(e)
+	}
+	server := p.Outbound["settings"].(obj)["servers"].([]obj)[0]
+	if server["users"].([]obj)[0]["pass"] != "p@ss" || p.Port != 1080 {
+		t.Fatal(server)
+	}
+}
+func TestTrojanAndHTTPS(t *testing.T) {
+	for _, s := range []string{"trojan://mypassword@example.org:443?security=tls&type=ws&path=%2Ftest", "https://name:password@example.org:443"} {
+		p, e := parseProfile(s)
+		if e != nil || p.Outbound["streamSettings"] == nil {
+			t.Fatal(p, e)
+		}
+	}
+}
+func TestInvalidLinks(t *testing.T) {
+	for _, s := range []string{"https://example.org", vless + "security=reality&type=tcp", vless + "type=xhttp&security=tls&allowInsecure=1", vless + "security=tls&type=xhttp&extra=invalid", vless + "security=tls&unexpected=abc", vless + "type=tcp&security=tls&flow=xtls-rprx-vision&security=tls", vless + "type=xhttp&security=tls&flow=xtls-rprx-vision", "socks5://example.org:70000", "socks5://example.org:1080?unsupported=yes"} {
+		if _, e := parseProfile(s); e == nil {
+			t.Errorf("expected rejection: %s", s)
+		}
+	}
+}
+func TestSelectiveMultipleProfiles(t *testing.T) {
+	a, _ := parseProfile("socks5://example.org:1080#A")
+	b, _ := parseProfile(vless + "type=xhttp&security=tls#B")
+	c, _ := parseProfile("socks5://example.org:1081#C")
+	s := State{Profiles: []Profile{a, b, c}, Rules: []Rule{{`C:\Games\game.exe`, a.ID}, {`D:\Apps\app.exe`, b.ID}}}
+	x, f, e := configs(s, map[string]int{a.ID: 10801, b.ID: 10802}, `C:\XProxy.exe`)
+	if e != nil {
+		t.Fatal(e)
+	}
+	ins := x["inbounds"].([]obj)
+	if len(ins) != 2 || ins[0]["listen"] != "127.0.0.1" || ins[0]["protocol"] != "socks" || ins[1]["port"] != 10802 {
+		t.Fatal(ins)
+	}
+	if x["outbounds"].([]obj)[0]["protocol"] != "blackhole" {
+		t.Fatal("default must block")
+	}
+	r := x["routing"].(obj)["rules"].([]obj)
+	if len(r) != 2 || r[1]["outboundTag"] != "out-"+b.ID {
+		t.Fatal(r)
+	}
+	pr := f["proxies"].([]obj)
+	if len(pr) != 2 || pr[0]["socks5ProxyEndpoint"] != "127.0.0.1:10801" || pr[1]["appNames"].([]string)[0] != `D:\Apps\app.exe` || pr[0]["includeChildren"] != false {
+		t.Fatal(pr)
+	}
+	if f["dns"].(obj)["mode"] != "Direct" {
+		t.Fatal("global DNS must stay direct")
+	}
+	j, _ := json.Marshal(x)
+	if strings.Contains(string(j), `"tun"`) || strings.Contains(string(j), `"freedom"`) {
+		t.Fatal("unwanted outbound")
+	}
+}
+func TestRejectUnsafeRules(t *testing.T) {
+	p, _ := parseProfile("socks5://example.org:1080")
+	for _, path := range []string{"", `*`, `chrome.exe`, `C:\Windows\System32\svchost.exe`, `C:\Apps\xray.exe`, `C:\Apps\XProxy.exe`, `C:\Apps\*.exe`, `C:\Apps\..\foo.exe`} {
+		_, _, e := configs(State{Profiles: []Profile{p}, Rules: []Rule{{path, p.ID}}}, map[string]int{p.ID: 10801}, "")
+		if e == nil {
+			t.Errorf("allowed %q", path)
+		}
+	}
+}
+func TestDuplicateAndUnknownRules(t *testing.T) {
+	p, _ := parseProfile("socks5://example.org:1080")
+	s := State{Profiles: []Profile{p}, Rules: []Rule{{`C:\Apps\foo.exe`, p.ID}, {`c:\apps\FOO.exe`, p.ID}}}
+	if _, _, e := configs(s, map[string]int{p.ID: 10801}, ""); e == nil {
+		t.Fatal("duplicate accepted")
+	}
+	s.Rules = []Rule{{`C:\Apps\foo.exe`, "missing"}}
+	if _, _, e := configs(s, map[string]int{p.ID: 10801}, ""); e == nil {
+		t.Fatal("unknown accepted")
+	}
+}
+
+func TestGlobalServerAndSelectedExecutablesOnly(t *testing.T) {
+	first, _ := parseProfile("socks5://example.org:1080#First")
+	second, _ := parseProfile("socks5://example.org:1081#Second")
+	apps := []Rule{{`C:\Apps\Discord\Discord.exe`, first.ID}, {`D:\Apps\Browser.exe`, second.ID}}
+	state := State{Profiles: []Profile{first, second}, Rules: apps}
+	if globalServer(state) != first.ID {
+		t.Fatal("legacy setup did not retain its first assigned profile")
+	}
+	state = withGlobalServer(state, second.ID)
+	_, data, err := configs(state, map[string]int{second.ID: 10808}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, raw := range data["proxies"].([]obj) {
+		paths := raw["appNames"].([]string)
+		if len(paths) != 1 || paths[0] != apps[i].Path || raw["includeChildren"] != false || raw["socks5ProxyEndpoint"] != "127.0.0.1:10808" {
+			t.Fatalf("unexpected forwarding rule: %v", raw)
+		}
+	}
+	if data["bypassLan"] != true || data["dns"].(obj)["mode"] != "Direct" {
+		t.Fatal("local and DNS traffic did not stay direct")
+	}
+	if !strings.Contains(strings.Join(data["excludes"].([]string), "|"), "assistant") {
+		t.Fatal("missing assistant exclusion")
+	}
+	state.Rules = append(state.Rules, Rule{`C:\Remote\assistant.exe`, second.ID})
+	if _, _, err := configs(state, map[string]int{second.ID: 10808}, ""); err == nil {
+		t.Fatal("assistant was allowed as a proxy target")
+	}
+}

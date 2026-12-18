@@ -1,0 +1,224 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Repositories are fixed, not user-provided. A version check never downloads code.
+const (
+	xrayRepo              = "XTLS/Xray-core"
+	filterRepo            = "wiresock/ProxiFyre"
+	xrayWindowsAsset      = "Xray-windows-64.zip"
+	embeddedXrayVersion   = "26.11.9"
+	embeddedFilterVersion = "2.10.1"
+	maxComponentMetadata  = 2 << 20
+	maxCoreArchiveBytes   = 64 << 20
+)
+
+type releaseVersion [3]uint64
+
+var stableVersionPattern = regexp.MustCompile(`^v?(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$`)
+
+func parseReleaseVersion(s string) (releaseVersion, bool) {
+	var v releaseVersion
+	m := stableVersionPattern.FindStringSubmatch(s)
+	if m == nil {
+		return v, false
+	}
+	for i := range v {
+		v[i], _ = strconv.ParseUint(m[i+1], 10, 32)
+	}
+	return v, true
+}
+func (v releaseVersion) newerThan(o releaseVersion) bool {
+	for i := range v {
+		if v[i] != o[i] {
+			return v[i] > o[i]
+		}
+	}
+	return false
+}
+
+type componentAsset struct {
+	Name   string `json:"name"`
+	State  string `json:"state"`
+	URL    string `json:"browser_download_url"`
+	Digest string `json:"digest"`
+	Size   int64  `json:"size"`
+}
+type componentRelease struct {
+	Tag        string           `json:"tag_name"`
+	Page       string           `json:"html_url"`
+	Draft      bool             `json:"draft"`
+	Prerelease bool             `json:"prerelease"`
+	Assets     []componentAsset `json:"assets"`
+}
+
+type componentUpdate struct {
+	Current, Latest string
+	Package         componentAsset
+	Found           bool
+	Issue           string
+	Source          string
+}
+
+func (a componentAsset) sha256() ([sha256.Size]byte, bool) {
+	var out [sha256.Size]byte
+	if !strings.HasPrefix(a.Digest, "sha256:") || len(a.Digest) != 7+sha256.Size*2 {
+		return out, false
+	}
+	b, e := hex.DecodeString(a.Digest[7:])
+	if e != nil {
+		return out, false
+	}
+	copy(out[:], b)
+	return out, true
+}
+
+func (u componentUpdate) installable() bool {
+	_, ok := u.Package.sha256()
+	return u.Found && u.Package.Name == xrayWindowsAsset && u.Package.Size > 0 && u.Package.Size <= maxCoreArchiveBytes && ok
+}
+
+func releaseURL(raw, repo, suffix string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, "github.com") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" || u.RawPath != "" {
+		return false
+	}
+	expected := "/" + repo + suffix
+	return len(u.Path) == len(expected) && strings.EqualFold(u.Path[:len(repo)+1], "/"+repo) && u.Path[len(repo)+1:] == suffix
+}
+
+func githubComponentClient(download bool) *http.Client {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = nil // neither upload settings nor borrow a private proxy environment
+	t.TLSHandshakeTimeout = 6 * time.Second
+	t.ResponseHeaderTimeout = 10 * time.Second
+	t.DisableKeepAlives = true
+	timeout := 13 * time.Second
+	if download {
+		timeout = 60 * time.Second
+	}
+	return &http.Client{Transport: t, Timeout: timeout, CheckRedirect: func(r *http.Request, via []*http.Request) error {
+		if !download || len(via) > 4 || r.URL.Scheme != "https" || r.URL.User != nil || r.URL.Port() != "" || r.URL.Fragment != "" {
+			return http.ErrUseLastResponse
+		}
+		switch strings.ToLower(r.URL.Host) {
+		case "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com":
+			return nil
+		default:
+			return http.ErrUseLastResponse
+		}
+	}}
+}
+
+func readComponentResponse(ctx context.Context, c *http.Client, address string, limit int64, isAPI bool) ([]byte, error) {
+	req, e := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+	if e != nil {
+		return nil, fmt.Errorf("неверный адрес источника")
+	}
+	req.Header.Set("User-Agent", "XProxy-component-check")
+	if isAPI {
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	}
+	rsp, e := c.Do(req)
+	if e != nil {
+		return nil, fmt.Errorf("GitHub недоступен или истекло время ожидания")
+	}
+	defer rsp.Body.Close()
+	switch rsp.StatusCode {
+	case http.StatusOK:
+	case http.StatusForbidden, http.StatusTooManyRequests:
+		return nil, fmt.Errorf("GitHub ограничил запросы; повторите позже")
+	default:
+		return nil, fmt.Errorf("GitHub ответил HTTP %d", rsp.StatusCode)
+	}
+	if limit < 1 || rsp.ContentLength > limit {
+		return nil, fmt.Errorf("ответ превышает допустимый размер")
+	}
+	b, e := io.ReadAll(io.LimitReader(rsp.Body, limit+1))
+	if e != nil || int64(len(b)) > limit {
+		return nil, fmt.Errorf("не удалось прочитать ответ в допустимом размере")
+	}
+	return b, nil
+}
+
+func getComponentUpdate(ctx context.Context, c *http.Client, repo, current string) componentUpdate {
+	out := componentUpdate{Current: current, Source: "https://github.com/" + repo + "/releases"}
+	if repo != xrayRepo && repo != filterRepo {
+		out.Issue = "источник не поддерживается"
+		return out
+	}
+	b, e := readComponentResponse(ctx, c, "https://api.github.com/repos/"+repo+"/releases/latest", maxComponentMetadata, true)
+	if e != nil {
+		out.Issue = e.Error()
+		return out
+	}
+	var rel componentRelease
+	if e = json.Unmarshal(b, &rel); e != nil || rel.Draft || rel.Prerelease {
+		out.Issue = "не удалось подтвердить опубликованный стабильный релиз"
+		return out
+	}
+	v, ok := parseReleaseVersion(rel.Tag)
+	if !ok || !releaseURL(rel.Page, repo, "/releases/tag/"+rel.Tag) {
+		out.Issue = "источник или номер релиза не удалось подтвердить"
+		return out
+	}
+	version := strings.TrimPrefix(rel.Tag, "v")
+	names := []string{xrayWindowsAsset}
+	if repo == filterRepo {
+		names = []string{"ProxiFyre-" + version + "-win-x64-setup.exe", "ProxiFyre-" + version + "-win-x64.msi", "ProxiFyre-v" + version + "-x64.zip"}
+	}
+	for _, n := range names {
+		for _, a := range rel.Assets {
+			if a.Name == n && a.State == "uploaded" && a.Size > 0 && releaseURL(a.URL, repo, "/releases/download/"+rel.Tag+"/"+n) {
+				out.Package = a
+				break
+			}
+		}
+		if out.Package.Name != "" {
+			break
+		}
+	}
+	if out.Package.Name == "" {
+		out.Issue = "нет подтверждённого актива Windows x64"
+		return out
+	}
+	out.Latest = version
+	if prev, known := parseReleaseVersion(current); known {
+		out.Found = v.newerThan(prev)
+	}
+	return out
+}
+
+func fetchVerifiedCore(ctx context.Context, c *http.Client, u componentUpdate) ([]byte, error) {
+	// Recheck invariants here so even another caller cannot stage an untrusted URL.
+	expected, ok := u.Package.sha256()
+	version, versionOK := parseReleaseVersion(u.Latest)
+	prev, prevOK := parseReleaseVersion(u.Current)
+	if !ok || !u.installable() || !versionOK || !prevOK || !version.newerThan(prev) ||
+		(!releaseURL(u.Package.URL, xrayRepo, "/releases/download/v"+u.Latest+"/"+xrayWindowsAsset) &&
+			!releaseURL(u.Package.URL, xrayRepo, "/releases/download/"+u.Latest+"/"+xrayWindowsAsset)) {
+		return nil, fmt.Errorf("в официальных метаданных нет допустимого архива с SHA-256")
+	}
+	b, e := readComponentResponse(ctx, c, u.Package.URL, u.Package.Size, false)
+	if e != nil {
+		return nil, e
+	}
+	if int64(len(b)) != u.Package.Size || sha256.Sum256(b) != expected {
+		return nil, fmt.Errorf("архив не прошёл проверку размера и SHA-256")
+	}
+	return b, nil
+}

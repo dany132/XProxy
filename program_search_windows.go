@@ -1,0 +1,112 @@
+//go:build windows
+
+package main
+
+import (
+	"fmt"
+	"path/filepath"
+	"strings"
+	"unsafe"
+)
+
+const idProgramSearch = 305
+const idSitesInMain = 272
+
+var sitesOverview, programCount uintptr
+var displayedRuleIndices []int
+var displayedRulePaths programRulePaths
+
+func matchingProgramRules(rules []Rule, query string) []int {
+	return matchingProgramRulesWithPaths(rules, query, nil)
+}
+
+func matchingProgramRulesWithPaths(rules []Rule, query string, resolved programRulePaths) []int {
+	key := func(value string) string { return strings.ToLower(strings.ReplaceAll(value, "/", "\\")) }
+	needle := key(strings.TrimSpace(query))
+	indices := make([]int, 0, len(rules))
+	for i, r := range rules {
+		if strings.Contains(key(r.Path), needle) || strings.Contains(key(resolved.lookup(r.Path).path), needle) {
+			indices = append(indices, i)
+		}
+	}
+	return indices
+}
+func visibleRuleIndex(row int) int {
+	if row < 0 || row >= len(displayedRuleIndices) {
+		return -1
+	}
+	idx := displayedRuleIndices[row]
+	if idx < 0 || idx >= len(state.Rules) {
+		return -1
+	}
+	return idx
+}
+func selectedRuleIndex() int { return visibleRuleIndex(sel(idRules)) }
+
+func previousVisibleRulePath() string {
+	row := sel(idRules)
+	if row < 0 || row >= len(displayedPrograms) {
+		return ""
+	}
+	return displayedPrograms[row].rulePath
+}
+func rebuildProgramList(keep string, defaultFirst bool) {
+	h := controls[idRules]
+	if h == 0 {
+		return
+	}
+	query := textOf(controls[idProgramSearch])
+	oldTopPath := ""
+	top := int(send(h, 0x18e, 0, 0)) // LB_GETTOPINDEX
+	if top >= 0 && top < len(displayedPrograms) {
+		oldTopPath = displayedPrograms[top].rulePath
+	}
+	displayedRuleIndices = matchingProgramRulesWithPaths(state.Rules, query, displayedRulePaths)
+	displayedPrograms = make([]programDisplayRow, 0, len(displayedRuleIndices))
+	rows := make([]string, 0, len(displayedRuleIndices))
+	selected, newTop := -1, -1
+	for view, i := range displayedRuleIndices {
+		r := state.Rules[i]
+		savedPath := r.Path
+		resolution := displayedRulePaths.lookup(savedPath)
+		exists := resolution.path != ""
+		if exists {
+			r.Path = resolution.path
+		}
+		name, path := programRowText(r, exists)
+		if resolution.ambiguous {
+			name = filepath.Base(savedPath) + " · выберите версию"
+		}
+		if strings.EqualFold(savedPath, keep) || strings.EqualFold(path, keep) {
+			selected = view
+		}
+		if strings.EqualFold(savedPath, oldTopPath) {
+			newTop = view
+		}
+		displayedPrograms = append(displayedPrograms, programDisplayRow{name: name, path: path, missing: !exists, rulePath: savedPath})
+		rows = append(rows, name+"    |    "+path)
+	}
+	if selected < 0 && defaultFirst && strings.TrimSpace(query) == "" && keep == "" && len(rows) > 0 {
+		selected = 0
+	}
+	send(h, 0xb, 0, 0)
+	fill(idRules, rows, selected)
+	if newTop >= 0 && (selected < 0 || newTop <= selected) {
+		send(h, 0x197, uintptr(newTop), 0) // LB_SETTOPINDEX
+	}
+	send(h, 0xb, 1, 0)
+	call("InvalidateRect", h, 0, 1)
+	if programCount != 0 {
+		caption := "Исполняемый файл"
+		if strings.TrimSpace(query) != "" {
+			caption = fmt.Sprintf("Исполняемый файл · %d из %d", len(rows), len(state.Rules))
+		}
+		setText(programCount, caption)
+	}
+}
+func setupProgramSearch() {
+	h := controls[idProgramSearch]
+	send(h, 0xc5, 256, 0) // EM_SETLIMITTEXT
+	watermark := utf("Найти по имени программы или пути")
+	send(h, 0x1501, 0, uintptr(unsafe.Pointer(watermark))) // EM_SETCUEBANNER
+}

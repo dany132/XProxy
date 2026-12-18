@@ -1,0 +1,577 @@
+//go:build windows
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+const (
+	appUpdateInstalledDir  = "XProxyApp"
+	appUpdateInstalledName = "XProxy.exe"
+	appUpdateStagedName    = "payload.exe"
+	appUpdatePreviousName  = "XProxy.previous.exe"
+	appUpdateMode          = "--xproxy-apply-release"
+	appUpdateReadyMode     = "--xproxy-update-restarted"
+	// The directory can be read/executed by standard users, but only
+	// Administrators and LocalSystem can write files or modify its ACL.
+	appUpdateACL         = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
+	appUpdateSynchronize = 0x00100000
+)
+
+var (
+	appUpdateStagePattern = regexp.MustCompile("^stage-[a-f0-9]{32}$")
+	appUpdateSecurity     = syscall.NewLazyDLL("advapi32.dll")
+	appUpdateOle          = syscall.NewLazyDLL("ole32.dll")
+)
+
+func appUpdatePathCheck(p string, dir bool) error {
+	a, err := syscall.GetFileAttributes(utf(p))
+	if err != nil {
+		return err
+	}
+	if a&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0 || (a&syscall.FILE_ATTRIBUTE_DIRECTORY != 0) != dir {
+		return errors.New("путь обновления не является обычным локальным каталогом или файлом")
+	}
+	return nil
+}
+
+func appUpdateBasePath() (string, error) {
+	// FOLDERID_ProgramFilesX64. Do not trust inherited environment variables
+	// for any directory from which the elevated updater executes code.
+	id := syscall.GUID{Data1: 0x6d809377, Data2: 0x6af0, Data3: 0x444b, Data4: [8]byte{0x89, 0x57, 0xa3, 0x77, 0x3f, 0x02, 0x20, 0x0e}}
+	var p *uint16
+	rc, _, _ := shell.NewProc("SHGetKnownFolderPath").Call(uintptr(unsafe.Pointer(&id)), 0, 0, uintptr(unsafe.Pointer(&p)))
+	if rc != 0 || p == nil {
+		return "", errors.New("не удалось найти системный каталог Program Files")
+	}
+	defer appUpdateOle.NewProc("CoTaskMemFree").Call(uintptr(unsafe.Pointer(p)))
+	var units []uint16
+	for addr := uintptr(unsafe.Pointer(p)); len(units) < 32768; addr += 2 {
+		u := *(*uint16)(unsafe.Pointer(addr))
+		if u == 0 {
+			break
+		}
+		units = append(units, u)
+	}
+	s := filepath.Clean(syscall.UTF16ToString(units))
+	vol := filepath.VolumeName(s)
+	if !filepath.IsAbs(s) || len(vol) != 2 || vol[1] != ':' {
+		return "", errors.New("Program Files находится не на локальном диске")
+	}
+	typeValue, _, _ := kernel.NewProc("GetDriveTypeW").Call(uintptr(unsafe.Pointer(utf(vol + "\\"))))
+	if typeValue != 3 { // DRIVE_FIXED
+		return "", errors.New("для обновления требуется локальный стационарный диск")
+	}
+	for q := s; ; q = filepath.Dir(q) {
+		if err := appUpdatePathCheck(q, true); err != nil {
+			return "", err
+		}
+		if filepath.Dir(q) == q {
+			break
+		}
+	}
+	return filepath.Join(s, appUpdateInstalledDir), nil
+}
+
+// Keep the existing Task Scheduler command stable. Once the scheduled copy is
+// update-aware, it forwards its requested startup mode to the actual updater
+// target. An arbitrary portable EXE cannot forward with elevated permissions.
+func appUpdateScheduledCopy(base string) string {
+	return filepath.Join(filepath.Dir(base), "XProxy", "startup", "XProxy.exe")
+}
+
+func forwardAppUpdateStartup() bool {
+	base, err := appUpdateBasePath()
+	if err != nil {
+		return false
+	}
+	source := appUpdateScheduledCopy(base)
+	if !strings.EqualFold(ownExe, source) {
+		return false
+	}
+	startup := filepath.Dir(source)
+	for _, p := range []string{startup, filepath.Dir(startup)} {
+		if appUpdatePathCheck(p, true) != nil {
+			return false
+		}
+	}
+	if appUpdatePathCheck(source, false) != nil || appUpdateProtectedDir(base, false) != nil {
+		return false
+	}
+	target := filepath.Join(base, appUpdateInstalledName)
+	if appUpdatePathCheck(target, false) != nil {
+		return false
+	}
+	cmd := exec.Command(target, "--startup")
+	cmd.Dir = base
+	if err := cmd.Start(); err != nil {
+		return false
+	}
+	_ = cmd.Process.Release()
+	return true
+}
+
+func appUpdateSDDL() (uintptr, error) {
+	var sd uintptr
+	r, _, err := appUpdateSecurity.NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW").Call(
+		uintptr(unsafe.Pointer(utf(appUpdateACL))), 1, uintptr(unsafe.Pointer(&sd)), 0)
+	if r == 0 || sd == 0 {
+		return 0, err
+	}
+	return sd, nil
+}
+
+func appUpdateACLParts(sd uintptr) (owner uintptr, dacl []byte, protected bool) {
+	var present, def uint32
+	var acl uintptr
+	var control uint16
+	var revision uint32
+	getOwner, _, _ := appUpdateSecurity.NewProc("GetSecurityDescriptorOwner").Call(sd, uintptr(unsafe.Pointer(&owner)), uintptr(unsafe.Pointer(&def)))
+	getDACL, _, _ := appUpdateSecurity.NewProc("GetSecurityDescriptorDacl").Call(sd, uintptr(unsafe.Pointer(&present)), uintptr(unsafe.Pointer(&acl)), uintptr(unsafe.Pointer(&def)))
+	getControl, _, _ := appUpdateSecurity.NewProc("GetSecurityDescriptorControl").Call(sd, uintptr(unsafe.Pointer(&control)), uintptr(unsafe.Pointer(&revision)))
+	if getOwner == 0 || getDACL == 0 || getControl == 0 || owner == 0 || present == 0 || acl == 0 {
+		return 0, nil, false
+	}
+	const aclLengthOffset = 2
+	n := int(*(*uint16)(unsafe.Pointer(acl + aclLengthOffset)))
+	if n < 8 || n > 4096 {
+		return 0, nil, false
+	}
+	return owner, unsafe.Slice((*byte)(unsafe.Pointer(acl)), n), control&0x1000 != 0
+}
+
+func appUpdateProtectedDir(path string, create bool) error {
+	exp, err := appUpdateSDDL()
+	if err != nil {
+		return err
+	}
+	defer kernel.NewProc("LocalFree").Call(exp)
+	if create {
+		attr := syscall.SecurityAttributes{SecurityDescriptor: exp}
+		attr.Length = uint32(unsafe.Sizeof(attr))
+		r, _, createErr := kernel.NewProc("CreateDirectoryW").Call(uintptr(unsafe.Pointer(utf(path))), uintptr(unsafe.Pointer(&attr)))
+		if r == 0 && createErr != syscall.Errno(183) {
+			return createErr
+		}
+	}
+	if err := appUpdatePathCheck(path, true); err != nil {
+		return err
+	}
+	var actual uintptr
+	code, _, _ := appUpdateSecurity.NewProc("GetNamedSecurityInfoW").Call(
+		uintptr(unsafe.Pointer(utf(path))), 1, 0x5, 0, 0, 0, 0, uintptr(unsafe.Pointer(&actual)))
+	if code != 0 || actual == 0 {
+		return errors.New("не удалось проверить права каталога обновления")
+	}
+	defer kernel.NewProc("LocalFree").Call(actual)
+	aOwner, aACL, aProtected := appUpdateACLParts(actual)
+	eOwner, eACL, eProtected := appUpdateACLParts(exp)
+	if aOwner == 0 || eOwner == 0 || !aProtected || !eProtected || !bytes.Equal(aACL, eACL) {
+		return errors.New("каталог обновления не защищён от записи обычными пользователями")
+	}
+	ok, _, _ := appUpdateSecurity.NewProc("EqualSid").Call(aOwner, eOwner)
+	if ok == 0 {
+		return errors.New("неверный владелец каталога обновления")
+	}
+	return nil
+}
+
+func inheritedAppUpdateHandle(h syscall.Handle, access uint32) (out syscall.Handle, err error) {
+	self, err := syscall.GetCurrentProcess()
+	if err != nil {
+		return 0, err
+	}
+	err = syscall.DuplicateHandle(self, h, self, &out, access, true, 0)
+	return
+}
+
+func parseAppUpdateHandle(raw string) (syscall.Handle, error) {
+	n, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || n == 0 || n >= (1<<62) {
+		return 0, errors.New("неверный дескриптор процедуры обновления")
+	}
+	return syscall.Handle(n), nil
+}
+
+func appUpdateRemoveStage(dir string) {
+	// Only application-owned filenames; no recursive removal.
+	if err := os.Remove(filepath.Join(dir, appUpdateStagedName)); err != nil && !os.IsNotExist(err) {
+		// In particular, leave all files alone while the stage EXE is mapped.
+		return
+	}
+	for _, name := range []string{"next.exe", "earlier.exe", appUpdateManifestAsset, appUpdateSignatureAsset} {
+		_ = os.Remove(filepath.Join(dir, name))
+	}
+	_ = os.Remove(dir)
+}
+
+func appUpdateCleanStages(base string) {
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !appUpdateStagePattern.MatchString(e.Name()) {
+			continue
+		}
+		f, err := e.Info()
+		d := filepath.Join(base, e.Name())
+		if err == nil && time.Since(f.ModTime()) > time.Hour && appUpdatePathCheck(d, true) == nil {
+			appUpdateRemoveStage(d)
+		}
+	}
+}
+
+func createAppUpdateStage(ctx context.Context, trust appUpdateTrust, r appRelease) (string, string, error) {
+	base, err := appUpdateBasePath()
+	if err != nil {
+		return "", "", err
+	}
+	if err := appUpdateProtectedDir(base, true); err != nil {
+		return "", "", err
+	}
+	dest := filepath.Join(base, appUpdateInstalledName)
+	mode := "install"
+	if strings.EqualFold(ownExe, dest) {
+		if err := appUpdatePathCheck(dest, false); err != nil {
+			return "", "", err
+		}
+		mode = "replace"
+	} else if _, err := os.Lstat(dest); !os.IsNotExist(err) {
+		return "", "", errors.New("откройте установленный XProxy из Program Files\\XProxyApp, чтобы обновить его")
+	}
+	appUpdateCleanStages(base)
+	var token [16]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return "", "", err
+	}
+	stage := filepath.Join(base, "stage-"+hex.EncodeToString(token[:]))
+	if err := os.Mkdir(stage, 0700); err != nil {
+		return "", "", err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			appUpdateRemoveStage(stage)
+		}
+	}()
+	if err := os.WriteFile(filepath.Join(stage, appUpdateManifestAsset), r.manifest, 0600); err != nil {
+		return "", "", err
+	}
+	if err := os.WriteFile(filepath.Join(stage, appUpdateSignatureAsset), r.signature, 0600); err != nil {
+		return "", "", err
+	}
+	p := filepath.Join(stage, appUpdateStagedName)
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		return "", "", err
+	}
+	if err = appUpdateRequest(ctx, appUpdateClient(), appDownloadURL(trust, r.tag, r.Asset), f, r.Size); err == nil {
+		err = f.Sync()
+	}
+	if err == nil {
+		err = validateAppUpdateFile(f, r.appReleaseManifest)
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return "", "", err
+	}
+	if closeErr != nil {
+		return "", "", closeErr
+	}
+	ok = true
+	return stage, mode, nil
+}
+
+func startAppUpdateInstaller(stage, mode string) error {
+	self, err := syscall.GetCurrentProcess()
+	if err != nil {
+		return err
+	}
+	inherit, err := inheritedAppUpdateHandle(self, appUpdateSynchronize|0x1000) // PROCESS_QUERY_LIMITED_INFORMATION
+	if err != nil {
+		return err
+	}
+	defer syscall.CloseHandle(inherit)
+	path := filepath.Join(stage, appUpdateStagedName)
+	cmd := exec.Command(path, appUpdateMode, strconv.FormatUint(uint64(inherit), 10), appVersion, mode, strconv.Itoa(os.Getpid()))
+	cmd.Dir = stage
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000, AdditionalInheritedHandles: []syscall.Handle{inherit}}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	// The helper holds the inherited handle and will wait for process death.
+	// Releasing our handle after a successful Start is not a launch failure.
+	_ = cmd.Process.Release()
+	return nil
+}
+
+func appUpdateReadLocal(path string, limit int64) ([]byte, error) {
+	if err := appUpdatePathCheck(path, false); err != nil {
+		return nil, err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, errors.New("архив обновления превышает допустимый размер")
+	}
+	return b, nil
+}
+
+func makeAppUpdateReplacement(src, next string, m appReleaseManifest) error {
+	if err := appUpdatePathCheck(src, false); err != nil {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	if err := validateAppUpdateFile(in, m); err != nil {
+		return err
+	}
+	if _, err := in.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	out, err := os.OpenFile(next, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	if _, err := io.Copy(out, io.LimitReader(in, m.Size+1)); err != nil {
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		return err
+	}
+	return validateAppUpdateFile(out, m)
+}
+
+func appUpdateMove(src, dest string, replace bool) error {
+	flags := uintptr(8) // MOVEFILE_WRITE_THROUGH, no cross-volume fallback.
+	if replace {
+		flags |= 1
+	}
+	r, _, err := kernel.NewProc("MoveFileExW").Call(uintptr(unsafe.Pointer(utf(src))), uintptr(unsafe.Pointer(utf(dest))), flags)
+	if r == 0 {
+		return err
+	}
+	return nil
+}
+
+func appUpdateReplace(dest, next, prior string, existing bool) error {
+	if !existing {
+		return appUpdateMove(next, dest, false)
+	}
+	if err := appUpdatePathCheck(dest, false); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(prior); err == nil {
+		if check := appUpdatePathCheck(prior, false); check != nil {
+			return check
+		}
+		// Move the older backup aside before ReplaceFileW; don't silently
+		// delete it until the replacement finishes.
+		older := filepath.Join(filepath.Dir(next), "earlier.exe")
+		if e := appUpdateMove(prior, older, false); e != nil {
+			return e
+		}
+		defer func() {
+			if _, e := os.Lstat(prior); os.IsNotExist(e) {
+				_ = appUpdateMove(older, prior, false)
+			} else {
+				_ = os.Remove(older)
+			}
+		}()
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	r, _, err := kernel.NewProc("ReplaceFileW").Call(uintptr(unsafe.Pointer(utf(dest))),
+		uintptr(unsafe.Pointer(utf(next))), uintptr(unsafe.Pointer(utf(prior))), 0, 0, 0)
+	if r == 0 {
+		// Windows can report replacement failure after placing the old file
+		// at the backup path. Recover if the normal path is missing.
+		if _, e := os.Lstat(dest); os.IsNotExist(e) && appUpdatePathCheck(prior, false) == nil {
+			if re := appUpdateMove(prior, dest, false); re != nil {
+				return fmt.Errorf("%w; восстановление не удалось: %v", err, re)
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+func appUpdateRestart(dest string) (ready, exited bool, err error) {
+	return appUpdateRestartWithCmd(dest, 45*time.Second, exec.Command)
+}
+
+func appUpdateRestartWithCmd(dest string, timeout time.Duration, factory func(string, ...string) *exec.Cmd) (ready, exited bool, err error) {
+	e, _, eerr := kernel.NewProc("CreateEventW").Call(0, 1, 0, 0)
+	if e == 0 {
+		return false, true, eerr
+	}
+	defer syscall.CloseHandle(syscall.Handle(e))
+	h, err := inheritedAppUpdateHandle(syscall.Handle(e), 2) // EVENT_MODIFY_STATE
+	if err != nil {
+		return false, true, err
+	}
+	defer syscall.CloseHandle(h)
+	cmd := factory(dest, appUpdateReadyMode, strconv.FormatUint(uint64(h), 10))
+	cmd.Dir = filepath.Dir(dest)
+	cmd.SysProcAttr = &syscall.SysProcAttr{AdditionalInheritedHandles: []syscall.Handle{h}}
+	if err := cmd.Start(); err != nil {
+		return false, true, err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	expires := time.Now().Add(timeout)
+	for time.Now().Before(expires) {
+		state, err := syscall.WaitForSingleObject(syscall.Handle(e), 250)
+		if err != nil {
+			return false, false, err
+		}
+		if state == 0 {
+			return true, false, nil
+		}
+		select {
+		case <-done:
+			return false, true, errors.New("новый процесс завершился до открытия окна")
+		default:
+		}
+	}
+	return false, false, errors.New("новый процесс не подтвердил готовность; предыдущая копия сохранена")
+}
+
+func runAppUpdateInstaller(args []string) error {
+	if !admin() || len(args) != 4 {
+		return errors.New("недопустимый запуск обновления")
+	}
+	trust, err := configuredAppUpdate()
+	if err != nil {
+		return err
+	}
+	base, err := appUpdateBasePath()
+	if err != nil {
+		return err
+	}
+	if err := appUpdateProtectedDir(base, false); err != nil {
+		return err
+	}
+	stage := filepath.Dir(ownExe)
+	if !strings.EqualFold(filepath.Dir(stage), base) || !appUpdateStagePattern.MatchString(filepath.Base(stage)) ||
+		!strings.EqualFold(filepath.Base(ownExe), appUpdateStagedName) || appUpdatePathCheck(stage, true) != nil {
+		return errors.New("процедура обновления запущена вне защищённой папки")
+	}
+	h, err := parseAppUpdateHandle(args[0])
+	if err != nil {
+		return err
+	}
+	defer syscall.CloseHandle(h)
+	pid, piderr := strconv.ParseUint(args[3], 10, 32)
+	parent, _, _ := kernel.NewProc("GetProcessId").Call(uintptr(h))
+	if piderr != nil || parent == 0 || uint64(parent) != pid || parent == uintptr(os.Getpid()) {
+		return errors.New("не удалось подтвердить предыдущий процесс XProxy")
+	}
+	if !appIsNewer(appVersion, args[1]) || (args[2] != "install" && args[2] != "replace") {
+		return errors.New("версия или режим обновления недопустимы")
+	}
+	b, err := appUpdateReadLocal(filepath.Join(stage, appUpdateManifestAsset), appUpdateMaxManifest)
+	if err != nil {
+		return err
+	}
+	s, err := appUpdateReadLocal(filepath.Join(stage, appUpdateSignatureAsset), 256)
+	if err != nil {
+		return err
+	}
+	m, err := verifyAppRelease(trust, b, s)
+	if err != nil {
+		return err
+	}
+	if m.Version != appVersion {
+		return errors.New("номер версии пакета не соответствует приложению")
+	}
+	next := filepath.Join(stage, "next.exe")
+	defer os.Remove(next)
+	if err := makeAppUpdateReplacement(ownExe, next, m); err != nil {
+		return err
+	}
+	done, err := syscall.WaitForSingleObject(h, 30_000)
+	if err != nil || done != 0 {
+		return errors.New("предыдущий XProxy не завершился; обновление отменено")
+	}
+	dest, prior := filepath.Join(base, appUpdateInstalledName), filepath.Join(base, appUpdatePreviousName)
+	existing := args[2] == "replace"
+	if err := appUpdateReplace(dest, next, prior, existing); err != nil {
+		return fmt.Errorf("не удалось заменить приложение: %w", err)
+	}
+	ready, exited, err := appUpdateRestart(dest)
+	return finishAppUpdateRestart(dest, prior, existing, ready, exited, err, func(path string) error {
+		cmd := exec.Command(path)
+		cmd.Dir = filepath.Dir(path)
+		if e := cmd.Start(); e != nil {
+			return e
+		}
+		_ = cmd.Process.Release()
+		return nil
+	})
+}
+
+func finishAppUpdateRestart(dest, prior string, existing, ready, exited bool, err error, restartPrevious func(string) error) error {
+	if ready {
+		return nil
+	}
+	if !exited {
+		return err
+	} // A running process is never killed by the updater.
+	if !existing {
+		_ = os.Remove(dest)
+		return fmt.Errorf("%w. Запустите предыдущую сборку вручную", err)
+	}
+	if e := appUpdateMove(prior, dest, true); e != nil {
+		return fmt.Errorf("%w; не удалось вернуть предыдущий файл: %v", err, e)
+	}
+	if e := restartPrevious(dest); e != nil {
+		return fmt.Errorf("%w; предыдущая сборка восстановлена; запустите её вручную", err)
+	}
+	return fmt.Errorf("%w; предыдущая сборка восстановлена и запущена", err)
+}
+
+func appUpdateRestartHandle(args []string) syscall.Handle {
+	if len(args) != 2 || args[0] != appUpdateReadyMode || !admin() {
+		return 0
+	}
+	base, err := appUpdateBasePath()
+	if err != nil || !strings.EqualFold(filepath.Join(base, appUpdateInstalledName), ownExe) || appUpdateProtectedDir(base, false) != nil {
+		return 0
+	}
+	h, _ := parseAppUpdateHandle(args[1])
+	return h
+}
+
+func signalAppUpdateReady(h syscall.Handle) {
+	kernel.NewProc("SetEvent").Call(uintptr(h))
+	syscall.CloseHandle(h)
+}

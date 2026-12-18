@@ -1,0 +1,12 @@
+payload/
+dependencies/
+dist/
+verify/
+*.exe
+*.zip
+*.dpapi
+*.pem
+*.key
+*.log
+.env
+.env.*

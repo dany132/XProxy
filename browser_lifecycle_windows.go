@@ -1,0 +1,58 @@
+//go:build windows
+
+package main
+
+import (
+	"fmt"
+	"path/filepath"
+	"strings"
+)
+
+func startConnections(s State, installed bool) taskResult {
+	auto := s.Sites.Enabled && s.Sites.AutoBrowser
+	if auto {
+		if e := preflightBrowserProxy(); e != nil {
+			return taskResult{err: e}
+		}
+	}
+	result := startConnectionsCore(s, installed)
+	if !auto || result.err != nil || result.run == nil {
+		return result
+	}
+	if e := activateBrowserProxy(result.run); e != nil {
+		if restore := recoverSession(); restore != nil {
+			result.err = fmt.Errorf("%v; не удалось полностью восстановить прежние настройки: %w", e, restore)
+			return result
+		}
+		result.run.stop()
+		cleanupRuntime()
+		return taskResult{err: e, stopped: true, programPaths: result.programPaths}
+	}
+	result.msg = "Правила сайтов применяются в браузерах, использующих прокси Windows."
+	if result.run.updateFallback != "" {
+		result.msg += " Новый Xray не прошёл запуск; используется встроенное ядро."
+	}
+	if len(s.Rules) > 0 {
+		result.msg += " Правила EXE продолжают работать."
+		if hasBrowserEXERule(s.Rules) {
+			result.msg += " Браузер, заданный отдельным правилом EXE, по-прежнему может проксироваться целиком."
+		}
+	}
+	return result
+}
+func hasBrowserEXERule(rules []Rule) bool {
+	for _, r := range rules {
+		switch strings.ToLower(filepath.Base(r.Path)) {
+		case "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "browser.exe", "waterfox.exe", "librewolf.exe", "tor.exe", "chromium.exe", "floorp.exe":
+			return true
+		}
+	}
+	return false
+}
+func recoverLostBrowserProxy() {
+	if busy || active == nil || !active.browserLease || active.alive() || active.browserRecoveryAttempted {
+		return
+	}
+	active.browserRecoveryAttempted = true
+	finishStop(false)
+}
