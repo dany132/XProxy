@@ -248,7 +248,7 @@ func checkInteractiveDashboardSplits(t *testing.T, h uintptr) {
 	y += scaleMain(500)
 	send(h, 0x200, 1, panelMouseParam(x, y))
 	send(h, 0x202, 0, panelMouseParam(x, y))
-	if hOf(initial(idLog)) < int32(scaleMain(dashboardMinJournal-55)) {
+	if hOf(initial(idLog)) < int32(scaleMain(dashboardMinJournal-(journalViewportY-dashboardJournalY)-20)-1) {
 		t.Fatal("journal shrank under its minimum")
 	}
 	checkSplitActionCaptions(t, h)

@@ -188,7 +188,7 @@ func makeUI() {
 	siteCardState = surfaceLabel("", 635, 474, 142, 20, small, true, true)
 	sitesOverview = surfaceLabel("", 482, 505, 414, 22, small, true, true)
 	button("Настроить…", 784, 473, 112, 31, idSitesInMain)
-	surfaceLabel("Журнал", journalTextX, 577, 540, 22, section, false, false)
+	surfaceLabel("Журнал", journalTextX, journalTitleY, 540, journalTitleH, section, false, false)
 	createJournal()
 	mainLayoutCollecting = false
 	layoutMainWindow(win)

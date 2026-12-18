@@ -22,7 +22,7 @@ const (
 	dashboardMinServers = 348
 	dashboardMinRules   = 420
 	dashboardMinWork    = 300
-	dashboardMinJournal = 136
+	dashboardMinJournal = 145 // Preserve the minimum text area with the taller title and gap.
 )
 const (
 	dashboardNoSplit = iota

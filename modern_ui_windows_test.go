@@ -149,7 +149,7 @@ func TestModernWindowRendering(t *testing.T) {
 			}
 			checkDashboardPanelAlignment(t, win)
 			rLog := controlClientRect(win, controls[idLog])
-			if got := rLog.bottom - rLog.top; got < int32(scaleMain(170)) {
+			if got := rLog.bottom - rLog.top; got < int32(scaleMain(journalViewportH)) {
 				t.Errorf("journal too small: %d", got)
 			}
 			for child := call("GetWindow", win, 5); child != 0; child = call("GetWindow", child, 2) {

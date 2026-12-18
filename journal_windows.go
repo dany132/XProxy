@@ -19,9 +19,12 @@ const (
 	journalBackground = dashboardListColor
 	journalTextX      = dashboardLeftEdge + 20
 	journalViewportX  = dashboardLeftEdge + 10
-	journalViewportY  = 601
+	journalTitleY     = dashboardJournalY + 9
+	journalTitleH     = 27 // Same as the other section titles; includes the native font descender.
+	journalTitleGap   = 6
+	journalViewportY  = journalTitleY + journalTitleH + journalTitleGap
 	journalViewportW  = dashboardEndX - dashboardLeftEdge - 20
-	journalViewportH  = 170
+	journalViewportH  = 771 - journalViewportY // Keep the 20px lower inset.
 )
 
 type journalFormat struct {
