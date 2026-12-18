@@ -141,60 +141,70 @@ func makeUI() {
 		mainSiteBrush, _, _ = gdi.NewProc("CreateSolidBrush").Call(siteCardColor)
 	}
 	small, section := mainFonts[2], mainFonts[3]
-	surfaceLabel := func(s string, x, y, w, h int, f uintptr, muted, site bool) uintptr {
-		a := ctrl("STATIC", s, 0x4000, 0, x, y, w, h, 0)
+	surfaceLabel := func(s string, x, y, w, h int, f uintptr, muted bool) uintptr {
+		a := ctrl("STATIC", s, 0x4000, 0, x, y, w, h, 0) // SS_ENDELLIPSIS
 		send(a, 0x30, f, 1)
 		mainSurfaceLabels[a] = true
 		if muted {
 			mainMutedLabels[a] = true
 		}
-		if site {
-			mainSiteLabels[a] = true
-		}
 		return a
 	}
-	headerIcon := ctrl("STATIC", "", 0x03|0x200, 0, 44, 40, 38, 38, 0)
-	mainLogo = headerIcon
-	mainSurfaceLabels[headerIcon] = true
-	resizeDashboardLogo()
-	surfaceLabel("XProxy", 95, 28, 230, 38, mainFonts[4], false, false)
-	statusHandle := ctrl("STATIC", "", 0x4000, 0, 96, 66, 536, 22, idStatus)
+	dashboardShowSites, dashboardStatusTone, dashboardSiteRows = false, 0, nil
+	statusHandle := ctrl("STATIC", "Отключено", 0x4000, 0, 87, 31, 218, 34, idStatus)
+	send(statusHandle, 0x30, mainFonts[4], 1)
 	mainSurfaceLabels[statusHandle] = true
-	button("Настройки", 647, 41, 113, 36, idSettings)
-	button("Подключить", 773, 38, 137, 42, idStart)
-	button("Отключить", 773, 38, 137, 42, idStop)
+	dashboardStatusDetail = surfaceLabel("Нет активного подключения", 87, 68, 222, 20, small, true)
+	dashboardServerCaption = surfaceLabel("ВЫБРАННЫЙ СЕРВЕР", 334, 40, 172, 18, small, true)
+	dashboardServerName = surfaceLabel("Не выбран", 334, 61, 171, 24, mainFonts[5], false)
+	dashboardRouteCaption = surfaceLabel("НАСТРОЕННЫЕ ПРАВИЛА", 539, 40, 175, 18, small, true)
+	dashboardRouteCounts = surfaceLabel("", 539, 62, 187, 23, small, false)
+	button("Настройки", 872, 40, 40, 36, idSettings)
+	button("Подключить", 730, 39, 130, 38, idStart)
+	button("Отключить", 730, 39, 130, 38, idStop)
 	setMainButtonVisible(controls[idStop], false)
 
-	surfaceLabel("Серверы", serverTitleX, 136, 208, 27, section, false, false)
-	button("Добавить сервер", 263, 130, 149, 35, idAdd)
+	surfaceLabel("Серверы", serverTitleX, 133, 95, 28, section, false)
+	dashboardServerCount = surfaceLabel("00", 146, 137, 27, 24, small, true)
+	button("Добавить сервер", 316, 130, 148, 34, idAdd)
+	button("Выбрать", 43, 171, 100, 28, idSwitch)
+	button("Удалить", 150, 171, 90, 28, idRemove)
 	profiles := ctrl("LISTBOX", "", 0x00210151, 0, serverListX, serverListY, serverListWidth, serverListHeight, idProfiles)
 	send(profiles, 0x1a0, 0, uintptr(scaleMain(dashboardServerRowHeight)))
-	button("Выбрать", 44, 482, 152, 36, idSwitch)
-	button("Удалить", 204, 482, 83, 36, idRemove)
-	button("Проверки", 297, 482, 115, 36, idServerCheckMenu)
+	button("TCP-пинг", 36, 456, 79, 32, idTCP)
+	button("HTTPS-пинг", 120, 456, 92, 32, idTest)
+	button("Скорость", 218, 456, 76, 32, idSpeed)
+	button("Проверить всё", 352, 456, 119, 32, idCheckAll)
 
-	surfaceLabel("Правила", dashboardRuleBody, 136, 179, 27, section, false, false)
-	button("Из файла…", 643, 130, 103, 35, idBrowse)
-	button("Из запущенных…", 755, 130, 155, 35, idRunning)
-	programCount = surfaceLabel("Исполняемый файл", dashboardRuleBody, 177, 152, 21, small, true, false)
-	mainRuleLabel = surfaceLabel("Путь", dashboardRuleBody+programPathColumn, 177, 115, 21, small, true, false)
-	ctrl("EDIT", "", 0x10080, 0x200, 468, 170, 442, 28, idProgramSearch)
+	surfaceLabel("Правила", dashboardRuleBody, 133, 150, 28, section, false)
+	button("Настроить сайты", 763, 130, 149, 34, idSitesInMain)
+	button("Программы · 0", dashboardRuleBody-4, 170, 142, 32, idProgramTab)
+	button("Сайты · 0", dashboardRuleBody+144, 170, 97, 32, idSitesTab)
+	programCount = surfaceLabel("Исполняемый файл", dashboardRuleBody, 218, 151, 23, small, true)
+	mainRuleLabel = surfaceLabel("Путь", dashboardRuleBody+programPathColumn, 218, 100, 23, small, true)
+	ctrl("EDIT", "", 0x10080, 0x200, dashboardRuleBody, 214, 391, 28, idProgramSearch)
 	setupProgramSearch()
 	call("ShowWindow", controls[idProgramSearch], 0)
-	programs := ctrl("LISTBOX", "", 0x00210151, 0, programTableX, 201, 910-programTableX, 207, idRules)
+	programs := ctrl("LISTBOX", "", 0x00210151, 0, programTableX, 247, 920-programTableX, 186, idRules)
 	send(programs, 0x1a0, 0, uintptr(scaleMain(dashboardProgramRowHeight)))
-	button("Удалить правило", 468, 416, 158, 35, idDelRule)
+	sites := ctrl("LISTBOX", "", 0x00210151, 0, programTableX, 247, 920-programTableX, 186, idSiteRuleList)
+	send(sites, 0x1a0, 0, uintptr(scaleMain(dashboardProgramRowHeight)))
+	setMainButtonVisible(sites, false)
+	button("Из файла…", dashboardRuleBody, 447, 97, 30, idBrowse)
+	button("Из запущенных…", dashboardRuleBody+103, 447, 141, 30, idRunning)
+	button("Удалить", 829, 447, 82, 30, idDelRule)
 
-	surfaceLabel("Правила сайтов", 482, 474, 245, 21, actionFont, false, true)
-	siteCardState = surfaceLabel("", 635, 474, 142, 20, small, true, true)
-	sitesOverview = surfaceLabel("", 482, 505, 414, 22, small, true, true)
-	button("Настроить…", 784, 473, 112, 31, idSitesInMain)
-	surfaceLabel("Журнал", journalTextX, journalTitleY, 540, journalTitleH, section, false, false)
+	dashboardSiteModeLabel = surfaceLabel("Режим сайтов", dashboardRuleBody, 486, 110, 20, small, true)
+	siteCardState = surfaceLabel("", dashboardRuleBody+124, 486, 267, 20, small, true)
+	surfaceLabel("Журнал", journalTextX, journalTitleY, 170, journalTitleH, section, false)
+	button("Все события", 774, dashboardJournalY+8, 138, 30, idJournalFilter)
 	createJournal()
 	mainLayoutCollecting = false
 	layoutMainWindow(win)
+	updateSiteCard()
 }
 
+func mainWindowTitle() string { return "XProxy " + appVersion }
 func uiFont(size, weight uintptr) uintptr {
 	h, _, _ := gdi.NewProc("CreateFontW").Call(^size+1, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(utf("Segoe UI"))))
 	return h
@@ -204,17 +214,34 @@ func drawAction(d *drawItem) {
 		label := textOf(d.window)
 		colors := actionColors(d.id, d.state, d.id == idStop && d.window == controls[idStop], d.window == controls[idAdd] || d.window == controls[idSettings])
 		s := func(px int) int32 { return int32(scaleMain(px)) }
-		buttonFrame(d, colors, s)
-		gdi.NewProc("SetTextColor").Call(d.dc, colors.text)
 		gdi.NewProc("SetBkMode").Call(d.dc, 1)
 		buttonFont := actionFont
+		switch d.id {
+		case idTCP, idTest, idSpeed, idCheckAll:
+			buttonFont = mainFonts[2]
+		}
 		if d.window != 0 && (d.window == controls[idStart] || d.window == controls[idStop]) && mainFonts[5] != 0 {
 			buttonFont = mainFonts[5]
 		}
 		old, _, _ := gdi.NewProc("SelectObject").Call(d.dc, buttonFont)
 		defer gdi.NewProc("SelectObject").Call(d.dc, old)
+		if d.id == idProgramTab || d.id == idSitesTab {
+			drawGraphiteTab(d, label)
+			return
+		}
+		buttonFrame(d, colors, s)
+		if d.id == idSettings && d.window == controls[idSettings] && d.window != 0 {
+			drawGraphiteSettingsIcon(d.dc, (d.rect.left+d.rect.right)/2, (d.rect.top+d.rect.bottom)/2, colors.text)
+			return
+		}
+		gdi.NewProc("SetTextColor").Call(d.dc, colors.text)
 		r := d.rect
-		r.left, r.right = r.left+s(7), r.right-s(7)
+		r.left, r.right = r.left+s(5), r.right-s(5)
+		if d.id == idAdd && d.window == controls[idAdd] && d.window != 0 {
+			cx, cy := d.rect.left+s(13), (d.rect.top+d.rect.bottom)/2
+			drawLineSegmentsWithWidth(d.dc, colors.text, 1, [4]int32{cx - s(4), cy, cx + s(5), cy}, [4]int32{cx, cy - s(4), cx, cy + s(5)})
+			r.left += s(17)
+		}
 		call("DrawTextW", d.dc, uintptr(unsafe.Pointer(utf(label))), ^uintptr(0), uintptr(unsafe.Pointer(&r)), 0x8825)
 	})
 }
@@ -290,9 +317,7 @@ func status() {
 			s = "Отключаем XProxy…"
 		}
 	}
-	if h := controls[idStatus]; textOf(h) != s {
-		setText(h, s)
-	}
+	updateDashboardStatus(s)
 	updateSiteCard()
 	setMainButtonVisible(controls[idStart], active == nil && !hasJournal())
 	setMainButtonVisible(controls[idStop], active != nil || hasJournal())
@@ -326,6 +351,9 @@ func status() {
 		}
 		if i == idStart {
 			enable = enable && state.hasRoutes() && globalServer(state) != ""
+		}
+		if i == idProgramTab || i == idSitesTab || i == idJournalFilter {
+			enable = true
 		}
 		var e uintptr
 		if enable {
@@ -520,6 +548,14 @@ func applyRuleState(next State, msg, path string) {
 	})
 }
 func handle(id int) {
+	switch id {
+	case idProgramTab, idSitesTab:
+		updateDashboardTabs(id == idSitesTab, true)
+		return
+	case idJournalFilter:
+		cycleJournalFilter()
+		return
+	}
 	if busy && id != idSettings && id != idHelp && !(id == idStop && siteApplyCancel != nil) {
 		return
 	}
@@ -836,6 +872,8 @@ func wnd(h, m, w, l uintptr) uintptr {
 			drawButtonBuffered(d, drawServerRow)
 		} else if d.id == idRules {
 			drawButtonBuffered(d, drawProgramRow)
+		} else if d.id == idSiteRuleList {
+			drawButtonBuffered(d, drawDashboardSiteRow)
 		} else {
 			drawAction(d)
 		}
@@ -1055,7 +1093,7 @@ func main() {
 	}
 	initDashboardPanels()
 	x, y, width, height := mainWindowBounds()
-	win = call("CreateWindowExW", 0, uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(utf("XProxy "+appVersion+" · Windows x64"))), mainWindowStyle, uintptr(x), uintptr(y), uintptr(width), uintptr(height), 0, 0, instance, 0)
+	win = call("CreateWindowExW", 0, uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(utf(mainWindowTitle()))), mainWindowStyle, uintptr(x), uintptr(y), uintptr(width), uintptr(height), 0, 0, instance, 0)
 	if win == 0 {
 		message("Не удалось создать окно", 0x10)
 		return

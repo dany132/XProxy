@@ -3,7 +3,6 @@
 package main
 
 import (
-	"fmt"
 	"path/filepath"
 	"strings"
 	"unsafe"
@@ -96,13 +95,7 @@ func rebuildProgramList(keep string, defaultFirst bool) {
 	}
 	send(h, 0xb, 1, 0)
 	call("InvalidateRect", h, 0, 1)
-	if programCount != 0 {
-		caption := "Исполняемый файл"
-		if strings.TrimSpace(query) != "" {
-			caption = fmt.Sprintf("Исполняемый файл · %d из %d", len(rows), len(state.Rules))
-		}
-		setText(programCount, caption)
-	}
+	updateDashboardProgramHeadings()
 }
 func setupProgramSearch() {
 	h := controls[idProgramSearch]

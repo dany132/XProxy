@@ -43,7 +43,7 @@ func (tab siteCatalogKind) cue() string {
 
 func (tab siteCatalogKind) hint() string {
 	if tab == tabGeoIP {
-		return "Для IP-адресов назначения.\r\nИмена сайтов по этим наборам не проверяются."
+		return "Для IP-адресов назначения, не для имён сайтов."
 	}
 	return "Для доменов и групп сайтов."
 }
@@ -117,6 +117,7 @@ func showSiteCatalogTab() {
 	setText(siteTabHint, activeSiteCatalog.hint())
 	updateAvailableSiteGroups()
 	setSiteList(siteSelected, *activeSiteCatalog.chosen(), true)
+	updateSiteChosenCount()
 	if view.availableTop < uintptr(len(visibleCatalogGroups)) && view.availableTop > 0 {
 		send(siteAvailable, 0x197, view.availableTop, 0) // LB_SETTOPINDEX
 	}

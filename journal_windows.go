@@ -22,7 +22,7 @@ const (
 	journalTitleY     = dashboardJournalY + 9
 	journalTitleH     = 27 // Same as the other section titles; includes the native font descender.
 	journalTitleGap   = 6
-	journalViewportY  = journalTitleY + journalTitleH + journalTitleGap
+	journalViewportY  = journalTitleY + journalTitleH + journalTitleGap + journalHeaderH
 	journalViewportW  = dashboardEndX - dashboardLeftEdge - 20
 	journalViewportH  = 771 - journalViewportY // Keep the 20px lower inset.
 )
@@ -59,6 +59,7 @@ func createJournal() {
 	}
 	journalLineMetric.hwnd, journalLineMetric.font, journalLineMetric.height = 0, 0, 0
 	h := ctrl(class, "", 0x00200000|0x0004|0x0800|0x0040|0x00010000, 0, journalViewportX, journalViewportY, journalViewportW, journalViewportH, idLog)
+	journalTable = journalTableView{h: h}
 	if hasRichJournal {
 		send(h, 0x443, 0, journalBackground) // EM_SETBKGNDCOLOR
 		send(h, 0x435, 0, 100000)            // EM_EXLIMITTEXT
@@ -80,6 +81,9 @@ func resizeJournalInset() {
 	var r windowRect
 	call("GetClientRect", h, uintptr(unsafe.Pointer(&r)))
 	r = journalTextBounds(r)
+	if hasRichJournal {
+		journalTable.updateWidth(h, journalTableColumns(r.right-r.left))
+	}
 	// RichEdit pins the final pixel at the bottom of its formatting rectangle.
 	// If that rectangle contains a fractional line, bottom-follow exposes the
 	// tail of the preceding line at the top. Keep complete rows and distribute
@@ -162,6 +166,9 @@ func log(s string) {
 func journalLine(s string, failed bool) {
 	h := controls[idLog]
 	if h == 0 {
+		return
+	}
+	if journalTable.append(h, s, failed) {
 		return
 	}
 	follow := journalAtBottom(h)

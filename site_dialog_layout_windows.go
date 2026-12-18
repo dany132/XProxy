@@ -10,7 +10,17 @@ import (
 	"unsafe"
 )
 
-const siteEditorResizeTimer = 171
+const (
+	siteEditorResizeTimer = 171
+	siteCatalogTop        = 153
+	siteCardContentTop    = 231
+	siteListTop           = 287
+	siteCardActionsTop    = 385
+	siteCatalogSplit      = 386
+	siteDomainsTop        = 432
+	siteDomainHintTop     = 543
+	siteFooterTop         = 579
+)
 
 type siteEditorSize struct {
 	Width, Height, DPI int
@@ -74,30 +84,31 @@ func (d *siteEditorLayoutState) childRect(c siteEditorChild) windowRect {
 	left := d.extraW / 2
 	right := d.extraW - left
 	switch {
-	case c.y >= 580: // keep the footer anchored.
+	case c.y >= siteFooterTop:
 		y += d.extraH
-		if c.x >= 510 {
+		if c.class == "BUTTON" {
 			x += d.extraW
-		} else if c.class == "STATIC" {
+		} else if c.x >= 40 {
 			w += d.extraW
 		}
-	case c.y >= 458:
+	case c.y >= siteDomainHintTop:
+		y += d.extraH
+		w += d.extraW
+	case c.y >= siteDomainsTop:
 		y += catalog
+		w += d.extraW
 		if c.class == "EDIT" {
-			w += d.extraW
 			h += domains
-		} else if c.x >= 180 {
-			w += d.extraW
 		}
-	case c.y >= 398:
+	case c.y >= siteCardActionsTop:
 		y += catalog
-		if c.x >= 420 {
+		if c.x >= siteCatalogSplit {
 			x += left
 		} else if c.class == "STATIC" {
 			w += left
 		}
-	case c.y >= 220:
-		if c.x >= 420 {
+	case c.y >= siteCardContentTop:
+		if c.x >= siteCatalogSplit {
 			x += left
 			w += right
 		} else {
@@ -106,20 +117,10 @@ func (d *siteEditorLayoutState) childRect(c siteEditorChild) windowRect {
 		if c.class == "LISTBOX" {
 			h += catalog
 		}
-	case c.y >= 180:
-		if c.class == "BUTTON" && c.x >= 600 {
-			x += d.extraW
-		} else if c.class == "STATIC" {
-			w += d.extraW
-		}
-	case c.y >= 86:
-		if c.x >= 510 {
-			x += d.extraW
-		} else if c.class == "STATIC" {
-			w += d.extraW
-		}
 	default:
-		if c.class == "STATIC" {
+		if c.h == siteChosenCount {
+			x += d.extraW
+		} else if c.class == "STATIC" {
 			w += d.extraW
 		}
 	}
@@ -136,27 +137,27 @@ func siteEditorPaintBox(p *siteDialogPaint, b sitePaintBox) windowRect {
 	if b.field {
 		// Field frames use exactly the same dispatch as their inset child.
 		switch {
-		case b.top >= 458:
+		case b.top >= siteDomainsTop:
 			r.top += int32(cat)
 			r.bottom += int32(cat + dom)
 			r.right += int32(d.extraW)
-		case b.left >= 420:
+		case b.left >= siteCatalogSplit:
 			r.left += int32(d.extraW / 2)
 			r.right += int32(d.extraW)
 			r.bottom += int32(cat)
 		default:
 			r.right += int32(d.extraW / 2)
-			if b.top >= 280 {
+			if b.top >= siteListTop {
 				r.bottom += int32(cat)
 			}
 		}
 		return r
 	}
 	r.right += int32(d.extraW)
-	if b.top >= 458 {
+	if b.top >= siteDomainsTop {
 		r.top += int32(cat)
 		r.bottom += int32(d.extraH)
-	} else if b.top >= 180 {
+	} else if b.top >= siteCatalogTop {
 		r.bottom += int32(cat)
 	}
 	return r

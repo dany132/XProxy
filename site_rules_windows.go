@@ -13,6 +13,7 @@ const (
 	idSiteRules         = 270
 	idSaveSites         = 271
 	idCancelSites       = 272
+	idToggleSites       = 273
 	idSiteSearch        = 274
 	idTabGeoSite        = 277
 	idTabGeoIP          = 278
@@ -23,8 +24,8 @@ const (
 )
 const siteListStyle = 0x210901 // scrolling list with extended selection and no clipped last line
 
-var siteWindow, siteOn, siteSearch, siteAvailable, siteSelected, siteDomains, siteCatalogStatus uintptr
-var siteAddGroupButton, siteRemoveGroupButton, siteDialogFont uintptr
+var siteWindow, siteOn, siteSearch, siteAvailable, siteSelected, siteDomains, siteCatalogStatus, siteChosenCount uintptr
+var siteAddGroupButton, siteRemoveGroupButton, siteDialogFont, siteFooterNote uintptr
 var siteClassRegistered, siteEditable bool
 var dialogSiteCatalog siteCatalog
 var visibleCatalogGroups, chosenSiteGroups, chosenGeoIPGroups []string
@@ -141,13 +142,19 @@ func updateAvailableSiteGroups() {
 	tags, count, loaded := activeSiteCatalog.search(textOf(siteSearch))
 	visibleCatalogGroups = tags
 	setSiteList(siteAvailable, tags, false)
-	s := fmt.Sprintf("Найдено: %d из %d · Ctrl / Shift", len(tags), count)
+	s := fmt.Sprintf("%d из %d · Ctrl / Shift", len(tags), count)
 	if !loaded {
 		s = "База " + activeSiteCatalog.name() + " недоступна."
 	} else if len(tags) == 0 {
-		s = "Ничего не найдено.\r\nПопробуйте другое название."
+		s = "Совпадений нет."
 	}
 	setText(siteCatalogStatus, s)
+}
+
+func updateSiteChosenCount() {
+	if siteChosenCount != 0 {
+		setText(siteChosenCount, fmt.Sprintf("Выбрано: %d", len(*activeSiteCatalog.chosen())))
+	}
 }
 
 func addChosenSiteGroups() {
@@ -171,6 +178,7 @@ func addChosenSiteGroups() {
 	}
 	*chosen = next
 	setSiteList(siteSelected, *chosen, true)
+	updateSiteChosenCount()
 }
 
 func removeChosenSiteGroups() {
@@ -193,6 +201,7 @@ func removeChosenSiteGroups() {
 	}
 	*chosen = next
 	setSiteList(siteSelected, *chosen, true)
+	updateSiteChosenCount()
 }
 
 // Drafting this value does not change Windows or the saved configuration.
@@ -307,6 +316,8 @@ func siteWnd(h, m, w, l uintptr) uintptr {
 		switch id {
 		case idSaveSites:
 			saveSiteRulesFromWindow(h)
+		case idToggleSites:
+			updateSiteFooterHint()
 		case idCancelSites:
 			call("DestroyWindow", h)
 		case idAddSiteGroups:
@@ -335,12 +346,30 @@ func siteWnd(h, m, w, l uintptr) uintptr {
 		siteDialogSurface = nil
 		siteEditor = nil
 		siteWindow, siteDialogFont, siteAvailable, siteSelected, siteCatalogStatus = 0, 0, 0, 0, 0
-		siteOn, siteSearch, siteDomains = 0, 0, 0
+		siteOn, siteSearch, siteDomains, siteChosenCount, siteFooterNote = 0, 0, 0, 0, 0
 		dialogSiteCatalog = nil
 		visibleCatalogGroups, chosenSiteGroups, chosenGeoIPGroups = nil, nil, nil
 		resetSiteCatalogTabs()
 	}
 	return call("DefWindowProcW", h, m, w, l)
+}
+
+func updateSiteFooterHint() {
+	note := "Сохранённые правила вступят в силу при подключении."
+	enabled := send(siteOn, 0xf0, 0, 0) == 1
+	if !siteEditable {
+		note = "Сначала нажмите «Отключить» для восстановления сеанса."
+	} else if active != nil {
+		switch {
+		case !enabled && !state.Sites.Enabled:
+			note = "Текущее подключение не изменится."
+		case !enabled && len(state.Rules) == 0:
+			note = "Если выключить все правила, XProxy отключится."
+		default:
+			note = "После сохранения XProxy переподключится к тому же серверу."
+		}
+	}
+	setText(siteFooterNote, note)
 }
 
 func makeSiteRulesWindow() bool {
@@ -352,57 +381,51 @@ func makeSiteRulesWindow() bool {
 	chosenSiteGroups = append([]string(nil), state.Sites.Categories...)
 	chosenGeoIPGroups = append([]string(nil), state.Sites.IPGroups...)
 	var scale int
-	siteWindow, siteDialogFont, scale = createSiteDialog("XProxySiteRules", "Правила сайтов", &siteClassRegistered, siteWnd, win, 840, 669)
+	siteWindow, siteDialogFont, scale = createSiteDialog("XProxySiteRules", "Правила сайтов", &siteClassRegistered, siteWnd, win, 760, 633)
 	if siteWindow == 0 {
 		return false
 	}
 	add := siteEditorAdd(siteChild(siteWindow, siteDialogFont, scale))
 	p := newSiteDialogPaint(scale, siteDialogFont)
 	siteDialogSurface = p
-	p.boxes = append(p.boxes,
-		sitePaintBox{20, 86, 820, 169, false},
-		sitePaintBox{20, 181, 820, 446, false},
-		sitePaintBox{20, 458, 820, 573, false},
-	)
-	p.label(add, "Правила сайтов", siteBase, siteText, p.titleFont, 22, 17, 796, 35)
-	p.label(add, "Выберите, какие сайты и IP-адреса идут через сервер XProxy.", siteBase, siteMuted, 0, 23, 55, 794, 23)
-	siteOn = add("BUTTON", "Включить правила сайтов", 0x10003, 0, 35, 95, 475, 27, 0)
+	p.boxes = append(p.boxes, sitePaintBox{20, siteCatalogTop, 740, 421, false})
+	p.dividers = []sitePaintDivider{{0, 81, 760, false}, {33, 223, 727, false}, {0, siteFooterTop, 760, true}}
+	p.label(add, "Правила сайтов", siteBase, siteText, p.titleFont, 22, 16, 714, 34)
+	p.label(add, "Выберите готовые наборы или добавьте свои домены.", siteBase, siteMuted, p.smallFont, 22, 51, 714, 22)
+	siteOn = add("BUTTON", "Применять правила сайтов автоматически в Windows", 0x10003, 0, 22, 94, 640, 26, idToggleSites)
 	send(siteOn, 0x30, p.actionFont, 1)
-	p.labels[siteOn] = sitePaintLabel{siteCard, siteText}
+	p.labels[siteOn] = sitePaintLabel{siteBase, siteText}
 	if state.Sites.Enabled {
 		send(siteOn, 0xf1, 1, 0)
 	}
-	applyHint := "Вступят в силу при подключении"
-	if active != nil && siteEditable {
-		applyHint = "Сохранение переподключит XProxy"
-	}
-	p.label(add, applyHint, siteCard, siteMuted, p.smallFont, 520, 100, 282, 21)
-	p.label(add, "XProxy временно включает системный прокси Windows. Расширение не нужно.", siteCard, siteMuted, p.smallFont, 37, 127, 765, 19)
-	p.label(add, "При отключении XProxy вернёт прежние параметры.", siteCard, siteMuted, p.smallFont, 37, 147, 765, 19)
-	siteTabButtons[tabGeoSite] = p.button(add, "Каталог GeoSite", siteCard, 36, 193, 151, 31, idTabGeoSite)
-	siteTabButtons[tabGeoIP] = p.button(add, "Каталог GeoIP", siteCard, 197, 193, 151, 31, idTabGeoIP)
-	siteTabHint = p.label(add, "", siteCard, siteMuted, p.smallFont, 369, 193, 429, 36)
-	p.label(add, "Доступные наборы", siteCard, siteMuted, p.smallFont, 37, 230, 364, 20)
-	p.label(add, "Выбранные наборы", siteCard, siteMuted, p.smallFont, 430, 230, 368, 20)
-	siteSearch = p.input(add, "EDIT", "", 0x30080, 36, 252, 364, 32, idSiteSearch)
+	p.label(add, "XProxy временно включает прокси Windows и возвращает прежние параметры при отключении.", siteBase, siteMuted, p.smallFont, 22, 122, 714, 20)
+
+	p.label(add, "Каталог правил", siteCard, siteText, p.headingFont, 33, 164, 292, 24)
+	siteChosenCount = p.labelRight(add, "", siteCard, siteMuted, p.smallFont, 534, 169, 190, 18)
+	siteTabButtons[tabGeoSite] = p.button(add, "GeoSite", siteCard, 30, 190, 82, 33, idTabGeoSite)
+	siteTabButtons[tabGeoIP] = p.button(add, "GeoIP", siteCard, 116, 190, 71, 33, idTabGeoIP)
+	siteTabHint = p.label(add, "", siteCard, siteMuted, p.smallFont, 206, 197, 519, 22)
+	p.label(add, "Доступные наборы", siteCard, siteMuted, p.smallFont, 33, siteCardContentTop, 329, 19)
+	p.label(add, "Выбранные наборы", siteCard, siteMuted, p.smallFont, 391, siteCardContentTop, 334, 19)
+	siteSearch = p.input(add, "EDIT", "", 0x30080, 33, 251, 333, 30, idSiteSearch)
 	send(siteSearch, 0xc5, 80, 0)
-	siteAvailable = p.input(add, "LISTBOX", "", siteListStyle, 36, 290, 364, 105, idSiteAvailableList)
-	siteSelected = p.input(add, "LISTBOX", "", siteListStyle, 430, 252, 373, 143, idSiteSelectedList)
-	siteAddGroupButton = p.button(add, "Добавить →", siteCard, 36, 402, 124, 32, idAddSiteGroups)
-	siteRemoveGroupButton = p.button(add, "Убрать наборы", siteCard, 430, 402, 181, 32, idRemoveSiteGroups)
-	siteCatalogStatus = p.label(add, "", siteCard, siteMuted, p.smallFont, 173, 407, 238, 31)
-	p.label(add, "Свои домены", siteCard, siteText, p.headingFont, 36, 466, 152, 25)
-	p.label(add, "Через запятую, точку с запятой или с новой строки. Без https:// и путей.", siteCard, siteMuted, p.smallFont, 191, 465, 609, 17)
-	p.label(add, "Например: example.com, video.example.org", siteCard, siteMuted, p.smallFont, 191, 481, 609, 16)
-	siteDomains = p.input(add, "EDIT", strings.Join(state.Sites.Domains, "\r\n"), 0x211044, 36, 497, 767, 65, 0)
+	siteAvailable = p.input(add, "LISTBOX", "", siteListStyle, 33, siteListTop, 333, 93, idSiteAvailableList)
+	siteSelected = p.input(add, "LISTBOX", "", siteListStyle, 391, 251, 335, 129, idSiteSelectedList)
+	siteAddGroupButton = p.button(add, "Добавить →", siteCard, 32, siteCardActionsTop, 117, 29, idAddSiteGroups)
+	siteRemoveGroupButton = p.button(add, "Убрать наборы", siteCard, 390, siteCardActionsTop, 139, 29, idRemoveSiteGroups)
+	siteCatalogStatus = p.label(add, "", siteCard, siteMuted, p.smallFont, 158, 390, 207, 22)
+
+	p.label(add, "Свои домены", siteBase, siteText, p.headingFont, 22, siteDomainsTop, 714, 25)
+	siteDomains = p.input(add, "EDIT", strings.Join(state.Sites.Domains, "\r\n"), 0x211044, 22, 460, 716, 79, 0)
 	send(siteDomains, 0xc5, 16384, 0)
-	note := "Совпадения идут через сервер. Чтобы не проксировать весь браузер, не добавляйте его по EXE."
-	if !siteEditable {
-		note = "Прежний сеанс требует восстановления. Нажмите «Отключить» и откройте настройки снова."
-	}
-	p.label(add, note, siteBase, siteMuted, 0, 23, 586, 796, 23)
-	p.button(add, "Закрыть", siteBase, 579, 619, 112, 35, idCancelSites)
-	saveButton := p.button(add, "Сохранить", siteBase, 701, 619, 119, 35, idSaveSites)
+	p.label(add, "Через запятую, точку с запятой или с новой строки. Без https://, порта и пути.", siteBase, siteMuted, p.smallFont, 22, siteDomainHintTop, 715, 17)
+	p.label(add, "Например: example.com, video.example.org", siteBase, siteMuted, p.smallFont, 22, 560, 715, 17)
+
+	p.label(add, "ⓘ", siteBase, siteWarm, p.actionFont, 22, 592, 19, 20)
+	siteFooterNote = p.label(add, "", siteBase, siteMuted, p.smallFont, 44, 592, 480, 28)
+	p.button(add, "Отмена", siteBase, 542, 585, 85, 32, idCancelSites)
+	saveButton := p.button(add, "Сохранить", siteBase, 635, 585, 103, 32, idSaveSites)
+	updateSiteFooterHint()
 	showSiteCatalogTab()
 	if !siteEditable {
 		for _, c := range []uintptr{siteOn, siteAddGroupButton, siteRemoveGroupButton, siteDomains, saveButton} {

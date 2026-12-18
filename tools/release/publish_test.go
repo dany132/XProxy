@@ -61,7 +61,16 @@ func createPublisherStage(t *testing.T) string {
 }
 
 func TestPublisherValidatesSignedFilesBeforeNetwork(t *testing.T) {
+	for _, tag := range []string{fixtureTag, "v0.7.3"} {
+		t.Run(tag, func(t *testing.T) { testPublisherSignedFiles(t, tag) })
+	}
+}
+
+func testPublisherSignedFiles(t *testing.T, tag string) {
+	t.Helper()
 	s, d := createPublisherStage(t), t.TempDir()
+	version := strings.TrimPrefix(tag, "v")
+	writeFixture(t, filepath.Join(s, "app_version.go"), []byte(fmt.Sprintf("package main\nconst appVersion = %q\n", version)))
 	notes := filepath.Join(t.TempDir(), "notes.txt")
 	writeFixture(t, notes, []byte("Portable settings and updater fixture.\n"))
 	pub, pvt, e := ed25519.GenerateKey(rand.Reader)
@@ -70,18 +79,18 @@ func TestPublisherValidatesSignedFilesBeforeNetwork(t *testing.T) {
 	}
 	defer clear(pvt)
 	fixture := filepath.Join(t.TempDir(), "harmless.go")
-	writeFixture(t, fixture, []byte(fmt.Sprintf("package main\nfunc main(){println(%q,%q,%q)}\n", publisherRepo, hex.EncodeToString(pub), strings.TrimPrefix(fixtureTag, "v"))))
+	writeFixture(t, fixture, []byte(fmt.Sprintf("package main\nfunc main(){println(%q,%q,%q)}\n", publisherRepo, hex.EncodeToString(pub), version)))
 	goTool := filepath.Join(runtime.GOROOT(), "bin", "go")
 	if runtime.GOOS == "windows" {
 		goTool += ".exe"
 	}
-	exe := filepath.Join(d, assetName(strings.TrimPrefix(fixtureTag, "v")))
+	exe := filepath.Join(d, assetName(version))
 	cmd := exec.Command(goTool, "build", "-ldflags", "-H windowsgui", "-o", exe, fixture)
 	cmd.Env = isolatedBuildEnv(os.Environ())
 	if b, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("fixture PE: %v: %s", err, b)
 	}
-	raw, sig, err := signExecutable(exe, publisherRepo, strings.TrimPrefix(fixtureTag, "v"), pvt)
+	raw, sig, err := signExecutable(exe, publisherRepo, version, pvt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +104,7 @@ func TestPublisherValidatesSignedFilesBeforeNetwork(t *testing.T) {
 		writeFixture(t, filepath.Join(d, f), b)
 	}
 	plan, err := signedReleasePlan(s, d, fixtureCommitSHA, notes, pub)
-	if err != nil || len(plan.files) != 5 || plan.tag != fixtureTag || !plan.preview || !strings.Contains(plan.body, "xproxy-release-publisher:v1") {
+	if err != nil || len(plan.files) != 5 || plan.tag != tag || plan.preview != strings.Contains(version, "-preview.") || !strings.Contains(plan.body, "xproxy-release-publisher:v1") {
 		t.Fatalf("valid signed release rejected: %v", err)
 	}
 	writeFixture(t, filepath.Join(d, "extra.txt"), []byte("must not be uploaded"))
@@ -227,9 +236,11 @@ func TestPublisherNeverFollowsRedirectOrEchoesResponse(t *testing.T) {
 	}
 }
 
-func mockPlan() releasePlan {
-	r := releasePlan{tag: fixtureTag, commit: fixtureCommitSHA, preview: true, title: "fixture title", body: "fixture body"}
-	for _, name := range []string{"LICENSE", "THIRD_PARTY.md", assetName(strings.TrimPrefix(fixtureTag, "v")), manifestName, signatureName} {
+func mockPlan() releasePlan { return mockPlanForTag(fixtureTag) }
+
+func mockPlanForTag(tag string) releasePlan {
+	r := releasePlan{tag: tag, commit: fixtureCommitSHA, preview: strings.Contains(tag, "-preview."), title: "fixture title", body: "fixture body"}
+	for _, name := range []string{"LICENSE", "THIRD_PARTY.md", assetName(strings.TrimPrefix(tag, "v")), manifestName, signatureName} {
 		data := []byte("fixture data for " + name)
 		sum := sha256.Sum256(data)
 		r.files = append(r.files, releaseFile{name, data, "sha256:" + hex.EncodeToString(sum[:])})
@@ -289,10 +300,10 @@ func (f *publisherMock) roundTrip(req *http.Request) (*http.Response, error) {
 			f.t.Fatal(err)
 		}
 		if f.release != nil || body["tag_name"] != p.tag || body["target_commitish"] != p.commit ||
-			body["body"] != p.body || body["draft"] != true || body["prerelease"] != true || body["make_latest"] != "false" {
+			body["body"] != p.body || body["draft"] != true || body["prerelease"] != p.preview || body["make_latest"] != "false" {
 			f.t.Fatal("unexpected draft creation")
 		}
-		f.release = &githubRelease{ID: 31, Tag: p.tag, Target: p.commit, Draft: true, Prerelease: true, Name: p.title, Body: p.body}
+		f.release = &githubRelease{ID: 31, Tag: p.tag, Target: p.commit, Draft: true, Prerelease: p.preview, Name: p.title, Body: p.body}
 		return publisherResponse(201, f.release), nil
 	case req.Method == "POST" && path == publisherPath+"/releases/31/assets" && req.URL.Host == "uploads.github.com":
 		var want releaseFile
@@ -324,7 +335,11 @@ func (f *publisherMock) roundTrip(req *http.Request) (*http.Response, error) {
 		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 			f.t.Fatal(err)
 		}
-		if f.release == nil || !f.release.Draft || len(f.release.Assets) != len(p.files) || len(body) != 2 || body["draft"] != false || body["make_latest"] != "false" {
+		latest := "legacy"
+		if p.preview {
+			latest = "false"
+		}
+		if f.release == nil || !f.release.Draft || len(f.release.Assets) != len(p.files) || len(body) != 2 || body["draft"] != false || body["make_latest"] != latest {
 			f.t.Fatal("publish attempted before verification")
 		}
 		if _, err := matchRelease(p, *f.release, true); err != nil {
@@ -375,5 +390,13 @@ func TestPublisherRefusesConflictingTagAndAssets(t *testing.T) {
 				t.Fatalf("unsafe state allowed: err=%v patches=%d writes=%d", err, m.patches, m.writes)
 			}
 		})
+	}
+}
+
+func TestPublisherStableReleaseIsNotPreview(t *testing.T) {
+	mock := publisherMock{t: t, plan: mockPlanForTag("v0.7.3")}
+	c := publisherHTTP{publisherClient(publisherRoundTrip(mock.roundTrip)), "synthetic"}
+	if err := c.publish(context.Background(), mock.plan); err != nil || mock.patches != 1 || mock.release.Draft || mock.release.Prerelease || mock.writes != 7 {
+		t.Fatalf("stable release not verified as non-preview: %v", err)
 	}
 }

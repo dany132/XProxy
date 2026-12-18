@@ -45,6 +45,8 @@ geoip_catalog.go
 geoip_catalog_windows.go
 geoip_windows_test.go
 journal_view_windows_test.go
+journal_table_windows.go
+journal_table_windows_test.go
 journal_windows.go
 main_layout_windows.go
 main_layout_windows_test.go

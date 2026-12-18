@@ -19,10 +19,10 @@ type dashboardRatios struct {
 
 const (
 	dashboardRatioUnit  = 10000
-	dashboardMinServers = 348
-	dashboardMinRules   = 420
-	dashboardMinWork    = 300
-	dashboardMinJournal = 145 // Preserve the minimum text area with the taller title and gap.
+	dashboardMinServers = 404
+	dashboardMinRules   = 390
+	dashboardMinWork    = 306
+	dashboardMinJournal = 169 // Preserve the minimum text area with the taller title and gap.
 )
 const (
 	dashboardNoSplit = iota
@@ -89,7 +89,7 @@ func flushDashboardPanels() error {
 
 // Both layout and mouse handling use the same available units and minima.
 func dashboardPanelExtents(width, height int) (totalX, totalY, baseX, baseY, availX, availY int) {
-	baseX = scaleMain(432) - scaleMain(dashboardLeftEdge)
+	baseX = scaleMain(dashboardServerEdge) - scaleMain(dashboardLeftEdge)
 	baseY = scaleMain(dashboardPaneBottom) - scaleMain(dashboardPaneY)
 	availX = max(0, width-scaleMain(mainClientWidth))
 	availY = max(0, height-scaleMain(mainClientHeight))
@@ -119,7 +119,7 @@ func savedPanelSize(ratio, total, defaultSize, firstMin, secondMin int) int {
 }
 func dashboardPanelDeltas(width, height int, p dashboardRatios) (left, right, pane, journal int) {
 	tx, ty, bx, by, dx, dy := dashboardPanelExtents(width, height)
-	left = savedPanelSize(p.Servers, tx, bx+dx*44/100, scaleMain(dashboardMinServers), scaleMain(dashboardMinRules)) - bx
+	left = savedPanelSize(p.Servers, tx, bx+dx*56/100, scaleMain(dashboardMinServers), scaleMain(dashboardMinRules)) - bx
 	pane = savedPanelSize(p.Work, ty, by+dy*3/5, scaleMain(dashboardMinWork), scaleMain(dashboardMinJournal)) - by
 	return left, dx - left, pane, dy - pane
 }
@@ -139,7 +139,7 @@ func dashboardSplitRects() (vertical, horizontal windowRect) {
 	left, right, pane, _ := dashboardExtra()
 	sc := func(n int) int32 { return int32(scaleMain(n)) }
 	vertical = windowRect{
-		left: sc(432) + int32(left), top: sc(dashboardPaneY),
+		left: sc(dashboardServerEdge) + int32(left), top: sc(dashboardPaneY),
 		right: sc(dashboardRuleEdge) + int32(left), bottom: sc(dashboardPaneBottom) + int32(pane),
 	}
 	horizontal = windowRect{

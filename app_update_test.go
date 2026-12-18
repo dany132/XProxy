@@ -230,3 +230,95 @@ func TestXProxyNonAdjacentReleaseSelection(t *testing.T) {
 		})
 	}
 }
+
+func TestXProxyStableReleaseChannelSelection(t *testing.T) {
+	entry := func(version string, draft, prerelease, complete bool) appGitHubRelease {
+		r := appGitHubRelease{Tag: "v" + version, Draft: draft, Prerelease: prerelease}
+		names := []string{appUpdateManifestAsset, appUpdateSignatureAsset}
+		if complete {
+			names = append(names, appReleaseAssetName(version))
+		}
+		for _, name := range names {
+			r.Assets = append(r.Assets, struct {
+				Name string `json:"name"`
+			}{name})
+		}
+		return r
+	}
+	for _, tc := range []struct {
+		name, current, newest string
+		extra                 []appGitHubRelease
+	}{
+		{"preview16-to-stable", "0.7.2-preview.16", "0.7.3", []appGitHubRelease{
+			entry("0.7.2-preview.17", false, true, true),
+			entry("0.7.3-preview.9", false, true, true),
+			entry("0.7.4", false, false, false),
+			entry("0.7.5", true, false, true),
+			entry("0.7.6", false, true, true),
+		}},
+		{"stable-waits-for-next-stable", "0.7.3", "", []appGitHubRelease{
+			entry("0.7.3", false, false, true),
+			entry("0.7.4-preview.1", false, true, true),
+			entry("0.7.5-preview.1", false, false, true),
+		}},
+		{"stable-to-next-stable", "0.7.3", "0.7.4", []appGitHubRelease{
+			entry("0.7.2-preview.17", false, true, true),
+			entry("0.7.5-preview.1", false, true, true),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr, priv, m, _, _ := appUpdateTestSigned(t, bytes.Repeat([]byte{7}, 2048))
+			defer clear(priv)
+			m.Version, m.Asset = tc.newest, appReleaseAssetName(tc.newest)
+			raw, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sig := []byte(hex.EncodeToString(ed25519.Sign(priv, raw)))
+			entries := tc.extra
+			var manifestURL, signatureURL string
+			if tc.newest != "" {
+				entries = append(entries, entry(tc.newest, false, false, true))
+				manifestURL = appDownloadURL(tr, "v"+tc.newest, appUpdateManifestAsset)
+				signatureURL = appDownloadURL(tr, "v"+tc.newest, appUpdateSignatureAsset)
+			}
+			listRaw, err := json.Marshal(entries)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			api := "https://api.github.com/repos/" + tr.repo + "/releases?per_page=30"
+			client := &http.Client{Transport: appUpdateTestTransport(func(req *http.Request) (*http.Response, error) {
+				endpoint := req.URL.String()
+				got = append(got, endpoint)
+				var data []byte
+				switch endpoint {
+				case api:
+					data = listRaw
+				case manifestURL:
+					data = raw
+				case signatureURL:
+					data = sig
+				default:
+					return nil, fmt.Errorf("unexpected request: %s", endpoint)
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(data)), ContentLength: int64(len(data)), Header: make(http.Header)}, nil
+			})}
+			r, err := checkAppRelease(context.Background(), client, tr, tc.current)
+			want := []string{api}
+			if tc.newest == "" {
+				if r != nil || err != nil {
+					t.Fatalf("stable channel offered a preview: %v %v", r, err)
+				}
+			} else {
+				if err != nil || r == nil || r.Version != tc.newest || r.tag != "v"+tc.newest {
+					t.Fatalf("stable destination %s not selected directly: %v %v", tc.newest, r, err)
+				}
+				want = append(want, manifestURL, signatureURL)
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("requests %v, want %v", got, want)
+			}
+		})
+	}
+}

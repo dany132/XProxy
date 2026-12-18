@@ -135,12 +135,32 @@ func TestModernWindowRendering(t *testing.T) {
 			}
 			frame := mainFrame(systemDPI())
 			w, h := scaleMain(mainClientWidth), scaleMain(mainClientHeight)
-			win = call("CreateWindowExW", 0, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(utf("XProxy · тестовый рендер"))), mainWindowStyle, 0, 0, uintptr(w+int(frame.right-frame.left)), uintptr(h+int(frame.bottom-frame.top)), 0, 0, instance, 0)
+			win = call("CreateWindowExW", 0, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(utf(mainWindowTitle()))), mainWindowStyle, 0, 0, uintptr(w+int(frame.right-frame.left)), uintptr(h+int(frame.bottom-frame.top)), 0, 0, instance, 0)
 			if win == 0 {
 				t.Fatal("cannot create hidden window")
 			}
 			defer call("DestroyWindow", win)
+			if got := textOf(win); got != "XProxy "+appVersion || strings.Contains(got, " x64") || strings.Contains(got, "Windows") {
+				t.Fatalf("unexpected native caption: %q", got)
+			}
 			makeUI()
+			oldState := state
+			state.Sites = SiteRules{Enabled: true, AutoBrowser: true, Categories: []string{"youtube"}, IPGroups: []string{"private"}, Domains: []string{"example.org"}}
+			updateSiteCard()
+			send(win, 0x111, idSitesTab, controls[idSitesTab])
+			if !dashboardShowSites || dashboardControlVisible(controls[idRules]) || !dashboardControlVisible(controls[idSiteRuleList]) ||
+				!dashboardControlVisible(controls[idSitesInMain]) || send(controls[idSiteRuleList], 0x18b, 0, 0) != 3 ||
+				textOf(programCount) != "Тип" || textOf(mainRuleLabel) != "Правило" {
+				t.Fatal("the native sites tab did not open a populated rules list")
+			}
+			send(win, 0x111, idProgramTab, controls[idProgramTab])
+			if dashboardShowSites || !dashboardControlVisible(controls[idRules]) || dashboardControlVisible(controls[idSiteRuleList]) ||
+				!dashboardControlVisible(controls[idBrowse]) || !dashboardControlVisible(controls[idRunning]) ||
+				textOf(programCount) != "Исполняемый файл" || textOf(mainRuleLabel) != "Путь" {
+				t.Fatal("the native programs tab lost its controls")
+			}
+			state = oldState
+			updateSiteCard()
 			for id, control := range controls {
 				r := controlClientRect(win, control)
 				if r.left < 0 || r.top < 0 || r.right > int32(w) || r.bottom > int32(h) {
@@ -166,6 +186,9 @@ func TestModernWindowRendering(t *testing.T) {
 				if loaded := send(ch, 0x31, 0, 0); loaded == 0 || loaded != headerButtonFont || loaded != actionFont {
 					t.Errorf("header typography is inconsistent on %d", id)
 				}
+				if id == idSettings && textOf(ch) != "Настройки" {
+					t.Fatal("native gear lost its accessible name")
+				}
 				label := utf(textOf(ch))
 				sel := gdi.NewProc("SelectObject")
 				old, _, _ := sel.Call(surface.dc, headerButtonFont)
@@ -173,7 +196,7 @@ func TestModernWindowRendering(t *testing.T) {
 				gdi.NewProc("GetTextExtentPoint32W").Call(surface.dc, uintptr(unsafe.Pointer(label)), uintptr(len(syscall.StringToUTF16(textOf(ch)))-1), uintptr(unsafe.Pointer(&size)))
 				sel.Call(surface.dc, old)
 				padding := 14
-				if int(size.X) > w-scaleMain(padding) || size.Y >= int32(h-4) {
+				if id != idSettings && (int(size.X) > w-scaleMain(padding) || size.Y >= int32(h-4)) {
 					t.Errorf("button caption clips at %d: %v in %dx%d", scale, size, w, h)
 				}
 				for _, state := range []uint32{0, dFocus, dPressed, dHot, dDisabled, dDisabled | dFocus} {
@@ -205,6 +228,7 @@ func renderModernPreview(t *testing.T, dir string, scale, w, h int) error {
 	state = State{
 		Profiles:          []Profile{{ID: "demo-active", Name: "Домашний сервер", Kind: "VLESS", Host: "proxy.example.test", Port: 443}, {ID: "demo-standby", Name: "Резервный сервер", Kind: "SOCKS5", Host: "backup.example.test", Port: 1080}, {ID: "demo-untested", Name: "Новый сервер", Kind: "SOCKS5", Host: "new.example.test", Port: 1080}},
 		SelectedProfileID: "demo-active",
+		Rules:             []Rule{{Path: `C:\Программы\Discord\Discord.exe`, ProfileID: "demo-active"}, {Path: `C:\Программы\Telegram\Telegram.exe`, ProfileID: "demo-active"}},
 		Sites:             SiteRules{Enabled: true, AutoBrowser: true, Categories: []string{"openai", "youtube"}, Domains: []string{"docs.example.org"}},
 	}
 	metrics = map[string]serverMetrics{"demo-active": {"17 мс", "52 мс", "112 Мбит/с"}, "demo-standby": {"34 мс", "83 мс", ""}}
@@ -212,7 +236,9 @@ func renderModernPreview(t *testing.T, dir string, scale, w, h int) error {
 		{name: "Discord.exe", path: `C:\Программы\Discord\Discord.exe`},
 		{name: "Telegram.exe", path: `C:\Программы\Telegram\Telegram.exe`},
 	}
-	setText(controls[idStatus], "Нет активного подключения")
+	updateDashboardStatus("Подключено")
+	setMainButtonVisible(controls[idStart], false)
+	setMainButtonVisible(controls[idStop], true)
 
 	updateSiteCard()
 	drawDashboard(s.dc, windowRect{right: int32(w), bottom: int32(h)})
@@ -253,18 +279,30 @@ func renderModernPreview(t *testing.T, dir string, scale, w, h int) error {
 			call("DrawTextW", s.dc, uintptr(unsafe.Pointer(utf("Найти по имени программы или пути"))), ^uintptr(0), uintptr(unsafe.Pointer(&r)), 0x8824)
 			sel.Call(s.dc, old)
 		case id == idLog:
-			outlineFill(s.dc, r, journalBackground)
-			sel := gdi.NewProc("SelectObject")
-			old, _, _ := sel.Call(s.dc, font)
-			gdi.NewProc("SetBkMode").Call(s.dc, 1)
-			gdi.NewProc("SetTextColor").Call(s.dc, secondaryText)
-			content := journalTextBounds(r)
-			for i, text := range []string{"17:00:00  Готово к настройке.", "17:00:02  Discord.exe • TCP • Передано через прокси", "17:00:05  Telegram.exe • UDP • Передано через прокси"} {
-				row := content
-				row.top += int32(scaleMain(i * 21))
-				call("DrawTextW", s.dc, uintptr(unsafe.Pointer(utf(text))), ^uintptr(0), uintptr(unsafe.Pointer(&row)), 0x8820)
+			before, previousText := journalTable, textOf(child)
+			fixture := journalTableView{h: child, cols: journalCurrentCols(child)}
+			for i, entry := range []struct {
+				raw    string
+				failed bool
+			}{
+				{"Фильтр запущен. Для уже открытых программ закройте их и запустите заново.", false},
+				{"ChatGPT.exe → example.com:443 · TCP · Маршрут: прокси", false},
+				{"Правила сайтов сохранены. Выполнено переподключение к тому же серверу.", false},
+				{"Сетевой фильтр · соединение отклонено", true},
+				{"Telegram.exe → video.example.org:443 · TCP · Маршрут: прокси", false},
+			} {
+				fixture.add(classifyJournal(fmt.Sprintf("18:04:%02d", i+12), entry.raw, entry.failed))
 			}
-			sel.Call(s.dc, old)
+			fixture.render(child)
+			gdi.NewProc("SetViewportOrgEx").Call(s.dc, uintptr(r.left), uintptr(r.top), 0)
+			send(child, 0x317, s.dc, 0x0c) // WM_PRINT with native RichEdit tabs and formatting.
+			gdi.NewProc("SetViewportOrgEx").Call(s.dc, 0, 0, 0)
+			if before.h == child && hasRichJournal && !before.external {
+				before.render(child)
+			} else {
+				setText(child, previousText)
+			}
+			journalTable = before
 		default:
 			if cap := strings.TrimSpace(textOf(child)); cap != "" {
 				sel := gdi.NewProc("SelectObject")

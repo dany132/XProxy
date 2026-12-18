@@ -41,8 +41,19 @@ func TestSiteDialogOnlyOffersAutomaticMode(t *testing.T) {
 			foundAutoNotice = true
 		}
 	}
-	if !foundAutoNotice || len(siteDialogSurface.boxes) < 7 {
+	if !foundAutoNotice || len(siteDialogSurface.boxes) != 5 || len(siteDialogSurface.dividers) != 3 {
 		t.Fatal("no automatic-mode explanation or panel hierarchy")
+	}
+	if got := textOf(siteChosenCount); got != "Выбрано: 1" {
+		t.Fatalf("selection counter: %q", got)
+	}
+	switchSiteCatalog(tabGeoIP)
+	if got := textOf(siteChosenCount); got != "Выбрано: 0" {
+		t.Fatalf("GeoIP selection counter: %q", got)
+	}
+	switchSiteCatalog(tabGeoSite)
+	if got := textOf(siteChosenCount); got != "Выбрано: 1" {
+		t.Fatalf("GeoSite selection counter after round trip: %q", got)
 	}
 	assertSiteControlGeometry(t, siteWindow)
 	draft := siteRulesDraft()
@@ -124,15 +135,21 @@ func renderSiteDialog(t *testing.T, w uintptr, path string) {
 		switch class {
 		case "BUTTON":
 			x, y, k := area.left+int32(p.px(3)), area.top+int32(p.px(5)), int32(p.px(16))
-			fill := uintptr(backgroundColor)
+			fill := uintptr(siteGraphiteField)
 			if send(child, 0xf0, 0, 0) == 1 {
-				fill = accentColor
+				fill = siteGraphiteWarm
 			}
 			radius := uintptr(p.px(5))
 			if style&15 == 9 {
 				radius = uintptr(k)
 			}
-			roundedShape(s.dc, windowRect{x, y, x + k, y + k}, fill, outlineColor, radius)
+			roundedShape(s.dc, windowRect{x, y, x + k, y + k}, fill, siteGraphiteBorder, radius)
+			if send(child, 0xf0, 0, 0) == 1 {
+				check := windowRect{x + 1, y - 1, x + k, y + k}
+				gdi.NewProc("SetTextColor").Call(s.dc, siteGraphiteInk)
+				paint("✓", check, 0x825)
+				gdi.NewProc("SetTextColor").Call(s.dc, siteGraphiteText)
+			}
 			area.left = x + k + int32(p.px(8))
 			paint(textOf(child), area, 0x824)
 		case "LISTBOX":
@@ -168,7 +185,11 @@ func renderSiteDialog(t *testing.T, w uintptr, path string) {
 				paint(v, area, 0x810)
 			}
 		default:
-			paint(textOf(child), area, 0x810)
+			flags := uintptr(0x810)
+			if style&0x1f == 2 {
+				flags |= 2
+			} // SS_RIGHT
+			paint(textOf(child), area, flags)
 		}
 		if prev != 0 {
 			gdi.NewProc("SelectObject").Call(s.dc, prev)

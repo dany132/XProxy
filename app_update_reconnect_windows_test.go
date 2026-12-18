@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -155,7 +156,12 @@ func TestAppUpdateNativeRestartTransfersResume(t *testing.T) {
 func TestAppUpdateVerifiedPackageMayStopOnlyOriginalSession(t *testing.T) {
 	active := appUpdateOrigin{run: &coreRun{}, config: appUpdateResume{1}, resume: appUpdateResume{2}}
 	inactive := appUpdateOrigin{config: appUpdateResume{1}}
-	ready := appUpdateResult{stage: "test-stage", release: &appRelease{appReleaseManifest: appReleaseManifest{Version: "0.7.2-preview.9999"}}}
+	current, ok := parseAppReleaseVersion(appVersion)
+	if !ok {
+		t.Fatalf("invalid appVersion in test build: %s", appVersion)
+	}
+	nextStable := fmt.Sprintf("%d.%d.%d", current[0], current[1], current[2]+1)
+	ready := appUpdateResult{stage: "test-stage", release: &appRelease{appReleaseManifest: appReleaseManifest{Version: nextStable}}}
 	failed := ready
 	failed.err = errors.New("validation failed")
 	noStage := ready

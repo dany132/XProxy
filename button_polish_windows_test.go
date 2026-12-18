@@ -14,7 +14,7 @@ func TestButtonHoverHasNoWhiteFlash(t *testing.T) {
 		normal := actionColors(id, 0, connected, true)
 		for _, state := range []uint32{dHot, dPressed, dFocus} {
 			c := actionColors(id, state, connected, true)
-			if chan0(c.fill) > 215 || chan0(c.fill)-chan0(normal.fill) > 16 || chan0(normal.fill)-chan0(c.fill) > 16 {
+			if (id != idStart && chan0(c.fill) > 215) || chan0(c.fill)-chan0(normal.fill) > 16 || chan0(normal.fill)-chan0(c.fill) > 16 {
 				t.Errorf("control %d jumps from %#x to %#x in state %#x", id, normal.fill, c.fill, state)
 			}
 		}

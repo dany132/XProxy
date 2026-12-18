@@ -49,7 +49,7 @@ func TestFormalThemeUsesNeutralSurfaces(t *testing.T) {
 		r, g, b := int(c&255), int(c>>8&255), int(c>>16&255)
 		return max(r, g, b)-min(r, g, b) <= 10
 	}
-	for _, c := range []uintptr{backgroundColor, panelColor, dashboardListColor, dashboardAltColor, siteCardColor, siteBorderColor, journalBackground, activeRowColor, focusRowColor, outlineColor, successText} {
+	for _, c := range []uintptr{backgroundColor, panelColor, dashboardListColor, dashboardAltColor, siteCardColor, siteBorderColor, journalBackground, focusRowColor, outlineColor, successText} {
 		if !grayEnough(c) {
 			t.Errorf("decorative color is too saturated: %#06x", c)
 		}
@@ -57,7 +57,7 @@ func TestFormalThemeUsesNeutralSurfaces(t *testing.T) {
 	for _, id := range []uint32{idStart, idStop, idSettings, idAdd} {
 		for _, state := range []uint32{0, dDisabled, dHot, dPressed, dFocus} {
 			c := actionColors(id, state, id == idStop, true)
-			if !grayEnough(c.fill) || !grayEnough(c.text) {
+			if (id == idSettings || id == idAdd || state&dDisabled != 0) && (!grayEnough(c.fill) || !grayEnough(c.text)) {
 				t.Errorf("button %d is not neutral in %#x: %+v", id, state, c)
 			}
 		}

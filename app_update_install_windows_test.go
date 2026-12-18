@@ -224,12 +224,17 @@ func TestAppUpdateNonAdjacentPreservesLocalState(t *testing.T) {
 }
 
 func TestAppUpdateNonAdjacentPublicArtifacts(t *testing.T) {
-	oldDir, newDir := os.Getenv("XPROXY_TEST_UPGRADE_FROM14"), os.Getenv("XPROXY_TEST_UPGRADE_TO16")
-	if oldDir == "" && newDir == "" {
-		t.Skip("set XPROXY_TEST_UPGRADE_FROM14 and XPROXY_TEST_UPGRADE_TO16 to the extracted signed release assets")
+	oldDir, newDir := os.Getenv("XPROXY_TEST_UPGRADE_FROM_DIR"), os.Getenv("XPROXY_TEST_UPGRADE_TO_DIR")
+	oldVersion, newVersion := os.Getenv("XPROXY_TEST_UPGRADE_FROM_VERSION"), os.Getenv("XPROXY_TEST_UPGRADE_TO_VERSION")
+	if oldDir == "" && newDir == "" && oldVersion == "" && newVersion == "" {
+		oldDir, newDir = os.Getenv("XPROXY_TEST_UPGRADE_FROM14"), os.Getenv("XPROXY_TEST_UPGRADE_TO16")
+		if oldDir == "" && newDir == "" {
+			t.Skip("set signed artifact directories and expected versions using XPROXY_TEST_UPGRADE_FROM_DIR/TO_DIR and XPROXY_TEST_UPGRADE_FROM_VERSION/TO_VERSION")
+		}
+		oldVersion, newVersion = "0.7.2-preview.14", "0.7.2-preview.16"
 	}
-	if oldDir == "" || newDir == "" {
-		t.Fatal("both signed artifact directories are required")
+	if oldDir == "" || newDir == "" || !appIsNewer(newVersion, oldVersion) {
+		t.Fatal("both signed artifact directories and an increasing pair of expected versions are required")
 	}
 	key, err := hex.DecodeString("3819f52d9a46188144c70db20ed439cfaa4abafb678c6fcd56685ae8d50d2a91")
 	if err != nil {
@@ -260,12 +265,12 @@ func TestAppUpdateNonAdjacentPublicArtifacts(t *testing.T) {
 		}
 		return m, read(m.Asset)
 	}
-	m14, exe14 := readRelease(oldDir, "0.7.2-preview.14")
-	m16, exe16 := readRelease(newDir, "0.7.2-preview.16")
-	if !appIsNewer(m16.Version, m14.Version) || m14.SHA256 == m16.SHA256 {
+	before, priorEXE := readRelease(oldDir, oldVersion)
+	after, newEXE := readRelease(newDir, newVersion)
+	if before.SHA256 == after.SHA256 {
 		t.Fatal("expected two distinct signed versions")
 	}
-	testAppUpdateNonAdjacentReplacement(t, exe14, exe16, m16)
+	testAppUpdateNonAdjacentReplacement(t, priorEXE, newEXE, after)
 }
 
 func testAppUpdateNonAdjacentReplacement(t *testing.T, previous, payload []byte, m appReleaseManifest) {

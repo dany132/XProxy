@@ -34,7 +34,7 @@ func TestDashboardSplitMinimumAtSeveralDPI(t *testing.T) {
 				}
 			}
 			l, r, p, j := dashboardPanelDeltas(w, h, dashboardRatios{})
-			if l != dx*44/100 || r != dx-l || p != dy*3/5 || j != dy-p {
+			if l != dx*56/100 || r != dx-l || p != dy*3/5 || j != dy-p {
 				t.Fatalf("default layout changed at scale=%d extra=%d: %v", scale, extra, []int{l, r, p, j})
 			}
 		}
@@ -68,7 +68,7 @@ func checkSplitActionCaptions(t *testing.T, h uintptr) {
 	s := makeTestSurface(t, 2, 2)
 	defer s.close()
 	selectObject := gdi.NewProc("SelectObject")
-	for _, id := range []int{idAdd, idSwitch, idRemove, idServerCheckMenu, idBrowse, idRunning, idDelRule, idSitesInMain} {
+	for _, id := range []int{idAdd, idSwitch, idRemove, idBrowse, idRunning, idDelRule, idSitesInMain} {
 		ctl := controls[id]
 		caption := textOf(ctl)
 		bounds := controlClientRect(h, ctl)
@@ -195,7 +195,7 @@ func checkInteractiveDashboardSplits(t *testing.T, h uintptr) {
 	if got := initial(idStart); got != hero0 {
 		t.Fatalf("top status strip moved: %v -> %v", hero0, got)
 	}
-	for _, pair := range [][2]int{{idSwitch, idRemove}, {idRemove, idServerCheckMenu}, {idBrowse, idRunning}} {
+	for _, pair := range [][2]int{{idSwitch, idRemove}, {idTCP, idTest}, {idTest, idSpeed}, {idSpeed, idCheckAll}, {idBrowse, idRunning}} {
 		if a, b := initial(pair[0]), initial(pair[1]); a.right >= b.left {
 			t.Fatalf("buttons %v overlap: %v and %v", pair, a, b)
 		}
@@ -203,8 +203,8 @@ func checkInteractiveDashboardSplits(t *testing.T, h uintptr) {
 	if a, b := initial(idRules), initial(idDelRule); a.bottom >= b.top {
 		t.Fatal("rules list overlaps its actions")
 	}
-	if a, b := initial(idDelRule), initial(idSitesInMain); a.bottom >= b.top {
-		t.Fatal("site card overlaps rules actions")
+	if a, b := initial(idSitesInMain), initial(idRules); a.bottom >= b.top {
+		t.Fatal("site settings overlaps rules list")
 	}
 	if a, b := initial(idSitesInMain), initial(idLog); a.bottom >= b.top {
 		t.Fatal("site card overlaps the journal")

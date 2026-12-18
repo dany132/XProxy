@@ -94,13 +94,13 @@ func TestResizableMainWindowControls(t *testing.T) {
 			labels[caption] = child
 		}
 	}
-	for _, s := range []string{"Серверы", "Правила", "Правила сайтов", "Настроить…", "Проверки", "Журнал", "Исполняемый файл", "Путь"} {
+	for _, s := range []string{"Серверы", "Правила", "Настроить сайты", "Программы · 0", "Сайты · 0", "Журнал", "Исполняемый файл", "Путь", "TCP-пинг", "HTTPS-пинг", "Скорость", "Проверить всё"} {
 		if labels[s] == 0 {
 			t.Errorf("missing label: %s", s)
 		}
 	}
-	if labels["Программы"] != 0 || labels["TCP-пинг"] != 0 || labels["HTTPS-пинг"] != 0 || labels["Скорость загрузки"] != 0 {
-		t.Error("dashboard repeats the table heading or individual check buttons")
+	if labels["Программы"] != 0 || labels["Правила сайтов"] != 0 || labels["Проверки"] != 0 {
+		t.Error("dashboard repeats obsolete headings or check launcher")
 	}
 	if dashboardControlVisible(controls[idProgramSearch]) {
 		t.Fatal("search takes up dashboard space by default")

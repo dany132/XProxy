@@ -10,16 +10,16 @@ import (
 )
 
 const (
-	serverListX        = 34
-	serverListY        = 201
-	serverListWidth    = 378
-	serverListHeight   = 245
-	serverHeaderY      = 177
-	serverHeaderHeight = 21
-	serverTitleX       = 44
+	serverListX        = dashboardLeftEdge + 1
+	serverListY        = 229
+	serverListWidth    = dashboardServerEdge - serverListX - 1
+	serverListHeight   = 203
+	serverHeaderY      = 204
+	serverHeaderHeight = serverListY - serverHeaderY
+	serverTitleX       = dashboardLeftEdge + 19
 )
 
-var serverTableHeadings = [1 + serverMetricCount]string{"Имя", "TCP", "HTTPS", "Скорость"}
+var serverTableHeadings = [1 + serverMetricCount]string{"Название", "TCP", "HTTPS", "Скорость"}
 
 // The header and the list's owner-drawn rows get the same geometry. Reserve
 // space for measurements even if they are blank, and give any extra width to
@@ -115,7 +115,7 @@ func drawServerTableHeader(dc uintptr) {
 	selectObject := gdi.NewProc("SelectObject")
 	prev, _, _ := selectObject.Call(dc, mainFonts[2])
 	defer selectObject.Call(dc, prev)
-	const flags = 0x8820 // single line, ellipsis, no prefix; top aligned like the Rules labels
+	const flags = 0x8824 // single line, ellipsis, no prefix; top aligned like the Rules labels
 	for i, txt := range serverTableHeadings {
 		align := uintptr(0)
 		if i > 0 {
@@ -158,8 +158,6 @@ func drawServerRow(d *drawItem) {
 	if color == activeRowColor {
 		bar := d.rect
 		bar.right = bar.left + max(2, sc(3))
-		bar.top += sc(5)
-		bar.bottom -= sc(5)
 		outlineFill(d.dc, bar, focusColor)
 	}
 	gdi.NewProc("SetBkMode").Call(d.dc, 1)
@@ -168,12 +166,16 @@ func drawServerRow(d *drawItem) {
 	defer sel.Call(d.dc, prev)
 	cells := serverTableCells(d.rect)
 	label, endpoint := cells[0], cells[0]
-	label.top += sc(5)
+	label.top += sc(3)
 	label.bottom = min(d.rect.bottom, d.rect.top+sc(26))
-	endpoint.top += sc(25)
+	endpoint.top += sc(22)
 	endpoint.bottom -= sc(4)
 	const singleLine = 0x8824 // same ellipsis rules as the old row
-	drawServerCell(d.dc, p.Name, label, textColorLight, singleLine)
+	ink := uintptr(textColorLight)
+	if color == activeRowColor {
+		ink = graphiteAccent
+	}
+	drawServerCell(d.dc, p.Name, label, ink, singleLine)
 	sel.Call(d.dc, mainFonts[2])
 	drawServerCell(d.dc, p.Kind+"  ·  "+net.JoinHostPort(p.Host, strconv.Itoa(p.Port)), endpoint, secondaryText, singleLine)
 	for i, v := range metrics[p.ID] {

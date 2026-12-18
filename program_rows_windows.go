@@ -12,7 +12,7 @@ import (
 
 const (
 	programTableX     = dashboardRuleBody - 10
-	programPathColumn = 160 // Relative to the panel title.
+	programPathColumn = 145 // Relative to the panel title.
 )
 
 // Scale the absolute origins before subtracting so the title, header and
@@ -104,4 +104,38 @@ func copyProgramPath(path string) error {
 	}
 	handle = 0 // The clipboard owns the accepted handle.
 	return nil
+}
+
+func drawDashboardSiteRow(d *drawItem) {
+	fill := uintptr(dashboardListColor)
+	if d.item%2 == 1 {
+		fill = dashboardAltColor
+	}
+	if d.state&dPressed != 0 {
+		fill = focusRowColor
+	}
+	outlineFill(d.dc, d.rect, fill)
+	if int(d.item) >= len(dashboardSiteRows) {
+		return
+	}
+	row := dashboardSiteRows[d.item]
+	gdi.NewProc("SetBkMode").Call(d.dc, 1)
+	selectFont := gdi.NewProc("SelectObject")
+	old, _, _ := selectFont.Call(d.dc, font)
+	defer selectFont.Call(d.dc, old)
+	left, right := d.rect, d.rect
+	left.left += int32(programNameOffset())
+	left.right = d.rect.left + int32(programPathOffset()-scaleMain(8))
+	right.left = d.rect.left + int32(programPathOffset())
+	right.right -= int32(scaleMain(8))
+	if row[0] == "" { // Empty state: use the whole row.
+		left.right = right.right
+		drawServerCell(d.dc, row[1], left, secondaryText, 0x8824)
+	} else {
+		drawServerCell(d.dc, row[0], left, secondaryText, 0x8824)
+		drawServerCell(d.dc, row[1], right, textColorLight, 0x8824)
+	}
+	if d.state&dFocus != 0 && d.state&dNoFocus == 0 {
+		call("DrawFocusRect", d.dc, uintptr(unsafe.Pointer(&d.rect)))
+	}
 }
