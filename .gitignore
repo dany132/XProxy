@@ -10,3 +10,4 @@ verify/
 *.log
 .env
 .env.*
+*.xproxy

@@ -249,7 +249,7 @@ func settingsMenu() {
 	if active != nil || hasJournal() || locked || busy {
 		importer.flags |= 3
 	}
-	exporter := item(idExport, "Экспорт настроек…")
+	exporter := item(idExport, "Экспорт без шифрования…")
 	if locked || busy {
 		exporter.flags |= 3
 	}

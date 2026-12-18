@@ -74,11 +74,11 @@ func TestGeoIPRuleValidationAndBackup(t *testing.T) {
 		t.Fatal(e)
 	}
 	s.Password = p
-	b, e := sealBackup(State{Sites: s}, "test backup phrase")
+	b, e := encodeBackup(State{Sites: s})
 	if e != nil {
 		t.Fatal(e)
 	}
-	restored, e := openBackup(b, "test backup phrase")
+	restored, e := openBackup(b)
 	if e != nil {
 		t.Fatal(e)
 	}

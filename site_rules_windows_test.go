@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -317,15 +318,109 @@ func TestSiteRulesBackupKeepsRulesButNotAuth(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	data, e := sealBackup(State{Sites: SiteRules{Enabled: true, Categories: []string{"youtube"}, Port: defaultSitePort, Password: p}}, "fake backup password")
+	data, e := encodeBackup(State{Sites: SiteRules{Enabled: true, Categories: []string{"youtube"}, Port: defaultSitePort, Password: p}})
 	if e != nil {
 		t.Fatal(e)
 	}
-	s, e := openBackup(data, "fake backup password")
+	s, e := openBackup(data)
 	if e != nil {
 		t.Fatal(e)
 	}
 	if s.Sites.Enabled || s.Sites.Password != "" || len(s.Sites.Categories) != 1 || s.Sites.Categories[0] != "youtube" {
 		t.Fatal("backup should carry categories with site routing disabled and no device-local password")
+	}
+}
+
+func TestPortableSettingsFileAcrossWindowsRoots(t *testing.T) {
+	// Exercise the exact file helpers used after the native picker, with only
+	// synthetic data and separate source and destination Windows app roots.
+	testDir := t.TempDir()
+	oldRoot := filepath.Join(testDir, "Source")
+	newRoot := filepath.Join(testDir, "Destination")
+	t.Setenv("LOCALAPPDATA", oldRoot)
+	p, err := parseProfile("socks5://synthetic-user:synthetic-proxy-secret@example.test:1080#Office")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := newSubscription("Synthetic", "https://example.invalid/feed?token=synthetic-subscription-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldPath := filepath.Join(oldRoot, "Example", "Example.exe")
+	s := State{Profiles: []Profile{p}, Rules: []Rule{{Path: oldPath, ProfileID: p.ID}}, SelectedProfileID: p.ID, Subscriptions: []Subscription{sub}}
+	path := filepath.Join(testDir, "XProxy-settings-portable.xproxy")
+	if err := exportSettingsFile(path, s); err != nil {
+		t.Fatal(err)
+	}
+	exported, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(exported, []byte("%LOCALAPPDATA%")) || bytes.Contains(exported, []byte("Source")) || s.Rules[0].Path != oldPath {
+		t.Fatal("portable backup failed to normalize the rule path without changing source state")
+	}
+
+	t.Setenv("LOCALAPPDATA", newRoot)
+	r := importSettingsFile(path, State{})
+	if r.err != nil || r.newState == nil {
+		t.Fatal("portable import failed", r.err)
+	}
+	saved, err := loadState()
+	if err != nil || len(saved.Rules) != 1 || saved.Rules[0].Path != filepath.Join(newRoot, "Example", "Example.exe") ||
+		len(saved.Profiles) != 1 || saved.SelectedProfileID == "" || saved.SelectedProfileID != saved.Rules[0].ProfileID ||
+		saved.SelectedProfileID != saved.Profiles[0].ID || len(saved.Subscriptions) != 1 || saved.Subscriptions[0].URL != sub.URL ||
+		!bytes.Contains(jsonBytes(saved.Profiles[0].Outbound), []byte("synthetic-proxy-secret")) {
+		t.Fatal("portable import did not restore executable, chosen server, and credentials", err)
+	}
+	onDisk, err := os.ReadFile(filepath.Join(localDir(), "profiles.dpapi"))
+	if err != nil || bytes.Contains(onDisk, []byte("synthetic-proxy-secret")) || bytes.Contains(onDisk, []byte("synthetic-subscription-key")) {
+		t.Fatal("application state on the destination must still use DPAPI")
+	}
+	second := importSettingsFile(path, saved)
+	if second.err != nil || second.newState == nil || len(second.newState.Rules) != 1 || len(second.newState.Profiles) != 1 || len(second.newState.Subscriptions) != 1 {
+		t.Fatal("importing again should keep already configured rules and not duplicate settings", second.err)
+	}
+	finished, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(finished, exported) {
+		t.Fatal("import modified the export", err)
+	}
+}
+
+func TestRejectedSettingsFileDoesNotChangeLocalState(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	p, err := parseProfile("socks5://example.test:1080#Keep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := State{Profiles: []Profile{p}, SelectedProfileID: p.ID}
+	if err := saveState(current); err != nil {
+		t.Fatal(err)
+	}
+	profilePath := filepath.Join(localDir(), "profiles.dpapi")
+	before, err := os.ReadFile(profilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badPath, err := encodeBackup(State{Rules: []Rule{{Path: "%LOCALAPPDATA%\\..\\Windows\\cmd.exe"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, data := range [][]byte{[]byte(legacyBackupHeader + "older encrypted file"), []byte(backupHeader + "{"), badPath} {
+		path := filepath.Join(t.TempDir(), "bad.xproxy")
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		result := importSettingsFile(path, current)
+		if result.err == nil || result.newState != nil {
+			t.Fatal("invalid import accepted")
+		}
+		after, err := os.ReadFile(profilePath)
+		if err != nil || !bytes.Equal(before, after) {
+			t.Fatal("invalid or encrypted file modified the local app profile", err)
+		}
+		unchanged, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(data, unchanged) {
+			t.Fatal("import modified the input file", err)
+		}
 	}
 }

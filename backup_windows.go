@@ -13,37 +13,6 @@ import (
 	"unsafe"
 )
 
-type credUIInfo struct {
-	size          uint32
-	owner         uintptr
-	text, caption *uint16
-	banner        uintptr
-}
-
-func backupPassword(prompt string) (string, bool) {
-	info := credUIInfo{owner: win, text: utf(prompt), caption: utf("Настройки XProxy")}
-	info.size = uint32(unsafe.Sizeof(info))
-	var userName [514]uint16
-	copy(userName[:], []uint16{'X', 'P', 'r', 'o', 'x', 'y'})
-	var password [257]uint16
-	defer clear(password[:])
-	var savePassword int32
-	dll := syscall.NewLazyDLL("credui.dll")
-	code, _, _ := dll.NewProc("CredUIPromptForCredentialsW").Call(
-		uintptr(unsafe.Pointer(&info)), uintptr(unsafe.Pointer(utf("XProxy Backup"))), 0, 0,
-		uintptr(unsafe.Pointer(&userName[0])), uintptr(len(userName)),
-		uintptr(unsafe.Pointer(&password[0])), uintptr(len(password)), uintptr(unsafe.Pointer(&savePassword)),
-		0x40000|0x80|0x8|0x2,
-	)
-	if code != 0 {
-		if code != 1223 {
-			message(fmt.Sprintf("Не удалось открыть запрос пароля (%d)", code), 0x10)
-		}
-		return "", false
-	}
-	return syscall.UTF16ToString(password[:]), true
-}
-
 func chooseBackup(saving bool) string {
 	f := make([]uint16, 32768)
 	filter, _ := syscall.UTF16FromString("Настройки XProxy (*.xproxy)")
@@ -51,13 +20,13 @@ func chooseBackup(saving bool) string {
 	name := "GetOpenFileNameW"
 	o := openFile{Owner: win, Filter: &filter[0], File: &f[0], MaxFile: uint32(len(f)), DefExt: utf("xproxy"), Flags: 0x80000 | 0x800 | 0x8}
 	if saving {
-		initial, _ := syscall.UTF16FromString("XProxy-settings.xproxy")
+		initial, _ := syscall.UTF16FromString("XProxy-settings-portable.xproxy")
 		copy(f, initial)
 		name = "GetSaveFileNameW"
-		o.Title = utf("Экспорт настроек")
+		o.Title = utf("Экспорт настроек — ключи в файле можно прочитать, храните его в секрете")
 		o.Flags |= 2
 	} else {
-		o.Title = utf("Импорт настроек")
+		o.Title = utf("Импорт настроек из доверенного файла")
 		o.Flags |= 0x1000
 	}
 	o.Size = uint32(unsafe.Sizeof(o))
@@ -164,11 +133,60 @@ func mergeBackup(current, imported State) (State, int, error) {
 		current.Sites.Categories = imported.Sites.Categories
 		current.Sites.Domains = imported.Sites.Domains
 		current.Sites.IPGroups = append([]string(nil), imported.Sites.IPGroups...)
-		if current.Sites.Port == 0 {
-			current.Sites.Port = imported.Sites.Port
-		}
 	}
 	return withGlobalServer(current, chosen), skipped, nil
+}
+
+func exportSettingsFile(path string, s State) error {
+	if !strings.EqualFold(filepath.Ext(path), ".xproxy") {
+		return fmt.Errorf("Для файла настроек используйте расширение .xproxy")
+	}
+	s.Rules = append([]Rule(nil), s.Rules...)
+	for i := range s.Rules {
+		s.Rules[i].Path = portablePath(s.Rules[i].Path, true)
+	}
+	b, err := encodeBackup(s)
+	if err != nil {
+		return err
+	}
+	defer clear(b)
+	return atomicWrite(path, b)
+}
+
+func importSettingsFile(path string, s State) taskResult {
+	f, err := os.Open(path)
+	if err != nil {
+		return taskResult{err: err}
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return taskResult{err: err}
+	}
+	if !info.Mode().IsRegular() {
+		return taskResult{err: fmt.Errorf("Выберите обычный файл настроек XProxy")}
+	}
+	b, err := io.ReadAll(io.LimitReader(f, backupLimit+1))
+	if err != nil {
+		return taskResult{err: err}
+	}
+	defer clear(b)
+	imported, err := openBackup(b)
+	if err != nil {
+		return taskResult{err: err}
+	}
+	next, skipped, err := mergeBackup(s, imported)
+	if err == nil {
+		err = saveState(next)
+	}
+	if err != nil {
+		return taskResult{err: err}
+	}
+	msg := fmt.Sprintf("Импортировано: подключений %d, программ %d", len(next.Profiles)-len(s.Profiles), len(next.Rules)-len(s.Rules))
+	if skipped != 0 {
+		msg += fmt.Sprintf(". Уже настроенных программ: %d", skipped)
+	}
+	return taskResult{msg: msg, newState: &next}
 }
 
 func transferSettings(saving bool) {
@@ -176,65 +194,11 @@ func transferSettings(saving bool) {
 	if path == "" {
 		return
 	}
-	prompt := "Введите пароль файла настроек XProxy"
-	if saving {
-		prompt = "Придумайте пароль для файла настроек. Он понадобится на другом компьютере."
-	}
-	password, ok := backupPassword(prompt)
-	if !ok {
-		return
-	}
 	s := cloneState()
-	if saving {
-		if len([]rune(password)) < 8 {
-			message("Используйте пароль из восьми или более символов.", 0x30)
-			return
-		}
-		again, ok := backupPassword("Повторите пароль для экспорта настроек.")
-		if !ok {
-			return
-		}
-		if again != password {
-			message("Пароли не совпадают.", 0x30)
-			return
-		}
-		task(func() taskResult {
-			for i := range s.Rules {
-				s.Rules[i].Path = portablePath(s.Rules[i].Path, true)
-			}
-			b, err := sealBackup(s, password)
-			if err == nil {
-				err = atomicWrite(path, b)
-			}
-			return taskResult{msg: "Настройки экспортированы", err: err}
-		})
-		return
-	}
 	task(func() taskResult {
-		f, err := os.Open(path)
-		if err != nil {
-			return taskResult{err: err}
+		if saving {
+			return taskResult{msg: "Настройки экспортированы без шифрования. Храните файл в секрете.", err: exportSettingsFile(path, s)}
 		}
-		defer f.Close()
-		b, err := io.ReadAll(io.LimitReader(f, backupLimit+1))
-		if err != nil {
-			return taskResult{err: err}
-		}
-		imported, err := openBackup(b, password)
-		if err != nil {
-			return taskResult{err: err}
-		}
-		next, skipped, err := mergeBackup(s, imported)
-		if err == nil {
-			err = saveState(next)
-		}
-		if err != nil {
-			return taskResult{err: err}
-		}
-		msg := fmt.Sprintf("Импортировано: подключений %d, программ %d", len(next.Profiles)-len(s.Profiles), len(next.Rules)-len(s.Rules))
-		if skipped != 0 {
-			msg += fmt.Sprintf(". Уже настроенных программ: %d", skipped)
-		}
-		return taskResult{msg: msg, newState: &next}
+		return importSettingsFile(path, s)
 	})
 }
