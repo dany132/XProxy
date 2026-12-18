@@ -13,7 +13,6 @@ const (
 	idSiteRules         = 270
 	idSaveSites         = 271
 	idCancelSites       = 272
-	idToggleSites       = 273
 	idSiteSearch        = 274
 	idTabGeoSite        = 277
 	idTabGeoIP          = 278
@@ -27,7 +26,7 @@ const (
 // accessibility and the existing Add/Remove behavior.
 const siteListStyle = 0x210951 // LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, with existing list flags
 
-var siteWindow, siteOn, siteSearch, siteAvailable, siteSelected, siteDomains, siteCatalogStatus, siteChosenCount uintptr
+var siteWindow, siteSearch, siteAvailable, siteSelected, siteDomains, siteCatalogStatus, siteChosenCount uintptr
 var siteAddGroupButton, siteRemoveGroupButton, siteDialogFont, siteFooterNote uintptr
 var siteClassRegistered, siteEditable bool
 var dialogSiteCatalog siteCatalog
@@ -158,6 +157,7 @@ func updateSiteChosenCount() {
 	if siteChosenCount != 0 {
 		setText(siteChosenCount, fmt.Sprintf("Выбрано: %d", len(*activeSiteCatalog.chosen())))
 	}
+	updateSiteFooterHint()
 }
 
 func addChosenSiteGroups() {
@@ -209,17 +209,14 @@ func removeChosenSiteGroups() {
 
 // Drafting this value does not change Windows or the saved configuration.
 func siteRulesDraft() SiteRules {
-	return SiteRules{
-		Enabled:     send(siteOn, 0xf0, 0, 0) == 1,
+	rules := SiteRules{
 		AutoBrowser: true,
 		Categories:  append([]string(nil), chosenSiteGroups...),
 		Domains:     splitSiteInput(textOf(siteDomains)),
 		IPGroups:    append([]string(nil), chosenGeoIPGroups...),
 	}
-}
-
-func siteRulesConfirmAutomatic(before, after SiteRules) bool {
-	return after.Enabled && (!before.Enabled || !before.AutoBrowser)
+	rules.Enabled = dashboardSiteRuleCount(rules) != 0
+	return rules
 }
 
 func saveSiteRulesFromWindow(h uintptr) {
@@ -246,18 +243,6 @@ func saveSiteRulesFromWindow(h uintptr) {
 	}
 	if e != nil {
 		siteMessage(h, e.Error(), 0x30)
-		return
-	}
-	if siteRulesConfirmAutomatic(previous.Sites, rules) {
-		const prompt = "Включить правила сайтов? При подключении XProxy временно включит локальный прокси Windows. При отключении вернёт прежние параметры. Расширение не нужно. Если в Windows уже включён другой прокси или сценарий PAC, XProxy оставит его без изменений."
-		if siteMessage(h, prompt, 0x24|0x100) != 6 {
-			return
-		}
-	}
-	// The confirmation runs its own message loop; do not override a manual
-	// disconnect or other change made while it was open.
-	if !canEditSiteRules() || active != current || !equalSiteRules(previous.Sites, state.Sites) {
-		siteMessage(h, "Подключение изменилось. Откройте настройки заново.", 0x30)
 		return
 	}
 	next := cloneState()
@@ -309,6 +294,10 @@ func siteWnd(h, m, w, l uintptr) uintptr {
 		return 1
 	case 0x111:
 		id, note := int(w&0xffff), (w>>16)&0xffff
+		if l != 0 && l == siteDomains && note == 0x300 { // EN_CHANGE
+			updateSiteFooterHint()
+			return 0
+		}
 		if id == idSiteSearch && note == 0x300 {
 			if !switchingSiteCatalog {
 				updateAvailableSiteGroups()
@@ -330,8 +319,6 @@ func siteWnd(h, m, w, l uintptr) uintptr {
 		switch id {
 		case idSaveSites:
 			saveSiteRulesFromWindow(h)
-		case idToggleSites:
-			updateSiteFooterHint()
 		case idCancelSites:
 			call("DestroyWindow", h)
 		case idAddSiteGroups:
@@ -360,7 +347,7 @@ func siteWnd(h, m, w, l uintptr) uintptr {
 		siteDialogSurface = nil
 		siteEditor = nil
 		siteWindow, siteDialogFont, siteAvailable, siteSelected, siteCatalogStatus = 0, 0, 0, 0, 0
-		siteOn, siteSearch, siteDomains, siteChosenCount, siteFooterNote = 0, 0, 0, 0, 0
+		siteSearch, siteDomains, siteChosenCount, siteFooterNote = 0, 0, 0, 0
 		dialogSiteCatalog = nil
 		visibleCatalogGroups, chosenSiteGroups, chosenGeoIPGroups = nil, nil, nil
 		resetSiteCatalogTabs()
@@ -369,8 +356,11 @@ func siteWnd(h, m, w, l uintptr) uintptr {
 }
 
 func updateSiteFooterHint() {
-	note := "Сохранённые правила вступят в силу при подключении."
-	enabled := send(siteOn, 0xf0, 0, 0) == 1
+	if siteFooterNote == 0 {
+		return
+	}
+	note := "Сохранённые правила применятся при подключении."
+	enabled := siteRulesDraft().Enabled
 	if !siteEditable {
 		note = "Сначала нажмите «Отключить» для восстановления сеанса."
 	} else if active != nil {
@@ -378,7 +368,7 @@ func updateSiteFooterHint() {
 		case !enabled && !state.Sites.Enabled:
 			note = "Текущее подключение не изменится."
 		case !enabled && len(state.Rules) == 0:
-			note = "Если выключить все правила, XProxy отключится."
+			note = "Если удалить все правила, XProxy отключится."
 		default:
 			note = "После сохранения XProxy переподключится к тому же серверу."
 		}
@@ -406,12 +396,7 @@ func makeSiteRulesWindow() bool {
 	p.dividers = []sitePaintDivider{{0, 81, 760, false}, {33, 223, 727, false}, {0, siteFooterTop, 760, true}}
 	p.label(add, "Правила сайтов", siteBase, siteText, p.titleFont, 22, 16, 714, 34)
 	p.label(add, "Выберите готовые наборы или добавьте свои домены.", siteBase, siteMuted, p.smallFont, 22, 51, 714, 22)
-	siteOn = add("BUTTON", "Применять правила сайтов автоматически в Windows", 0x10003, 0, 22, 94, 640, 26, idToggleSites)
-	send(siteOn, 0x30, p.actionFont, 1)
-	p.labels[siteOn] = sitePaintLabel{siteBase, siteText}
-	if state.Sites.Enabled {
-		send(siteOn, 0xf1, 1, 0)
-	}
+	p.label(add, "Правила сайтов применяются автоматически при подключении.", siteBase, siteText, p.actionFont, 22, 94, 714, 26)
 	p.label(add, "XProxy временно включает прокси Windows и возвращает прежние параметры при отключении.", siteBase, siteMuted, p.smallFont, 22, 122, 714, 20)
 
 	p.label(add, "Каталог правил", siteCard, siteText, p.headingFont, 33, 164, 292, 24)
@@ -442,7 +427,7 @@ func makeSiteRulesWindow() bool {
 	updateSiteFooterHint()
 	showSiteCatalogTab()
 	if !siteEditable {
-		for _, c := range []uintptr{siteOn, siteAddGroupButton, siteRemoveGroupButton, siteDomains, saveButton} {
+		for _, c := range []uintptr{siteAddGroupButton, siteRemoveGroupButton, siteDomains, saveButton} {
 			call("EnableWindow", c, 0)
 		}
 	}

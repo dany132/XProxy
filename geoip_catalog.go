@@ -102,11 +102,11 @@ func (c geoIPCatalog) validate(rules SiteRules) error {
 		return nil
 	}
 	if c == nil {
-		return fmt.Errorf("Не удалось открыть базу GeoIP. Снимите выбор наборов GeoIP или выключите правила.")
+		return fmt.Errorf("Не удалось открыть базу GeoIP. Снимите выбор наборов GeoIP.")
 	}
 	for _, group := range rules.IPGroups {
 		if !c[group] {
-			return fmt.Errorf("Набора GeoIP «%s» нет в текущей базе. Удалите его из выбранных или выключите правила.", group)
+			return fmt.Errorf("Набора GeoIP «%s» нет в текущей базе. Удалите его из выбранных.", group)
 		}
 	}
 	return nil

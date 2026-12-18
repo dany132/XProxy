@@ -153,7 +153,7 @@ func (c siteCatalog) validate(rules SiteRules) error {
 	}
 	for _, tag := range rules.Categories {
 		if !c.has(tag) {
-			return fmt.Errorf("Набор «%s» недоступен в текущей базе. Удалите его из выбранных или выключите правила.", tag)
+			return fmt.Errorf("Набор «%s» недоступен в текущей базе. Удалите его из выбранных.", tag)
 		}
 	}
 	return nil

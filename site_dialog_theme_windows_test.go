@@ -60,8 +60,8 @@ func TestSiteDialogOnlyOffersAutomaticMode(t *testing.T) {
 	if !draft.AutoBrowser || !draft.Enabled || draft.Port != 0 || draft.Password != "" {
 		t.Fatal("new rules should draft automatic settings only")
 	}
-	if !siteRulesConfirmAutomatic(previous, draft) {
-		t.Fatal("switching a previously enabled profile must be confirmed")
+	if call("GetDlgItem", siteWindow, 273) != 0 {
+		t.Fatal("the obsolete automatic-mode checkbox is present")
 	}
 	if state.Sites.AutoBrowser || state.Sites.Password != previous.Password || state.Sites.Port != previous.Port {
 		t.Fatal("opening the editor must not migrate or overwrite existing settings")

@@ -282,7 +282,7 @@ func TestSiteRulesModalLayout(t *testing.T) {
 			t.Fatalf("dialog child out of bounds: %v %v %v", lo, hi, client)
 		}
 	}
-	if send(siteOn, 0xf0, 0, 0) != 0 {
+	if siteRulesDraft().Enabled {
 		t.Fatal("site routing default is not disabled")
 	}
 	setText(siteSearch, "youtube")
@@ -308,8 +308,8 @@ func TestSiteRulesModalLayout(t *testing.T) {
 	if len(chosenSiteGroups) != 1 || chosenSiteGroups[0] != "github" {
 		t.Fatalf("remove failed: %v", chosenSiteGroups)
 	}
-	if draft := siteRulesDraft(); !draft.AutoBrowser || draft.Enabled || draft.Port != 0 || draft.Password != "" {
-		t.Fatal("the dialog draft must use automatic mode without enabling rules or using manual connection details")
+	if draft := siteRulesDraft(); !draft.AutoBrowser || !draft.Enabled || draft.Port != 0 || draft.Password != "" {
+		t.Fatal("a nonempty draft must enable automatic site routing without manual connection details")
 	}
 }
 
@@ -421,6 +421,80 @@ func TestRejectedSettingsFileDoesNotChangeLocalState(t *testing.T) {
 		unchanged, err := os.ReadFile(path)
 		if err != nil || !bytes.Equal(data, unchanged) {
 			t.Fatal("import modified the input file", err)
+		}
+	}
+}
+
+func TestSavingSitesEnablesAutomaticRoutingWithoutPrompt(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	t.Setenv("ProgramFiles", t.TempDir())
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	old, oldActive := state, active
+	defer func() { state, active = old, oldActive }()
+	profile, err := parseProfile("socks5://127.0.0.1:18888")
+	if err != nil {
+		t.Fatal(err)
+	}
+	state = State{Profiles: []Profile{profile}, SelectedProfileID: profile.ID, Sites: SiteRules{Domains: []string{"old.example"}}}
+	active = nil
+	if !makeSiteRulesWindow() {
+		t.Fatal("cannot create site editor")
+	}
+	defer func() {
+		if siteWindow != 0 {
+			call("DestroyWindow", siteWindow)
+		}
+	}()
+	if state.Sites.Enabled {
+		t.Fatal("opening the editor enabled old inactive rules")
+	}
+	if call("GetDlgItem", siteWindow, 273) != 0 {
+		t.Fatal("obsolete confirmation checkbox exists")
+	}
+	cases := []struct {
+		domains, category string
+		enabled           bool
+	}{
+		{"Example.Test.", "", true},
+		{"", "youtube", true},
+		{"", "", false},
+	}
+	for i, tc := range cases {
+		if i > 0 && !makeSiteRulesWindow() {
+			t.Fatal("cannot reopen site editor")
+		}
+		setText(siteDomains, tc.domains)
+		chosenSiteGroups = nil
+		if tc.category != "" {
+			chosenSiteGroups = []string{tc.category}
+		}
+		dialogSiteCatalog = siteCatalog{"youtube": true}
+		send(siteWindow, 0x111, idSaveSites, 0)
+		if siteWindow != 0 {
+			t.Fatal("save did not close the editor")
+		}
+		saved, err := loadState()
+		if err != nil || saved.Sites.Enabled != tc.enabled || saved.hasRoutes() != tc.enabled || !saved.Sites.AutoBrowser || saved.Sites.Password != "" {
+			t.Fatalf("case %d: unexpected site settings after native Save: %+v, %v", i, saved.Sites, err)
+		}
+		if tc.enabled {
+			x, _, err := configs(saved, map[string]int{profile.ID: 18887}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tagged := map[string]bool{}
+			for _, r := range x["routing"].(obj)["rules"].([]obj) {
+				if tag, ok := r["ruleTag"].(string); ok {
+					tagged[tag] = true
+				}
+			}
+			if !tagged[siteAutoCheckTag] || !tagged[siteDomainProxyRuleTag] || !tagged[siteDirectTag] {
+				t.Fatalf("case %d: no automatic split routing: %v", i, tagged)
+			}
+		}
+		if active != nil || hasBrowserProxyJournal() {
+			t.Fatal("saving rules while disconnected changed the network session")
 		}
 	}
 }
