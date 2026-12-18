@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -143,5 +144,89 @@ func TestXProxyReleaseVersionAndOriginRules(t *testing.T) {
 		if cl.CheckRedirect(r, []*http.Request{good}) == nil {
 			t.Errorf("untrusted redirect accepted: %s", s)
 		}
+	}
+}
+
+// A published release with an invalid manifest is not permission to install
+// an intermediate one. The installed version remains untouched on that error.
+func TestXProxyNonAdjacentReleaseSelection(t *testing.T) {
+	const current = "0.7.2-preview.14"
+	const newest = "0.7.2-preview.17"
+	tr, priv, m, _, _ := appUpdateTestSigned(t, bytes.Repeat([]byte{7}, 2048))
+	m.Version, m.Asset = newest, appReleaseAssetName(newest)
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := []byte(hex.EncodeToString(ed25519.Sign(priv, raw)))
+	entry := func(version string, draft, complete bool) appGitHubRelease {
+		r := appGitHubRelease{Tag: "v" + version, Draft: draft, Prerelease: true}
+		names := []string{appUpdateManifestAsset, appUpdateSignatureAsset}
+		if complete {
+			names = append(names, appReleaseAssetName(version))
+		}
+		for _, name := range names {
+			r.Assets = append(r.Assets, struct {
+				Name string `json:"name"`
+			}{name})
+		}
+		return r
+	}
+	list := []appGitHubRelease{
+		entry("0.7.2-preview.15", false, true),
+		entry(newest, false, true),
+		entry("0.7.2-preview.18", false, false),
+		entry("0.7.2-preview.16", false, true),
+		entry("0.7.2-preview.19", true, true),
+	}
+	listRaw, err := json.Marshal(list)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fail := range []string{"", "signature", "network"} {
+		t.Run("case="+fail, func(t *testing.T) {
+			var got []string
+			api := "https://api.github.com/repos/" + tr.repo + "/releases?per_page=30"
+			manifestURL := appDownloadURL(tr, "v"+newest, appUpdateManifestAsset)
+			signatureURL := appDownloadURL(tr, "v"+newest, appUpdateSignatureAsset)
+			client := &http.Client{Transport: appUpdateTestTransport(func(req *http.Request) (*http.Response, error) {
+				endpoint := req.URL.String()
+				got = append(got, endpoint)
+				var data []byte
+				switch endpoint {
+				case api:
+					data = listRaw
+				case manifestURL:
+					if fail == "network" {
+						return nil, fmt.Errorf("offline")
+					}
+					data = raw
+				case signatureURL:
+					data = sig
+					if fail == "signature" {
+						data = []byte(strings.Repeat("0", 128))
+					}
+				default:
+					t.Errorf("unexpected request: %s", endpoint)
+					return nil, fmt.Errorf("unexpected request")
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(data)), ContentLength: int64(len(data)), Header: make(http.Header)}, nil
+			})}
+			result, err := checkAppRelease(context.Background(), client, tr, current)
+			if fail == "" {
+				if err != nil || result == nil || result.Version != newest || result.tag != "v"+newest {
+					t.Fatalf("direct upgrade missing or an intermediate release selected: %v", err)
+				}
+			} else if err == nil || result != nil {
+				t.Fatal("broken newest release must fail closed instead of returning an intermediate release")
+			}
+			want := []string{api, manifestURL, signatureURL}
+			if fail == "network" {
+				want = want[:2]
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("requests %v, want %v", got, want)
+			}
+		})
 	}
 }

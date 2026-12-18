@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf16"
 )
 
 const siteInboundTag = "xproxy-sites-http"
@@ -33,8 +34,45 @@ type SiteRules struct {
 var siteCategory = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}(@[a-z0-9][a-z0-9_-]{0,31})?$`)
 var siteLabel = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 
-func splitSiteInput(value string) []string {
-	return strings.FieldsFunc(value, func(r rune) bool { return unicode.IsSpace(r) || r == ',' || r == ';' })
+func siteInputSeparator(r rune) bool { return unicode.IsSpace(r) || r == ',' || r == ';' }
+
+func splitSiteInput(value string) []string { return strings.FieldsFunc(value, siteInputSeparator) }
+
+// Map the offending input field back to the edit control's UTF-16 indices.
+// Never echo a pasted URL; its path/query can contain private information.
+type siteInputIssue struct {
+	first, last int
+	message     string
+}
+
+func checkSiteDomainInput(value string) *siteInputIssue {
+	start, startByte, offset, index := -1, 0, 0, 0
+	check := func(end int) *siteInputIssue {
+		if start < 0 {
+			return nil
+		}
+		index++
+		if index > 128 {
+			return &siteInputIssue{start, offset, "В списке может быть не больше 128 доменов."}
+		}
+		_, err := normalizeSiteList([]string{value[startByte:end]}, false)
+		if err != nil {
+			return &siteInputIssue{start, offset, fmt.Sprintf("Домен №%d: %s", index, err)}
+		}
+		return nil
+	}
+	for i, r := range value {
+		if siteInputSeparator(r) {
+			if failure := check(i); failure != nil {
+				return failure
+			}
+			start = -1
+		} else if start < 0 {
+			start, startByte = offset, i
+		}
+		offset += utf16.RuneLen(r)
+	}
+	return check(len(value))
 }
 
 func normalizeSiteList(values []string, categories bool) ([]string, error) {

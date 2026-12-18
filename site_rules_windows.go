@@ -211,9 +211,20 @@ func siteRulesConfirmAutomatic(before, after SiteRules) bool {
 }
 
 func saveSiteRulesFromWindow(h uintptr) {
-	if !siteEditable || locked || busy || active != nil || hasJournal() {
+	if !siteEditable || !canEditSiteRules() {
 		return
 	}
+	if issue := checkSiteDomainInput(textOf(siteDomains)); issue != nil {
+		siteMessage(h, issue.message, 0x30)
+		if siteWindow == h && siteDomains != 0 {
+			call("SetFocus", siteDomains)
+			send(siteDomains, 0xb1, uintptr(issue.first), uintptr(issue.last)) // EM_SETSEL
+			send(siteDomains, 0xb7, 0, 0)                                      // EM_SCROLLCARET
+		}
+		return
+	}
+	current := active
+	previous := cloneState()
 	rules, e := siteRulesDraft().normalized()
 	if e == nil {
 		e = dialogSiteCatalog.validate(rules)
@@ -225,18 +236,33 @@ func saveSiteRulesFromWindow(h uintptr) {
 		siteMessage(h, e.Error(), 0x30)
 		return
 	}
-	if siteRulesConfirmAutomatic(state.Sites, rules) {
+	if siteRulesConfirmAutomatic(previous.Sites, rules) {
 		const prompt = "Включить правила сайтов? При подключении XProxy временно включит локальный прокси Windows. При отключении вернёт прежние параметры. Расширение не нужно. Если в Windows уже включён другой прокси или сценарий PAC, XProxy оставит его без изменений."
 		if siteMessage(h, prompt, 0x24|0x100) != 6 {
 			return
 		}
 	}
+	// The confirmation runs its own message loop; do not override a manual
+	// disconnect or other change made while it was open.
+	if !canEditSiteRules() || active != current || !equalSiteRules(previous.Sites, state.Sites) {
+		siteMessage(h, "Подключение изменилось. Откройте настройки заново.", 0x30)
+		return
+	}
 	next := cloneState()
 	next.Sites = rules
-	if save(next) {
-		log("Правила сайтов сохранены")
+	if equalSiteRules(previous.Sites, rules) {
 		call("DestroyWindow", h)
+		return
 	}
+	if current == nil || !previous.Sites.Enabled && !rules.Enabled {
+		if save(next) {
+			log("Правила сайтов сохранены")
+			call("DestroyWindow", h)
+		}
+		return
+	}
+	call("DestroyWindow", h)
+	startSiteRuleApply(current, previous, next)
 }
 
 func siteWnd(h, m, w, l uintptr) uintptr {
@@ -321,7 +347,7 @@ func makeSiteRulesWindow() bool {
 	if siteWindow != 0 || locked || busy {
 		return false
 	}
-	siteEditable = active == nil && !hasJournal()
+	siteEditable = canEditSiteRules()
 	dialogSiteCatalog, _ = loadSiteCatalog(active)
 	chosenSiteGroups = append([]string(nil), state.Sites.Categories...)
 	chosenGeoIPGroups = append([]string(nil), state.Sites.IPGroups...)
@@ -346,7 +372,11 @@ func makeSiteRulesWindow() bool {
 	if state.Sites.Enabled {
 		send(siteOn, 0xf1, 1, 0)
 	}
-	p.label(add, "Вступят в силу после подключения", siteCard, siteMuted, p.smallFont, 530, 100, 272, 21)
+	applyHint := "Вступят в силу при подключении"
+	if active != nil && siteEditable {
+		applyHint = "Сохранение переподключит XProxy"
+	}
+	p.label(add, applyHint, siteCard, siteMuted, p.smallFont, 520, 100, 282, 21)
 	p.label(add, "XProxy временно включает системный прокси Windows. Расширение не нужно.", siteCard, siteMuted, p.smallFont, 37, 127, 765, 19)
 	p.label(add, "При отключении XProxy вернёт прежние параметры.", siteCard, siteMuted, p.smallFont, 37, 147, 765, 19)
 	siteTabButtons[tabGeoSite] = p.button(add, "Каталог GeoSite", siteCard, 36, 193, 151, 31, idTabGeoSite)
@@ -362,12 +392,13 @@ func makeSiteRulesWindow() bool {
 	siteRemoveGroupButton = p.button(add, "Убрать наборы", siteCard, 430, 402, 181, 32, idRemoveSiteGroups)
 	siteCatalogStatus = p.label(add, "", siteCard, siteMuted, p.smallFont, 173, 407, 238, 31)
 	p.label(add, "Свои домены", siteCard, siteText, p.headingFont, 36, 466, 152, 25)
-	p.label(add, "Для обеих вкладок. По одному на строку: example.com", siteCard, siteMuted, p.smallFont, 191, 471, 609, 20)
+	p.label(add, "Через запятую, точку с запятой или с новой строки. Без https:// и путей.", siteCard, siteMuted, p.smallFont, 191, 465, 609, 17)
+	p.label(add, "Например: example.com, video.example.org", siteCard, siteMuted, p.smallFont, 191, 481, 609, 16)
 	siteDomains = p.input(add, "EDIT", strings.Join(state.Sites.Domains, "\r\n"), 0x211044, 36, 497, 767, 65, 0)
 	send(siteDomains, 0xc5, 16384, 0)
 	note := "Совпадения идут через сервер. Чтобы не проксировать весь браузер, не добавляйте его по EXE."
 	if !siteEditable {
-		note = "Чтобы изменить правила сайтов, отключите текущее подключение."
+		note = "Прежний сеанс требует восстановления. Нажмите «Отключить» и откройте настройки снова."
 	}
 	p.label(add, note, siteBase, siteMuted, 0, 23, 586, 796, 23)
 	p.button(add, "Закрыть", siteBase, 579, 619, 112, 35, idCancelSites)

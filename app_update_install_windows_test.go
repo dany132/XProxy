@@ -3,6 +3,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/hex"
 	"errors"
 	"os"
 	"os/exec"
@@ -199,4 +201,216 @@ func TestAppUpdateRestoreOnlyAfterExitAndCleanOldStages(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(stage, appUpdateStagedName)); !os.IsNotExist(err) {
 		t.Fatal("stale owned payload not removed")
 	}
+}
+
+// These tests exercise the real x64/SHA verification and Windows replacement
+// functions but never run a shipping EXE, resolve Program Files, start a
+// service, or load the real owner's settings.
+func TestAppUpdateNonAdjacentPreservesLocalState(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, _, _, raw, sig := appUpdateTestSigned(t, data)
+	m, err := verifyAppRelease(tr, raw, sig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testAppUpdateNonAdjacentReplacement(t, []byte("XProxy preview.14 fixture"), data, m)
+}
+
+func TestAppUpdateNonAdjacentPublicArtifacts(t *testing.T) {
+	oldDir, newDir := os.Getenv("XPROXY_TEST_UPGRADE_FROM14"), os.Getenv("XPROXY_TEST_UPGRADE_TO16")
+	if oldDir == "" && newDir == "" {
+		t.Skip("set XPROXY_TEST_UPGRADE_FROM14 and XPROXY_TEST_UPGRADE_TO16 to the extracted signed release assets")
+	}
+	if oldDir == "" || newDir == "" {
+		t.Fatal("both signed artifact directories are required")
+	}
+	key, err := hex.DecodeString("3819f52d9a46188144c70db20ed439cfaa4abafb678c6fcd56685ae8d50d2a91")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := appUpdateTrust{"dany132/XProxy", key}
+	readRelease := func(dir, version string) (appReleaseManifest, []byte) {
+		t.Helper()
+		read := func(name string) []byte {
+			t.Helper()
+			data, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return data
+		}
+		m, err := verifyAppRelease(tr, read(appUpdateManifestAsset), read(appUpdateSignatureAsset))
+		if err != nil || m.Version != version {
+			t.Fatalf("release manifest for %s did not verify: %v", version, err)
+		}
+		f, err := os.Open(filepath.Join(dir, m.Asset))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if err := validateAppUpdateFile(f, m); err != nil {
+			t.Fatal(err)
+		}
+		return m, read(m.Asset)
+	}
+	m14, exe14 := readRelease(oldDir, "0.7.2-preview.14")
+	m16, exe16 := readRelease(newDir, "0.7.2-preview.16")
+	if !appIsNewer(m16.Version, m14.Version) || m14.SHA256 == m16.SHA256 {
+		t.Fatal("expected two distinct signed versions")
+	}
+	testAppUpdateNonAdjacentReplacement(t, exe14, exe16, m16)
+}
+
+func testAppUpdateNonAdjacentReplacement(t *testing.T, previous, payload []byte, m appReleaseManifest) {
+	t.Helper()
+	root := t.TempDir()
+	t.Setenv("LOCALAPPDATA", filepath.Join(root, "profile"))
+	old := t.TempDir()
+	app := filepath.Join(old, "sample.exe")
+	src := Subscription{ID: "demo-feed", Name: "Demo", URL: "https://feed.example.invalid/fixture", UpdatedAt: time.Unix(1_700_000_000, 0).UTC()}
+	p, err := parseProfile("vless://11111111-2222-4333-8444-555555555555@proxy.example.invalid:443?type=tcp&security=tls#Demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.SubscriptionID = src.ID
+	backup, err := parseProfile("socks5://backup.example.invalid:1080#Backup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := State{
+		Profiles: []Profile{p, backup}, SelectedProfileID: p.ID, Rules: []Rule{{Path: app, ProfileID: p.ID}},
+		Subscriptions: []Subscription{src}, DNS: DNSSettings{Enabled: true, DoHURL: "https://dns.example.invalid/dns-query"},
+		Sites: SiteRules{Enabled: true, AutoBrowser: true, Categories: []string{"youtube"}, Domains: []string{"demo.example.invalid"}, IPGroups: []string{"private"}, Port: defaultSitePort},
+	}
+	if err := saveState(want); err != nil {
+		t.Fatal(err)
+	}
+	pref := []byte("{\"StartInTray\":false,\"AutoConnect\":true}\n")
+	if err := atomicWrite(preferencesPath(), pref); err != nil {
+		t.Fatal(err)
+	}
+	read := func(path string) []byte {
+		t.Helper()
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	statePath := filepath.Join(localDir(), "profiles.dpapi")
+	encrypted := read(statePath)
+	if bytes.Contains(encrypted, []byte(src.URL)) {
+		t.Fatal("fixture subscription URL unexpectedly stored in clear text")
+	}
+	checkState := func() {
+		t.Helper()
+		if !bytes.Equal(read(statePath), encrypted) || !bytes.Equal(read(preferencesPath()), pref) {
+			t.Fatal("update or rollback changed saved state/preferences")
+		}
+		have, err := loadState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// JSON preserves the normalized shape without comparing Go's numeric
+		// representations in dynamic outbound fields.
+		if globalServer(have) != p.ID || !bytes.Equal(jsonBytes(have), jsonBytes(want)) {
+			t.Fatal("servers, subscription, rules, DNS or selection did not round-trip")
+		}
+	}
+	install := filepath.Join(root, "test-install")
+	if err := os.Mkdir(install, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(install, appUpdateInstalledName)
+	prior := filepath.Join(install, appUpdatePreviousName)
+	write := func(path string, b []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(dest, previous)
+	stage := filepath.Join(root, "test-stage")
+	if err := os.Mkdir(stage, 0700); err != nil {
+		t.Fatal(err)
+	}
+	staged, next := filepath.Join(stage, appUpdateStagedName), filepath.Join(stage, "next.exe")
+	bad := bytes.Clone(payload)
+	bad[len(bad)-1] ^= 1
+	write(staged, bad)
+	if err := makeAppUpdateReplacement(staged, next, m); err == nil {
+		t.Fatal("invalid download reached executable replacement")
+	}
+	if !bytes.Equal(read(dest), previous) {
+		t.Fatal("invalid download changed installed executable")
+	}
+	checkState()
+	write(staged, payload)
+	if err := makeAppUpdateReplacement(staged, next, m); err != nil {
+		t.Fatal(err)
+	}
+	if err := appUpdateReplace(dest, next, prior, true); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(read(dest), payload) || !bytes.Equal(read(prior), previous) {
+		t.Fatal("successful Windows replacement did not preserve the old executable as backup")
+	}
+	checkState()
+	// Use a native inherited readiness handle, but run the test binary peer,
+	// not either of the shipping releases from the isolated fixture.
+	testExe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"ready", "failed"} {
+		launch := func(_ string, args ...string) *exec.Cmd {
+			return exec.Command(testExe, append([]string{"-test.run=^TestAppUpdateNonAdjacentPeer$", "--", mode}, args...)...)
+		}
+		ready, exited, cause := appUpdateRestartWithCmd(dest, 5*time.Second, launch)
+		wantReady := mode == "ready"
+		if ready != wantReady || (cause == nil) != wantReady || (!wantReady && !exited) {
+			t.Fatalf("readiness for %s: %t %t %v", mode, ready, exited, cause)
+		}
+		restored := false
+		err := finishAppUpdateRestart(dest, prior, true, ready, exited, cause, func(path string) error {
+			restored = true
+			if path != dest || !bytes.Equal(read(path), previous) {
+				t.Fatal("rollback did not restore the direct predecessor")
+			}
+			return nil
+		})
+		if (err == nil) != wantReady || restored == wantReady {
+			t.Fatalf("rollback behavior for %s: %t %v", mode, restored, err)
+		}
+		checkState()
+	}
+}
+
+func TestAppUpdateNonAdjacentPeer(t *testing.T) {
+	if len(os.Args) < 4 || os.Args[len(os.Args)-2] != appUpdateReadyMode {
+		return
+	}
+	if os.Args[len(os.Args)-3] != "ready" {
+		return
+	}
+	h, err := parseAppUpdateHandle(os.Args[len(os.Args)-1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := loadState()
+	if err != nil || len(s.Profiles) != 2 || len(s.Subscriptions) != 1 || len(s.Rules) != 1 ||
+		globalServer(s) == "" || !s.Sites.Enabled || !s.DNS.Enabled {
+		t.Fatal("new process could not read configured fixtures")
+	}
+	if err := readPreferences(); err != nil || prefs.StartInTray || !prefs.AutoConnect {
+		t.Fatal("new process could not read local preferences")
+	}
+	signalAppUpdateReady(h)
 }

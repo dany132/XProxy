@@ -77,6 +77,8 @@ server_checks_windows.go
 server_checks_windows_test.go
 server_table_windows.go
 server_table_windows_test.go
+site_apply_windows.go
+site_apply_windows_test.go
 site_catalog.go
 site_catalog_windows.go
 site_catalog_windows_test.go

@@ -29,15 +29,16 @@ var exitRequested bool
 var results = make(chan taskResult, 1)
 
 type taskResult struct {
-	msg          string
-	err          error
-	run          *coreRun
-	stopped      bool
-	close        bool
-	newState     *State
-	startup      *bool
-	selectPath   string
-	programPaths programRulePaths
+	msg                string
+	err                error
+	run                *coreRun
+	stopped            bool
+	siteRecoveryNeeded bool
+	close              bool
+	newState           *State
+	startup            *bool
+	selectPath         string
+	programPaths       programRulePaths
 }
 
 const (
@@ -282,6 +283,12 @@ func status() {
 	}
 	if busy {
 		s = "Выполняется операция…"
+		if siteApplyCancel != nil {
+			s = "Применяем правила сайтов…"
+		}
+		if siteApplyStopRequested {
+			s = "Отключаем XProxy…"
+		}
 	}
 	if h := controls[idStatus]; textOf(h) != s {
 		setText(h, s)
@@ -299,7 +306,7 @@ func status() {
 			enable = true
 		}
 		if i == idStop {
-			enable = !busy && (active != nil || hasJournal())
+			enable = (!busy || siteApplyCancel != nil && !siteApplyStopRequested) && (active != nil || hasJournal())
 		}
 		switch i {
 		case idTCP, idTest, idSpeed, idCheckAll, idServerCheckMenu:
@@ -411,6 +418,12 @@ func stopCurrentSession(r *coreRun, closeApp bool) taskResult {
 	return taskResult{msg: "Фильтр остановлен; исходная конфигурация восстановлена", stopped: true, close: closeApp}
 }
 func finishStop(closeApp bool) {
+	if siteApplyCancel != nil {
+		siteApplyStopRequested = true
+		siteApplyCancel()
+		status()
+		return
+	}
 	if appUpdateDownloadCancel != nil {
 		appUpdateDownloadCancel()
 	}
@@ -418,6 +431,11 @@ func finishStop(closeApp bool) {
 	task(func() taskResult { return stopCurrentSession(r, closeApp) })
 }
 func exitApp() {
+	if siteApplyCancel != nil {
+		exitRequested = true
+		finishStop(false)
+		return
+	}
 	if appUpdateDownloadCancel != nil {
 		exitRequested = true
 		appUpdateDownloadCancel()
@@ -502,7 +520,7 @@ func applyRuleState(next State, msg, path string) {
 	})
 }
 func handle(id int) {
-	if busy && id != idSettings && id != idHelp {
+	if busy && id != idSettings && id != idHelp && !(id == idStop && siteApplyCancel != nil) {
 		return
 	}
 	if locked && id != idHelp && id != idStop && id != idSettings {
@@ -880,12 +898,21 @@ func wnd(h, m, w, l uintptr) uintptr {
 		return 0
 	case wmResult:
 		r := <-results
+		stopAfterSiteApply := siteApplyStopRequested
+		siteApplyStopRequested = false
+		if siteApplyCancel != nil {
+			siteApplyCancel()
+			siteApplyCancel = nil
+		}
 		busy = false
 		if r.stopped {
 			active = nil
 		}
 		if r.run != nil {
 			active = r.run
+		}
+		if r.siteRecoveryNeeded && active != nil {
+			active.updateResumeFailed = true
 		}
 		if r.programPaths != nil {
 			displayedRulePaths = r.programPaths
@@ -901,6 +928,22 @@ func wnd(h, m, w, l uintptr) uintptr {
 			startupOn, startupStatusKnown = *r.startup, true
 		}
 		if appUpdateStopped(h, r) {
+			return 0
+		}
+		if stopAfterSiteApply {
+			// A user's stop request must not wait behind a modal failure
+			// message from the reload it interrupted.
+			if r.err != nil {
+				journalLine("Ошибка: "+r.err.Error(), true)
+			} else if r.msg != "" && r.newState == nil {
+				log(r.msg)
+			}
+			status()
+			if exitRequested {
+				exitApp()
+			} else if active != nil || hasJournal() {
+				finishStop(false)
+			}
 			return 0
 		}
 		if r.err != nil {
