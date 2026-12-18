@@ -137,7 +137,7 @@ func renderSiteDialog(t *testing.T, w uintptr, path string) {
 			x, y, k := area.left+int32(p.px(3)), area.top+int32(p.px(5)), int32(p.px(16))
 			fill := uintptr(siteGraphiteField)
 			if send(child, 0xf0, 0, 0) == 1 {
-				fill = siteGraphiteWarm
+				fill = siteGraphiteAccent
 			}
 			radius := uintptr(p.px(5))
 			if style&15 == 9 {

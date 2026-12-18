@@ -48,12 +48,11 @@ var mainRuleLabel uintptr
 var dashboardStatusDetail, dashboardServerCaption, dashboardServerName uintptr
 var dashboardRouteCaption, dashboardRouteCounts uintptr
 var programSearchOpen, dashboardShowSites bool
-var dashboardStatusTone int // 0 idle, 1 active, 2 needs attention.
 var dashboardSiteRows [][2]string
 
 func dashboardUsesFooterFont(id int) bool {
 	switch id {
-	case idSwitch, idRemove, idTCP, idTest, idSpeed, idCheckAll, idBrowse, idRunning, idDelRule:
+	case idSwitch, idRemove, idTCP, idTest, idSpeed, idCheckAll, idBrowse, idRunning, idDelRule, idSitesInMain:
 		return true
 	}
 	return false
@@ -118,7 +117,7 @@ func dashboardPosition(e mainLayoutItem) windowRect {
 			y += pane
 		}
 		switch e.id {
-		case idSitesInMain, idDelRule:
+		case idDelRule:
 			x += right
 		case idProgramSearch:
 			w += right
@@ -152,21 +151,6 @@ func drawDashboard(dc uintptr, client windowRect) {
 	for _, x := range [...]int32{sc(314) + dx*30/100, sc(519) + dx*57/100} {
 		line(x, sc(39), x+1, sc(78))
 	}
-	badge := rect(43, 42, 75, 74)
-	badgeFill, badgeEdge, badgeInk := uintptr(siteCardColor), uintptr(siteBorderColor), uintptr(secondaryText)
-	switch dashboardStatusTone {
-	case 1:
-		badgeFill, badgeEdge, badgeInk = graphiteGoodSurface, graphiteGoodEdge, graphiteGreen
-	case 2:
-		badgeFill, badgeEdge, badgeInk = graphiteWarmSurface, graphiteWarmEdge, graphiteAccent
-	}
-	roundedShape(dc, badge, badgeFill, badgeEdge, uintptr(max(4, scaleMain(8))))
-	drawLineSegmentsWithWidth(dc, badgeInk, 1,
-		[4]int32{sc(49), sc(58), sc(54), sc(58)},
-		[4]int32{sc(54), sc(58), sc(57), sc(52)},
-		[4]int32{sc(57), sc(52), sc(61), sc(64)},
-		[4]int32{sc(61), sc(64), sc(64), sc(57)},
-		[4]int32{sc(64), sc(57), sc(69), sc(57)})
 
 	lp := rect(dashboardLeftEdge, dashboardPaneY, dashboardServerEdge, dashboardPaneBottom)
 	lp.right += int32(left)
@@ -209,6 +193,7 @@ func updateDashboardTabs(sites, focus bool) {
 		setMainButtonVisible(controls[id], !sites)
 	}
 	setMainButtonVisible(controls[idSiteRuleList], sites)
+	setMainButtonVisible(controls[idSitesInMain], sites)
 	setMainButtonVisible(controls[idProgramSearch], !sites && programSearchOpen)
 	setMainButtonVisible(programCount, sites || !programSearchOpen)
 	setMainButtonVisible(mainRuleLabel, sites || !programSearchOpen)
@@ -383,24 +368,20 @@ func updateSiteCard() {
 }
 
 func updateDashboardStatus(s string) {
-	title, detail, tone := "Отключено", "", 0
+	title, detail := "Отключено", ""
+	connected := s == "Подключено"
 	switch {
-	case s == "Подключено":
-		title, detail, tone = s, "Маршрутизация активна", 1
+	case connected:
+		title, detail = s, "Маршрутизация активна"
 	case busy:
 		title, detail = "Подождите", s
 	case s != "Нет активного подключения":
-		title, detail, tone = "Нужна проверка", s, 2
+		title, detail = "Нужна проверка", s
 	default:
 		detail = "Нет активного подключения"
 	}
 	setDashboardText(controls[idStatus], title)
 	setDashboardText(dashboardStatusDetail, detail)
-	if dashboardStatusTone != tone {
-		dashboardStatusTone = tone
-		r := windowRect{int32(scaleMain(42)), int32(scaleMain(41)), int32(scaleMain(76)), int32(scaleMain(75))}
-		call("InvalidateRect", win, uintptr(unsafe.Pointer(&r)), 0)
-	}
 	name := "Не выбран"
 	for _, p := range state.Profiles {
 		if p.ID == globalServer(state) {
@@ -414,7 +395,7 @@ func updateDashboardStatus(s string) {
 		sites = dashboardSiteRuleCount(state.Sites)
 	}
 	setDashboardText(dashboardRouteCounts, dashboardCount(len(state.Rules), [3]string{"программа", "программы", "программ"})+" · "+dashboardCount(sites, [3]string{"правило", "правила", "правил"}))
-	if tone == 1 {
+	if connected {
 		setDashboardText(dashboardRouteCaption, "ЧЕРЕЗ ПРОКСИ")
 	} else {
 		setDashboardText(dashboardRouteCaption, "НАСТРОЕННЫЕ ПРАВИЛА")

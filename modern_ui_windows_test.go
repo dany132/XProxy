@@ -144,18 +144,24 @@ func TestModernWindowRendering(t *testing.T) {
 				t.Fatalf("unexpected native caption: %q", got)
 			}
 			makeUI()
+			if dashboardControlVisible(controls[idSitesInMain]) {
+				t.Fatal("site footer action visible on startup Programs tab")
+			}
 			oldState := state
 			state.Sites = SiteRules{Enabled: true, AutoBrowser: true, Categories: []string{"youtube"}, IPGroups: []string{"private"}, Domains: []string{"example.org"}}
 			updateSiteCard()
 			send(win, 0x111, idSitesTab, controls[idSitesTab])
 			if !dashboardShowSites || dashboardControlVisible(controls[idRules]) || !dashboardControlVisible(controls[idSiteRuleList]) ||
-				!dashboardControlVisible(controls[idSitesInMain]) || send(controls[idSiteRuleList], 0x18b, 0, 0) != 3 ||
+				!dashboardControlVisible(controls[idSitesInMain]) || dashboardControlVisible(controls[idBrowse]) ||
+				dashboardControlVisible(controls[idRunning]) || dashboardControlVisible(controls[idDelRule]) ||
+				send(controls[idSiteRuleList], 0x18b, 0, 0) != 3 ||
 				textOf(programCount) != "Тип" || textOf(mainRuleLabel) != "Правило" {
 				t.Fatal("the native sites tab did not open a populated rules list")
 			}
 			send(win, 0x111, idProgramTab, controls[idProgramTab])
 			if dashboardShowSites || !dashboardControlVisible(controls[idRules]) || dashboardControlVisible(controls[idSiteRuleList]) ||
 				!dashboardControlVisible(controls[idBrowse]) || !dashboardControlVisible(controls[idRunning]) ||
+				!dashboardControlVisible(controls[idDelRule]) || dashboardControlVisible(controls[idSitesInMain]) ||
 				textOf(programCount) != "Исполняемый файл" || textOf(mainRuleLabel) != "Путь" {
 				t.Fatal("the native programs tab lost its controls")
 			}

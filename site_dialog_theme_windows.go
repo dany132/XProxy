@@ -18,17 +18,17 @@ const (
 // The approved Graphite colours in Win32's BGR order. Keep the dialog
 // colours local: both it and the main window have distinct surface layers.
 const (
-	siteGraphiteBase    = 0x282623 // #232628
-	siteGraphiteCard    = 0x252422 // #222425
-	siteGraphiteField   = 0x201e1b // #1B1E20
-	siteGraphiteBorder  = 0x3f3d39 // #393D3F
-	siteGraphiteControl = 0x302e2a // #2A2E30
-	siteGraphiteText    = 0xe9f0f2 // #F2F0E9
-	siteGraphiteMuted   = 0xa5a7a1 // #A1A7A5
-	siteGraphiteWarm    = 0x94c8e7 // #E7C894
-	siteGraphiteHover   = 0xabd6f1 // #F1D6AB
-	siteGraphiteDown    = 0x7cafcf // #CFAF7C
-	siteGraphiteInk     = 0x191c21 // #211C19
+	siteGraphiteBase    = backgroundColor
+	siteGraphiteCard    = panelColor
+	siteGraphiteField   = backgroundColor
+	siteGraphiteBorder  = outlineColor
+	siteGraphiteControl = siteCardColor
+	siteGraphiteText    = textColorLight
+	siteGraphiteMuted   = mutedText
+	siteGraphiteAccent  = focusColor
+	siteGraphiteHover   = 0xcfcdcb
+	siteGraphiteDown    = 0xb5b3b1
+	siteGraphiteInk     = backgroundColor
 )
 
 type sitePaintLabel struct{ layer, tone int }
@@ -129,7 +129,7 @@ func (p *siteDialogPaint) tint(m int, dc, control uintptr) uintptr {
 	case siteMuted:
 		fg = siteGraphiteMuted
 	case siteWarm:
-		fg = siteGraphiteWarm
+		fg = siteGraphiteAccent
 	}
 	if call("IsWindowEnabled", control) == 0 {
 		fg = siteGraphiteMuted
@@ -154,13 +154,13 @@ func (p *siteDialogPaint) draw(d *drawItem) {
 		if tab {
 			fill, border, fg = base, base, siteGraphiteMuted
 			if selected {
-				fg = siteGraphiteWarm
+				fg = siteGraphiteAccent
 			}
 		}
 		if d.state&dDisabled != 0 {
 			fill, border, fg = base, siteGraphiteBorder, siteGraphiteMuted
 		} else if d.id == idSaveSites {
-			fill = siteGraphiteWarm
+			fill = siteGraphiteAccent
 			if d.state&dPressed != 0 {
 				fill = siteGraphiteDown
 			} else if d.state&dHot != 0 {
@@ -168,7 +168,7 @@ func (p *siteDialogPaint) draw(d *drawItem) {
 			}
 			border, fg = fill, siteGraphiteInk
 		} else if d.state&(dPressed|dHot) != 0 {
-			fill = 0x373432
+			fill = activeRowColor
 			if tab {
 				border = fill
 			}
@@ -183,7 +183,7 @@ func (p *siteDialogPaint) draw(d *drawItem) {
 			return
 		}
 		if focused {
-			border = siteGraphiteWarm
+			border = siteGraphiteAccent
 		}
 		if !tab || fill != base || focused {
 			roundedShape(d.dc, r, fill, border, uintptr(max(3, p.px(7))))
@@ -191,7 +191,7 @@ func (p *siteDialogPaint) draw(d *drawItem) {
 		if selected && d.state&dDisabled == 0 {
 			margin := int32(p.px(12))
 			line := windowRect{r.left + margin, r.bottom - int32(max(2, p.px(2))), r.right - margin, r.bottom}
-			outlineFill(d.dc, line, siteGraphiteWarm)
+			outlineFill(d.dc, line, siteGraphiteAccent)
 		}
 		// Draw a dark inner focus ring on the warm primary button.
 		if focused && d.id == idSaveSites && d.state&dDisabled == 0 {

@@ -9,36 +9,31 @@ import (
 
 // Win32 COLORREF uses BGR order. Surfaces are muted graphite; status errors and keyboard focus retain contrast.
 const (
-	backgroundColor    = 0x1b1916 // #16191B
-	panelColor         = 0x282623 // #232628
-	dashboardListColor = panelColor
-	dashboardAltColor  = 0x272522 // #222527
-	textColorLight     = 0xe9f0f2 // #F2F0E9
-	secondaryText      = 0xbdc3c0 // #C0C3BD
-	mutedText          = 0xa5a7a1 // #A1A7A5
-	accentColor        = 0x4e4c47 // #474C4E
-	outlineColor       = 0x3f3d39 // #393D3F
-	focusColor         = 0x94c8e7 // #E7C894
-	activeRowColor     = 0x252c31 // #312C25
-	focusRowColor      = 0x35312d // #2D3135
-	siteCardColor      = 0x2d2b28 // #282B2D
-	siteBorderColor    = 0x43403c // #3C4043
+	backgroundColor    = 0x1b1918 // #18191B
+	panelColor         = 0x242221 // #212224
+	dashboardListColor = 0x1b1918 // #18191B
+	dashboardAltColor  = 0x232120 // #202123
+	textColorLight     = 0xf0efee // #EEEFF0
+	secondaryText      = 0xcac7c5 // #C5C7CA
+	mutedText          = 0xa39f9c // #9C9FA3
+	accentColor        = 0x555351 // #515355
+	outlineColor       = 0x3b3937 // #37393B
+	focusColor         = 0xc4b9af // #AFB9C4
+	activeRowColor     = 0x343230 // #303234
+	focusRowColor      = 0x2d2b29 // #292B2D
+	siteCardColor      = 0x292726 // #262729
+	siteBorderColor    = 0x3c3937 // #37393C
 	successText        = 0xcecbc8 // #C8CBCE
 	warningText        = 0x8bc4e7 // #E7C48B
 	errorText          = 0x9ea0ef // #EFA09E
 
-	graphiteAccent      = 0x94c8e7 // #E7C894
-	graphiteWarmSurface = 0x242b34 // #342B24
-	graphiteWarmEdge    = 0x405774 // #745740
-	graphiteGoodSurface = 0x2d3829 // #29382D
-	graphiteGoodEdge    = 0x3c5341 // #41533C
-	graphiteGreen       = 0xadd193 // #93D1AD
-	graphiteTableHead   = 0x2b2926 // #26292B
-	dFocus              = 0x0010
-	dHot                = 0x0040
-	dDisabled           = 0x0004
-	dPressed            = 0x0001
-	dNoFocus            = 0x0200
+	graphiteAccent    = focusColor
+	graphiteTableHead = siteCardColor
+	dFocus            = 0x0010
+	dHot              = 0x0040
+	dDisabled         = 0x0004
+	dPressed          = 0x0001
+	dNoFocus          = 0x0200
 )
 
 func moduleHandle() uintptr {
@@ -128,27 +123,23 @@ func actionColors(id, state uint32, connected, mainHeader bool) buttonColors {
 	case state&dDisabled != 0:
 		return buttonColors{panelColor, outlineColor, mutedText}
 	case primary:
-		c = buttonColors{graphiteAccent, graphiteAccent, backgroundColor}
+		c = buttonColors{0xc3c1bf, 0xcfcdcb, backgroundColor}
 	case connected:
-		c = buttonColors{graphiteWarmSurface, graphiteWarmEdge, graphiteAccent}
+		c = buttonColors{activeRowColor, 0x5b5754, textColorLight}
 	case mainHeader && id == idAdd:
 		c = buttonColors{siteCardColor, siteBorderColor, textColorLight}
 	}
 	if state&dPressed != 0 {
 		if primary {
-			c.fill = 0x84b9d8
-		} else if connected {
-			c.fill = 0x1f252e
+			c.fill = 0xb5b3b1
 		} else {
 			c.fill = 0x302e2c
 		}
 	} else if state&dHot != 0 {
 		if primary {
-			c.fill = 0x9bcfec
-		} else if connected {
-			c.fill = 0x2d343d
+			c.fill = 0xceccca
 		} else {
-			c.fill = 0x373432
+			c.fill = 0x302f2e
 		}
 	}
 	if state&dFocus != 0 && state&dNoFocus == 0 {

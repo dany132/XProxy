@@ -154,7 +154,7 @@ func makeUI() {
 		}
 		return a
 	}
-	dashboardShowSites, dashboardStatusTone, dashboardSiteRows = false, 0, nil
+	dashboardShowSites, dashboardSiteRows = false, nil
 	statusHandle := ctrl("STATIC", "Отключено", 0x4000, 0, 87, 31, 218, 34, idStatus)
 	send(statusHandle, 0x30, mainFonts[4], 1)
 	mainSurfaceLabels[statusHandle] = true
@@ -185,7 +185,6 @@ func makeUI() {
 	button("Проверить всё", allX, dashboardFooterY, dashboardCheckAllWidth, dashboardFooterHeight, idCheckAll)
 
 	surfaceLabel("Правила", dashboardRuleBody, 133, 150, 28, section, false)
-	button("Настроить сайты", 763, 130, 149, 34, idSitesInMain)
 	button("Программы · 0", dashboardRuleBody-4, 170, 142, 32, idProgramTab)
 	button("Сайты · 0", dashboardRuleBody+144, 170, 97, 32, idSitesTab)
 	programCount = surfaceLabel("Исполняемый файл", dashboardRuleBody, 218, 151, 23, small, true)
@@ -203,6 +202,8 @@ func makeUI() {
 	button("Из файла", ruleFooterX, dashboardFooterY, dashboardRuleActionWidth, dashboardFooterHeight, idBrowse)
 	button("Из запущенных", ruleFooterX+ruleActionStep, dashboardFooterY, dashboardRuleActionWidth, dashboardFooterHeight, idRunning)
 	button("Удалить", dashboardEndX-dashboardRuleFooterPad-dashboardRuleActionWidth, dashboardFooterY, dashboardRuleActionWidth, dashboardFooterHeight, idDelRule)
+	button("Настроить сайты", ruleFooterX, dashboardFooterY, 149, dashboardFooterHeight, idSitesInMain)
+	setMainButtonVisible(controls[idSitesInMain], false)
 	surfaceLabel("Журнал", journalTextX, journalTitleY, 170, journalTitleH, section, false)
 	button("Все события", 774, dashboardJournalY+8, 138, 30, idJournalFilter)
 	createJournal()

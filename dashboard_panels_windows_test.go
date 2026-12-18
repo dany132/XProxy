@@ -93,6 +93,10 @@ func checkDashboardFooter(t *testing.T, h uintptr) {
 	head := controlClientRect(h, controls[idSwitch])
 	left, right, _, _ := dashboardExtra()
 	browse := controlClientRect(h, controls[idBrowse])
+	siteSettings := controlClientRect(h, controls[idSitesInMain])
+	if siteSettings.left != browse.left || siteSettings.top != browse.top || siteSettings.bottom != browse.bottom {
+		t.Errorf("site action not aligned with the rules footer: %v vs %v", siteSettings, browse)
+	}
 	remove := controlClientRect(h, controls[idDelRule])
 	if want := int32(scaleMain(dashboardRuleEdge+dashboardRuleFooterPad) + left); browse.left != want {
 		t.Errorf("rule import actions not anchored left: %d; want %d", browse.left, want)
@@ -242,8 +246,8 @@ func checkInteractiveDashboardSplits(t *testing.T, h uintptr) {
 	if a, b := initial(idRules), initial(idDelRule); a.bottom >= b.top {
 		t.Fatal("rules list overlaps its actions")
 	}
-	if a, b := initial(idSitesInMain), initial(idRules); a.bottom >= b.top {
-		t.Fatal("site settings overlaps rules list")
+	if a, b := initial(idSiteRuleList), initial(idSitesInMain); a.bottom >= b.top {
+		t.Fatal("site rules list overlaps its footer action")
 	}
 	if a, b := initial(idSitesInMain), initial(idLog); a.bottom >= b.top {
 		t.Fatal("site card overlaps the journal")
