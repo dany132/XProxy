@@ -11,10 +11,10 @@ import (
 
 const (
 	serverListX        = dashboardLeftEdge + 1
-	serverListY        = 229
+	serverListY        = 198
 	serverListWidth    = dashboardServerEdge - serverListX - 1
-	serverListHeight   = 203
-	serverHeaderY      = 204
+	serverListHeight   = 432 - serverListY
+	serverHeaderY      = 170
 	serverHeaderHeight = serverListY - serverHeaderY
 	serverTitleX       = dashboardLeftEdge + 19
 )

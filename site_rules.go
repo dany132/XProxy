@@ -15,6 +15,10 @@ import (
 const siteInboundTag = "xproxy-sites-http"
 const siteDirectTag = "xproxy-sites-direct"
 const siteAutoCheckTag = "xproxy-site-readiness"
+const siteLoopbackRuleTag = "xproxy-site-loopback-block"
+const siteLocalhostRuleTag = "xproxy-site-localhost-block"
+const siteDomainProxyRuleTag = "xproxy-site-proxy-domain"
+const siteIPProxyRuleTag = "xproxy-site-proxy-ip"
 const siteAutoCheckHost = "xproxy-readiness.invalid"
 const siteUser = "xproxy"
 const defaultSitePort = 18088
@@ -208,16 +212,16 @@ func attachSiteRouting(s State, x obj) error {
 	rules := routing["rules"].([]obj)
 	if sites.AutoBrowser {
 		out = append(out, obj{"tag": siteAutoCheckTag, "protocol": "blackhole", "settings": obj{"response": obj{"type": "http"}}})
-		rules = append(rules, obj{"type": "field", "inboundTag": []string{siteInboundTag}, "domain": []string{"full:" + siteAutoCheckHost}, "outboundTag": siteAutoCheckTag})
+		rules = append(rules, obj{"type": "field", "inboundTag": []string{siteInboundTag}, "ruleTag": siteAutoCheckTag, "domain": []string{"full:" + siteAutoCheckHost}, "outboundTag": siteAutoCheckTag})
 	}
 	x["outbounds"] = out
 	// App SOCKS inbounds keep independent existing routing: their entire
 	// traffic goes via the selected profile, while HTTP clients get split routing.
 	rules = append(rules,
-		obj{"type": "field", "inboundTag": []string{siteInboundTag}, "ip": []string{"127.0.0.0/8", "::1/128"}, "port": strconv.Itoa(sites.Port), "outboundTag": "blocked"},
-		obj{"type": "field", "inboundTag": []string{siteInboundTag}, "domain": []string{"full:localhost"}, "port": strconv.Itoa(sites.Port), "outboundTag": "blocked"})
+		obj{"type": "field", "inboundTag": []string{siteInboundTag}, "ruleTag": siteLoopbackRuleTag, "ip": []string{"127.0.0.0/8", "::1/128"}, "port": strconv.Itoa(sites.Port), "outboundTag": "blocked"},
+		obj{"type": "field", "inboundTag": []string{siteInboundTag}, "ruleTag": siteLocalhostRuleTag, "domain": []string{"full:localhost"}, "port": strconv.Itoa(sites.Port), "outboundTag": "blocked"})
 	if len(names) != 0 {
-		rules = append(rules, obj{"type": "field", "inboundTag": []string{siteInboundTag}, "domain": names, "outboundTag": outTag})
+		rules = append(rules, obj{"type": "field", "inboundTag": []string{siteInboundTag}, "ruleTag": siteDomainProxyRuleTag, "domain": names, "outboundTag": outTag})
 	}
 	// Routing uses AsIs: GeoIP sees a destination already supplied as an IP.
 	// Do not introduce DNS queries or alter the independent app inbounds.
@@ -226,8 +230,8 @@ func attachSiteRouting(s State, x obj) error {
 		for _, tag := range sites.IPGroups {
 			ips = append(ips, "geoip:"+tag)
 		}
-		rules = append(rules, obj{"type": "field", "inboundTag": []string{siteInboundTag}, "ip": ips, "outboundTag": outTag})
+		rules = append(rules, obj{"type": "field", "inboundTag": []string{siteInboundTag}, "ruleTag": siteIPProxyRuleTag, "ip": ips, "outboundTag": outTag})
 	}
-	routing["rules"] = append(rules, obj{"type": "field", "inboundTag": []string{siteInboundTag}, "outboundTag": siteDirectTag})
+	routing["rules"] = append(rules, obj{"type": "field", "inboundTag": []string{siteInboundTag}, "ruleTag": siteDirectTag, "outboundTag": siteDirectTag})
 	return nil
 }

@@ -168,6 +168,17 @@ func TestModernWindowRendering(t *testing.T) {
 				}
 			}
 			checkDashboardPanelAlignment(t, win)
+			checkDashboardFooter(t, win)
+			checkSplitActionCaptions(t, win)
+			before := dashboardPanels
+			for _, extreme := range []int{1, 9999} {
+				dashboardPanels.Servers = extreme
+				layoutDashboardWindow(win, true)
+				checkDashboardFooter(t, win)
+				checkSplitActionCaptions(t, win)
+			}
+			dashboardPanels = before
+			layoutDashboardWindow(win, true)
 			rLog := controlClientRect(win, controls[idLog])
 			if got := rLog.bottom - rLog.top; got < int32(scaleMain(journalViewportH)) {
 				t.Errorf("journal too small: %d", got)

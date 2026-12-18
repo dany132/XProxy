@@ -99,7 +99,8 @@ func TestResizableMainWindowControls(t *testing.T) {
 			t.Errorf("missing label: %s", s)
 		}
 	}
-	if labels["Программы"] != 0 || labels["Правила сайтов"] != 0 || labels["Проверки"] != 0 {
+	if labels["Программы"] != 0 || labels["Правила сайтов"] != 0 || labels["Проверки"] != 0 ||
+		labels["Режим сайтов"] != 0 || labels["Автоматически (Windows)"] != 0 {
 		t.Error("dashboard repeats obsolete headings or check launcher")
 	}
 	if dashboardControlVisible(controls[idProgramSearch]) {

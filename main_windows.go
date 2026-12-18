@@ -125,7 +125,11 @@ func ctrl(class, s string, style, ex uintptr, x, y, w, h, id int) uintptr {
 func label(s string, x, y, w, h int) { ctrl("STATIC", s, 0, 0, x, y, w, h, 0) }
 func button(s string, x, y, w, h, id int) {
 	hwnd := ctrl("BUTTON", s, 0x1000b, 0, x, y, w, h, id)
-	send(hwnd, 0x30, actionFont, 1)
+	buttonFont := actionFont
+	if dashboardUsesFooterFont(id) {
+		buttonFont = mainFonts[2]
+	}
+	send(hwnd, 0x30, buttonFont, 1)
 	interactive = append(interactive, id)
 }
 func makeUI() {
@@ -166,15 +170,20 @@ func makeUI() {
 
 	surfaceLabel("Серверы", serverTitleX, 133, 95, 28, section, false)
 	dashboardServerCount = surfaceLabel("00", 146, 137, 27, 24, small, true)
-	button("Добавить сервер", 316, 130, 148, 34, idAdd)
-	button("Выбрать", 43, 171, 100, 28, idSwitch)
-	button("Удалить", 150, 171, 90, 28, idRemove)
+	button("Добавить сервер", dashboardServerEdge-166, 130, 148, 34, idAdd)
 	profiles := ctrl("LISTBOX", "", 0x00210151, 0, serverListX, serverListY, serverListWidth, serverListHeight, idProfiles)
 	send(profiles, 0x1a0, 0, uintptr(scaleMain(dashboardServerRowHeight)))
-	button("TCP-пинг", 36, 456, 79, 32, idTCP)
-	button("HTTPS-пинг", 120, 456, 92, 32, idTest)
-	button("Скорость", 218, 456, 76, 32, idSpeed)
-	button("Проверить всё", 352, 456, 119, 32, idCheckAll)
+	const switchX = dashboardLeftEdge + dashboardServerFooterPad
+	button("Выбрать", switchX, dashboardFooterY, dashboardSwitchWidth, dashboardFooterHeight, idSwitch)
+	button("Удалить", switchX+dashboardSwitchWidth+dashboardFooterGap, dashboardFooterY, dashboardRemoveWidth, dashboardFooterHeight, idRemove)
+	const allX = dashboardServerEdge - dashboardServerFooterPad - dashboardCheckAllWidth
+	const speedX = allX - dashboardFooterGap - dashboardSpeedWidth
+	const httpsX = speedX - dashboardFooterGap - dashboardHTTPSWidth
+	const tcpX = httpsX - dashboardFooterGap - dashboardTCPWidth
+	button("TCP-пинг", tcpX, dashboardFooterY, dashboardTCPWidth, dashboardFooterHeight, idTCP)
+	button("HTTPS-пинг", httpsX, dashboardFooterY, dashboardHTTPSWidth, dashboardFooterHeight, idTest)
+	button("Скорость", speedX, dashboardFooterY, dashboardSpeedWidth, dashboardFooterHeight, idSpeed)
+	button("Проверить всё", allX, dashboardFooterY, dashboardCheckAllWidth, dashboardFooterHeight, idCheckAll)
 
 	surfaceLabel("Правила", dashboardRuleBody, 133, 150, 28, section, false)
 	button("Настроить сайты", 763, 130, 149, 34, idSitesInMain)
@@ -182,7 +191,7 @@ func makeUI() {
 	button("Сайты · 0", dashboardRuleBody+144, 170, 97, 32, idSitesTab)
 	programCount = surfaceLabel("Исполняемый файл", dashboardRuleBody, 218, 151, 23, small, true)
 	mainRuleLabel = surfaceLabel("Путь", dashboardRuleBody+programPathColumn, 218, 100, 23, small, true)
-	ctrl("EDIT", "", 0x10080, 0x200, dashboardRuleBody, 214, 391, 28, idProgramSearch)
+	ctrl("EDIT", "", 0x10080, 0x200, dashboardRuleBody, 214, 909-dashboardRuleBody, 28, idProgramSearch)
 	setupProgramSearch()
 	call("ShowWindow", controls[idProgramSearch], 0)
 	programs := ctrl("LISTBOX", "", 0x00210151, 0, programTableX, 247, 920-programTableX, 186, idRules)
@@ -190,12 +199,11 @@ func makeUI() {
 	sites := ctrl("LISTBOX", "", 0x00210151, 0, programTableX, 247, 920-programTableX, 186, idSiteRuleList)
 	send(sites, 0x1a0, 0, uintptr(scaleMain(dashboardProgramRowHeight)))
 	setMainButtonVisible(sites, false)
-	button("Из файла…", dashboardRuleBody, 447, 97, 30, idBrowse)
-	button("Из запущенных…", dashboardRuleBody+103, 447, 141, 30, idRunning)
-	button("Удалить", 829, 447, 82, 30, idDelRule)
-
-	dashboardSiteModeLabel = surfaceLabel("Режим сайтов", dashboardRuleBody, 486, 110, 20, small, true)
-	siteCardState = surfaceLabel("", dashboardRuleBody+124, 486, 267, 20, small, true)
+	const ruleActionStep = dashboardRuleActionWidth + dashboardRuleActionGap
+	const ruleFooterX = dashboardRuleEdge + (dashboardEndX-dashboardRuleEdge-3*dashboardRuleActionWidth-2*dashboardRuleActionGap)/2
+	button("Из файла", ruleFooterX, dashboardFooterY, dashboardRuleActionWidth, dashboardFooterHeight, idBrowse)
+	button("Из запущенных", ruleFooterX+ruleActionStep, dashboardFooterY, dashboardRuleActionWidth, dashboardFooterHeight, idRunning)
+	button("Удалить", ruleFooterX+ruleActionStep*2, dashboardFooterY, dashboardRuleActionWidth, dashboardFooterHeight, idDelRule)
 	surfaceLabel("Журнал", journalTextX, journalTitleY, 170, journalTitleH, section, false)
 	button("Все события", 774, dashboardJournalY+8, 138, 30, idJournalFilter)
 	createJournal()
@@ -216,9 +224,10 @@ func drawAction(d *drawItem) {
 		s := func(px int) int32 { return int32(scaleMain(px)) }
 		gdi.NewProc("SetBkMode").Call(d.dc, 1)
 		buttonFont := actionFont
-		switch d.id {
-		case idTCP, idTest, idSpeed, idCheckAll:
-			buttonFont = mainFonts[2]
+		if d.window != 0 {
+			if native := send(d.window, 0x31, 0, 0); native != 0 {
+				buttonFont = native
+			}
 		}
 		if d.window != 0 && (d.window == controls[idStart] || d.window == controls[idStop]) && mainFonts[5] != 0 {
 			buttonFont = mainFonts[5]
@@ -236,12 +245,11 @@ func drawAction(d *drawItem) {
 		}
 		gdi.NewProc("SetTextColor").Call(d.dc, colors.text)
 		r := d.rect
-		r.left, r.right = r.left+s(5), r.right-s(5)
-		if d.id == idAdd && d.window == controls[idAdd] && d.window != 0 {
-			cx, cy := d.rect.left+s(13), (d.rect.top+d.rect.bottom)/2
-			drawLineSegmentsWithWidth(d.dc, colors.text, 1, [4]int32{cx - s(4), cy, cx + s(5), cy}, [4]int32{cx, cy - s(4), cx, cy + s(5)})
-			r.left += s(17)
+		inset := s(5)
+		if dashboardUsesFooterFont(int(d.id)) {
+			inset = s(dashboardFooterTextInset)
 		}
+		r.left, r.right = r.left+inset, r.right-inset
 		call("DrawTextW", d.dc, uintptr(unsafe.Pointer(utf(label))), ^uintptr(0), uintptr(unsafe.Pointer(&r)), 0x8825)
 	})
 }

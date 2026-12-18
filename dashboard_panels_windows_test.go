@@ -68,7 +68,7 @@ func checkSplitActionCaptions(t *testing.T, h uintptr) {
 	s := makeTestSurface(t, 2, 2)
 	defer s.close()
 	selectObject := gdi.NewProc("SelectObject")
-	for _, id := range []int{idAdd, idSwitch, idRemove, idBrowse, idRunning, idDelRule, idSitesInMain} {
+	for _, id := range []int{idAdd, idSwitch, idRemove, idTCP, idTest, idSpeed, idCheckAll, idBrowse, idRunning, idDelRule, idSitesInMain} {
 		ctl := controls[id]
 		caption := textOf(ctl)
 		bounds := controlClientRect(h, ctl)
@@ -78,8 +78,38 @@ func checkSplitActionCaptions(t *testing.T, h uintptr) {
 		str := utf(caption)
 		gdi.NewProc("GetTextExtentPoint32W").Call(s.dc, uintptr(unsafe.Pointer(str)), uintptr(len(syscall.StringToUTF16(caption))-1), uintptr(unsafe.Pointer(&size)))
 		selectObject.Call(s.dc, old)
-		if int(size.X)+scaleMain(14) > int(bounds.right-bounds.left) || size.Y >= bounds.bottom-bounds.top {
+		inset := 7
+		if dashboardUsesFooterFont(id) {
+			inset = dashboardFooterTextInset
+		}
+		if int(size.X)+2*scaleMain(inset) > int(bounds.right-bounds.left) || size.Y >= bounds.bottom-bounds.top {
 			t.Errorf("panel button %q clips: text %v in %v", caption, size, bounds)
+		}
+	}
+}
+
+func checkDashboardFooter(t *testing.T, h uintptr) {
+	t.Helper()
+	head := controlClientRect(h, controls[idSwitch])
+	var ruleWidth int32
+	for i, id := range []int{idSwitch, idRemove, idTCP, idTest, idSpeed, idCheckAll, idBrowse, idRunning, idDelRule} {
+		r := controlClientRect(h, controls[id])
+		if r.top != head.top || r.bottom != head.bottom {
+			t.Errorf("action %d not aligned with footer: %v vs %v", id, r, head)
+		}
+		if i >= 6 {
+			if i == 6 {
+				ruleWidth = r.right - r.left
+			}
+			if r.right-r.left != ruleWidth {
+				t.Errorf("rule action %d width differs: %v; want %d", id, r, ruleWidth)
+			}
+		}
+	}
+	for _, ids := range [][2]int{{idSwitch, idRemove}, {idRemove, idTCP}, {idTCP, idTest}, {idTest, idSpeed}, {idSpeed, idCheckAll}, {idBrowse, idRunning}, {idRunning, idDelRule}} {
+		a, b := controlClientRect(h, controls[ids[0]]), controlClientRect(h, controls[ids[1]])
+		if a.right >= b.left {
+			t.Errorf("footer actions overlap: %v %v %v", ids, a, b)
 		}
 	}
 }
@@ -219,6 +249,7 @@ func checkInteractiveDashboardSplits(t *testing.T, h uintptr) {
 	}
 
 	checkSplitActionCaptions(t, h)
+	checkDashboardFooter(t, h)
 	checkPath()
 	checkLog()
 
@@ -252,6 +283,7 @@ func checkInteractiveDashboardSplits(t *testing.T, h uintptr) {
 		t.Fatal("journal shrank under its minimum")
 	}
 	checkSplitActionCaptions(t, h)
+	checkDashboardFooter(t, h)
 	checkPath()
 	checkLog()
 	v, bar = dashboardSplitRects()

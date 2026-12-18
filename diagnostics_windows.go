@@ -29,7 +29,10 @@ var appDiagnostics = diagLog{
 func diagStoragePath() string { return filepath.Join(localDir(), "diagnostics.json") }
 
 func recordDiagnostic(kind diagKind, code diagCode, protocol diagTransport, incident [8]byte) {
-	appDiagnostics.record(kind, code, protocol, incident, time.Now())
+	recordRoutedDiagnostic(kind, code, protocol, diagRouteUnknown, incident)
+}
+func recordRoutedDiagnostic(kind diagKind, code diagCode, protocol diagTransport, route diagRoute, incident [8]byte) {
+	appDiagnostics.recordRouted(kind, code, protocol, route, incident, time.Now())
 }
 
 func diagWindowsVersion() string {

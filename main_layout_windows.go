@@ -37,7 +37,7 @@ var mainFontCache map[int][6]uintptr
 var mainLogo uintptr
 
 func makeMainFonts(scale int) [6]uintptr {
-	return [6]uintptr{uiFont(uintptr(scale*15/1000), 400), uiFont(uintptr(scale*15/1000), 500), uiFont(uintptr(scale*13/1000), 400), uiFont(uintptr(scale*19/1000), 600), uiFont(uintptr(scale*28/1000), 600), uiFont(uintptr(scale*15/1000), 600)}
+	return [6]uintptr{uiFont(uintptr(scale*15/1000), 400), uiFont(uintptr(scale*15/1000), 500), uiFont(uintptr(scale*13/1000), 400), uiFont(uintptr(scale*18/1000), 600), uiFont(uintptr(scale*25/1000), 600), uiFont(uintptr(scale*15/1000), 600)}
 }
 func initMainFonts() {
 	mainDesignScale = mainUIScale

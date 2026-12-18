@@ -57,6 +57,19 @@ const (
 	diagUDP
 )
 
+type diagRoute uint8
+
+const (
+	diagRouteUnknown diagRoute = iota
+	diagRouteProgram
+	diagRouteSiteProxy
+	diagRouteSiteDirect
+	diagRouteLocal
+)
+
+var diagRoutes = [...]string{"unknown", "program_via_proxy", "site_via_proxy", "site_direct", "local_check_or_block"}
+var diagRouteText = [...]string{"маршрут не определён", "правило программы, через сервер", "правило сайта, через сервер", "правило сайта, напрямую", "локальная проверка или блокировка"}
+
 type diagEvent struct {
 	First     time.Time     `json:"first"`
 	Last      time.Time     `json:"last"`
@@ -64,6 +77,7 @@ type diagEvent struct {
 	Code      diagCode      `json:"code"`
 	Transport diagTransport `json:"transport"`
 	Incident  [8]byte       `json:"incident"`
+	Route     diagRoute     `json:"route,omitempty"`
 	Count     uint32        `json:"count"`
 }
 
@@ -126,10 +140,13 @@ func (d *diagLog) load() {
 	}
 }
 func validDiagEvent(e diagEvent) bool {
-	return e.Kind > 0 && int(e.Kind) < len(diagDefinitions) && int(e.Code) < len(diagConnectionCodes) && e.Transport <= diagUDP && e.Count > 0 && !e.First.IsZero() && !e.Last.Before(e.First)
+	return e.Kind > 0 && int(e.Kind) < len(diagDefinitions) && int(e.Code) < len(diagConnectionCodes) && e.Transport <= diagUDP && int(e.Route) < len(diagRoutes) && (e.Route == diagRouteUnknown || e.Kind == diagXrayOutbound) && e.Count > 0 && !e.First.IsZero() && !e.Last.Before(e.First)
 }
 func (d *diagLog) record(kind diagKind, code diagCode, protocol diagTransport, incident [8]byte, now time.Time) {
-	e := diagEvent{First: now, Last: now, Kind: kind, Code: code, Transport: protocol, Incident: incident, Count: 1}
+	d.recordRouted(kind, code, protocol, diagRouteUnknown, incident, now)
+}
+func (d *diagLog) recordRouted(kind diagKind, code diagCode, protocol diagTransport, route diagRoute, incident [8]byte, now time.Time) {
+	e := diagEvent{First: now, Last: now, Kind: kind, Code: code, Transport: protocol, Route: route, Incident: incident, Count: 1}
 	if !validDiagEvent(e) {
 		return
 	}
@@ -143,7 +160,7 @@ func (d *diagLog) record(kind diagKind, code diagCode, protocol diagTransport, i
 	for i := n - 1; i >= max(0, n-32); i-- {
 		old := &d.events[i]
 		delta := now.Sub(old.Last)
-		if old.Kind == kind && old.Code == code && old.Transport == protocol && old.Incident == incident && delta >= 0 && now.Sub(old.First) < 5*time.Minute {
+		if old.Kind == kind && old.Code == code && old.Transport == protocol && old.Route == route && old.Incident == incident && delta >= 0 && now.Sub(old.First) < 5*time.Minute {
 			old.Last = now
 			if old.Count < ^uint32(0) {
 				old.Count++
@@ -212,6 +229,7 @@ type diagReportEvent struct {
 	Code        string    `json:"code"`
 	Description string    `json:"description"`
 	Protocol    string    `json:"protocol,omitempty"`
+	Route       string    `json:"route,omitempty"`
 	Incident    string    `json:"incident,omitempty"`
 	Count       uint32    `json:"count"`
 }
@@ -231,7 +249,12 @@ func reportDiag(e diagEvent) (diagReportEvent, bool) {
 	if e.Incident != ([8]byte{}) {
 		incident = hex.EncodeToString(e.Incident[:])
 	}
-	return diagReportEvent{e.First, e.Last, def.component, def.stage, def.severity, code, description, proto, incident, e.Count}, true
+	route := ""
+	if e.Kind == diagXrayOutbound {
+		route = diagRoutes[e.Route]
+		description += " (" + diagRouteText[e.Route] + ")"
+	}
+	return diagReportEvent{e.First, e.Last, def.component, def.stage, def.severity, code, description, proto, route, incident, e.Count}, true
 }
 
 type diagReportInfo struct {
@@ -245,7 +268,7 @@ type diagReportInfo struct {
 
 func writeDiagZIP(w io.Writer, info diagReportInfo, events []diagEvent) error {
 	z := zip.NewWriter(w)
-	summary := fmt.Sprintf("Диагностика XProxy %s\nСоздано: %s\nWindows: %s (%s)\nВерсии в комплекте: Xray %s; ProxiFyre %s.\n\nЖурнал содержит только диагностические категории, без адресов, имён программ, путей и учётных данных.\n\n", info.XProxy, info.Generated.Format(time.RFC3339), info.Windows, info.Architecture, info.BundledXray, info.BundledProxiFyre)
+	summary := fmt.Sprintf("Диагностика XProxy %s\nСоздано: %s\nWindows: %s (%s)\nВерсии в комплекте: Xray %s; ProxiFyre %s.\n\nЖурнал содержит только диагностические категории, без адресов, имён программ, путей и учётных данных.\nОшибки исходящего соединения относятся к отдельным запросам или проверкам Xray и не означают, что весь сеанс прервался.\n\n", info.XProxy, info.Generated.Format(time.RFC3339), info.Windows, info.Architecture, info.BundledXray, info.BundledProxiFyre)
 	rows := make([]diagReportEvent, 0, len(events))
 	var lines strings.Builder
 	for _, e := range events {

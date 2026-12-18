@@ -425,7 +425,7 @@ func configsWithActivity(s State, ports map[string]int, activity map[string]acti
 		route = append(route, obj{"type": "field", "inboundTag": []string{dnsQueryTag}, "outboundTag": "out-" + dnsProfile})
 	}
 	level := "warning"
-	if len(activity) != 0 {
+	if len(activity) != 0 || s.Sites.Enabled {
 		level = "info"
 	}
 	x := obj{"log": obj{"loglevel": level, "access": "none"}, "inbounds": in, "outbounds": out, "routing": obj{"domainStrategy": "AsIs", "rules": route}}

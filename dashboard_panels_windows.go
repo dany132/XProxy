@@ -19,8 +19,8 @@ type dashboardRatios struct {
 
 const (
 	dashboardRatioUnit  = 10000
-	dashboardMinServers = 404
-	dashboardMinRules   = 390
+	dashboardMinServers = 492
+	dashboardMinRules   = 369
 	dashboardMinWork    = 306
 	dashboardMinJournal = 169 // Preserve the minimum text area with the taller title and gap.
 )

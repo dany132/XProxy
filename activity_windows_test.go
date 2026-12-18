@@ -123,14 +123,14 @@ func TestActivityDiagnosticsDoNotPersistSourceSecrets(t *testing.T) {
 	d := diagLog{read: func() ([]byte, error) { return nil, os.ErrNotExist }, save: func(b []byte) error { saved = b; return nil }, scheduled: true}
 	w := newActivityWriter(map[string]activityRoute{"private": {tag: "xproxy-app-1", label: "SecretApp.exe"}})
 	id := [8]byte{0x42}
-	w.diagnostic = func(code diagCode, protocol diagTransport) {
-		d.record(diagXrayOutbound, code, protocol, id, time.Now())
+	w.diagnostic = func(code diagCode, protocol diagTransport, route diagRoute) {
+		d.recordRouted(diagXrayOutbound, code, protocol, route, id, time.Now())
 	}
 	_, _ = io.WriteString(w, "[901] app/dispatcher: Hit route rule: [xproxy-app-1] so taking detour [tag] for [udp:private-server.example:5341]\n")
 	_, _ = io.WriteString(w, `[901] app/proxyman/outbound: failed to process outbound traffic > authentication failed vless://SecretToken@private-server.example:5341 C:\Users\PrivateUser\SecretApp.exe`+"\n")
 	d.flush()
 	rows, _ := d.snapshot(time.Now(), time.Hour, "Xray")
-	if len(rows) != 1 || rows[0].Code != diagAuth || rows[0].Transport != diagUDP {
+	if len(rows) != 1 || rows[0].Code != diagAuth || rows[0].Transport != diagUDP || rows[0].Route != diagRouteProgram {
 		t.Fatalf("expected attributed UDP authentication failure; got %+v", rows)
 	}
 	b, err := buildDiagZIP(diagReportInfo{Generated: time.Now()}, rows)
@@ -159,4 +159,128 @@ func TestActivityDiagnosticsDoNotPersistSourceSecrets(t *testing.T) {
 			t.Fatalf("persisted diagnostic includes test secret %s", secret)
 		}
 	}
+}
+
+func TestActivityDiagnosticsAllowlistedSiteRoute(t *testing.T) {
+	var rows []diagEvent
+	w := newActivityWriter(nil)
+	w.diagnostic = func(code diagCode, protocol diagTransport, route diagRoute) {
+		rows = append(rows, diagEvent{First: time.Now(), Last: time.Now(), Kind: diagXrayOutbound, Code: code, Transport: protocol, Route: route, Count: 1})
+	}
+	cases := []struct {
+		tag, word string
+		route     diagRoute
+		transport diagTransport
+	}{
+		{siteDomainProxyRuleTag, "tcp", diagRouteSiteProxy, diagTCP},
+		{siteIPProxyRuleTag, "tcp", diagRouteSiteProxy, diagTCP},
+		{siteDirectTag, "tcp", diagRouteSiteDirect, diagTCP},
+		{siteLoopbackRuleTag, "tcp", diagRouteLocal, diagTCP},
+		{"unknown-parse-tag", "udp", diagRouteUnknown, diagNoTransport},
+		{siteDomainProxyRuleTag, "not-tcp", diagRouteUnknown, diagNoTransport},
+	}
+	for i, c := range cases {
+		fmt.Fprintf(w, "[42] app/dispatcher: Hit route rule: [%s] so taking detour [generated] for [%s:private.test:8000]\n", c.tag, c.word)
+		fmt.Fprintf(w, "[42] app/proxyman/outbound: failed to process outbound traffic > connection refused > private.test\n")
+		if len(rows) != i+1 {
+			t.Fatalf("failure row %d not captured", i)
+		}
+		got := rows[i]
+		if got.Route != c.route || got.Transport != c.transport {
+			t.Fatalf("%s scope %d transport %d", c.tag, got.Route, got.Transport)
+		}
+		report, ok := reportDiag(got)
+		if !ok || report.Route != diagRoutes[c.route] || strings.Contains(fmt.Sprint(report), "private.test") {
+			t.Fatalf("bad redacted report")
+		}
+	}
+	fmt.Fprintf(w, "[55] app/dispatcher: Hit route rule: [%s] so taking detour [tag] for [tcp:private.test:8000]\n", siteDirectTag)
+	fmt.Fprintf(w, "[55] app/dispatcher: Hit route rule: [unknown-route] so taking detour [tag] for [tcp:private.test:8000]\n")
+	fmt.Fprintln(w, "[55] app/proxyman/outbound: failed to process outbound traffic")
+	if last := rows[len(rows)-1]; last.Route != diagRouteUnknown || last.Transport != diagNoTransport {
+		t.Fatal("mixed logs retained stale attribution on a replaced route")
+	}
+	fmt.Fprintf(w, "[56] app/dispatcher: Hit route rule: [%s] so taking detour [tag] for [tcp:private.test:8000]\n", siteDirectTag)
+	fmt.Fprintf(w, "[56] app/dispatcher: Hit route rule: [%s] so taking detour [tag] for [not-tcp:private.test:8000]\n", siteDirectTag)
+	fmt.Fprintln(w, "[56] app/proxyman/outbound: failed to process outbound traffic")
+	if last := rows[len(rows)-1]; last.Route != diagRouteUnknown || last.Transport != diagNoTransport {
+		t.Fatal("unknown protocol retained stale attribution")
+	}
+	if len(w.events) != 0 {
+		t.Fatal("site route unexpectedly added to unredacted activity feed")
+	}
+}
+
+func TestSiteOnlyDiagnosticsOverRealLocalXray(t *testing.T) {
+	t.Setenv("ProgramFiles", t.TempDir())
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	if err := os.Mkdir(protectedDir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	upstream, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+	go func() {
+		for {
+			c, err := upstream.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.SetDeadline(time.Now().Add(time.Second))
+			if req, err := http.ReadRequest(bufio.NewReader(c)); err == nil {
+				_ = req.Body.Close()
+				_, _ = io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+			}
+			c.Close()
+		}
+	}()
+	prof, err := parseProfile("http://" + upstream.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := sitePassword()
+	if err != nil {
+		t.Fatal(err)
+	}
+	specs := State{Profiles: []Profile{prof}, SelectedProfileID: prof.ID, Sites: SiteRules{Enabled: true, Domains: []string{"mock-proxied.invalid"}, Port: availableTestPort(t), Password: p}}
+	id := newDiagIncident()
+	run, _, err := startCoreWithMode(specs, []string{prof.ID}, id, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer run.stop()
+	if run.activity == nil {
+		t.Fatal("site-only mode did not capture events")
+	}
+	httpProxy := &url.URL{Scheme: "http", Host: specs.Sites.address(), User: url.UserPassword(siteUser, p)}
+	tr := &http.Transport{Proxy: http.ProxyURL(httpProxy), DisableKeepAlives: true}
+	defer tr.CloseIdleConnections()
+	cl := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	// The .invalid name is only sent to a synthetic loopback upstream and
+	// receives a fixture refusal; it is not resolved by Windows or Xray.
+	// The direct case is a local unused TCP port, never an outside endpoint.
+	for _, target := range []string{"http://mock-proxied.invalid", "http://127.0.0.1:" + strconv.Itoa(availableTestPort(t))} {
+		if resp, err := cl.Get(target); err == nil {
+			_ = resp.Body.Close()
+		}
+	}
+	until := time.Now().Add(4 * time.Second)
+	for time.Now().Before(until) {
+		rows, _ := appDiagnostics.snapshot(time.Now(), time.Hour, "Xray")
+		scopes := make(map[diagRoute]diagTransport)
+		for _, row := range rows {
+			if row.Incident == id {
+				scopes[row.Route] = row.Transport
+			}
+		}
+		if scopes[diagRouteSiteProxy] == diagTCP && scopes[diagRouteSiteDirect] == diagTCP {
+			appDiagnostics.flush()
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	appDiagnostics.flush()
+	t.Fatal("no confidently attributed site direct/proxied TCP failures from local Xray fixture")
 }

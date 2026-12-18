@@ -20,6 +20,7 @@ type activityEvent struct {
 type activitySession struct {
 	target, label string
 	protocol      diagTransport
+	route         diagRoute
 	expires       time.Time
 }
 
@@ -29,10 +30,10 @@ type activityWriter struct {
 	events     chan activityEvent
 	line       []byte
 	oversized  bool
-	diagnostic func(diagCode, diagTransport)
+	diagnostic func(diagCode, diagTransport, diagRoute)
 }
 
-var xrayRouteLine = regexp.MustCompile(`\[(\d+)\] app/dispatcher: Hit route rule: \[(xproxy-app-\d+)\] so taking detour \[[^]]+\] for \[((tcp|udp):.+)\]\s*$`)
+var xrayRouteLine = regexp.MustCompile(`\[(\d+)\] app/dispatcher: Hit route rule: \[([^\]\s]{1,80})\] so taking detour \[[^]]+\] for \[(([a-z0-9-]{1,12}):.+)\]\s*$`)
 var xrayFailureLine = regexp.MustCompile(`\[(\d+)\] app/proxyman/outbound: (?:app/proxyman/outbound: )?failed to process outbound traffic\b`)
 
 func newActivityWriter(routes map[string]activityRoute) *activityWriter {
@@ -73,47 +74,72 @@ func (a *activityWriter) emit(text string, failed bool) {
 
 func (a *activityWriter) consume(line string) {
 	if m := xrayRouteLine.FindStringSubmatch(line); m != nil {
-		if name := a.rules[m[2]]; name != "" {
-			now := time.Now()
+		name, route := a.rules[m[2]], diagRouteUnknown
+		if name != "" {
+			route = diagRouteProgram
+		} else {
+			switch m[2] {
+			case siteDomainProxyRuleTag, siteIPProxyRuleTag:
+				route = diagRouteSiteProxy
+			case siteDirectTag:
+				route = diagRouteSiteDirect
+			case siteAutoCheckTag, siteLoopbackRuleTag, siteLocalhostRuleTag:
+				route = diagRouteLocal
+			}
+		}
+		// A second dispatcher line for the same ID supersedes its earlier
+		// attribution. Keep no guess when its route or transport is unknown.
+		if route == diagRouteUnknown || (m[4] != "tcp" && m[4] != "udp") {
+			delete(a.sessions, m[1])
+			return
+		}
+		now := time.Now()
+		if len(a.sessions) >= 4096 {
+			for key, existing := range a.sessions {
+				if now.After(existing.expires) {
+					delete(a.sessions, key)
+				}
+			}
 			if len(a.sessions) >= 4096 {
-				for key, existing := range a.sessions {
-					if now.After(existing.expires) {
-						delete(a.sessions, key)
-					}
-				}
-				if len(a.sessions) >= 4096 {
-					for key := range a.sessions {
-						delete(a.sessions, key)
-						break
-					}
+				for key := range a.sessions {
+					delete(a.sessions, key)
+					break
 				}
 			}
-			proto := strings.ToUpper(m[4])
-			target := strings.TrimPrefix(m[3], m[4]+":")
-			protocol := diagTCP
-			if m[4] == "udp" {
-				protocol = diagUDP
-			}
-			e := activitySession{target: target, label: name, protocol: protocol, expires: now.Add(30 * time.Minute)}
-			a.sessions[m[1]] = e
+		}
+		proto := strings.ToUpper(m[4])
+		target := strings.TrimPrefix(m[3], m[4]+":")
+		protocol := diagTCP
+		if m[4] == "udp" {
+			protocol = diagUDP
+		}
+		e := activitySession{protocol: protocol, route: route, expires: now.Add(30 * time.Minute)}
+		if route == diagRouteProgram {
+			e.target, e.label = target, name
 			a.emit(fmt.Sprintf("%s → %s · %s · Маршрут: прокси", name, target, proto), false)
 		}
+		a.sessions[m[1]] = e
 		return
 	}
 	if m := xrayFailureLine.FindStringSubmatch(line); m != nil {
 		code := connectionFailureCode(line)
 		protocol := diagNoTransport
+		route := diagRouteUnknown
 		if e, ok := a.sessions[m[1]]; ok {
 			delete(a.sessions, m[1])
-			protocol = e.protocol
-			proto := "TCP"
-			if protocol == diagUDP {
-				proto = "UDP"
+			if time.Now().Before(e.expires) {
+				protocol, route = e.protocol, e.route
+				if route == diagRouteProgram {
+					proto := "TCP"
+					if protocol == diagUDP {
+						proto = "UDP"
+					}
+					a.emit(fmt.Sprintf("%s → %s · %s · Ошибка: %s", e.label, e.target, proto, outboundFailureText(code)), true)
+				}
 			}
-			a.emit(fmt.Sprintf("%s → %s · %s · Ошибка: %s", e.label, e.target, proto, outboundFailureText(code)), true)
 		}
 		if a.diagnostic != nil {
-			a.diagnostic(code, protocol)
+			a.diagnostic(code, protocol, route)
 		}
 	}
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/json"
 	"io"
 	"os"
 	"strings"
@@ -13,7 +14,7 @@ import (
 func TestDiagnosticReportContainsOnlyAllowlistedFields(t *testing.T) {
 	now := time.Date(2026, 12, 17, 17, 0, 0, 0, time.FixedZone("local", 5*3600))
 	incident := [8]byte{1, 2, 3}
-	valid := diagEvent{now, now, diagXrayOutbound, diagTLS, diagTCP, incident, 2}
+	valid := diagEvent{now, now, diagXrayOutbound, diagTLS, diagTCP, incident, diagRouteUnknown, 2}
 	invalid := valid
 	invalid.Kind = 255
 	b, err := buildDiagZIP(diagReportInfo{now, "dev", "10.0.123", "amd64", "26.11.9", "2.10.1"}, []diagEvent{valid, invalid})
@@ -84,5 +85,55 @@ func TestDiagnosticJournalCoalescesBoundsAndRestores(t *testing.T) {
 	recent, _ := restarted.snapshot(now.Add(time.Hour+time.Minute), time.Second, "")
 	if len(recent) != 0 {
 		t.Fatalf("period filter failed: %+v", recent)
+	}
+}
+
+func TestDiagnosticsReadsLegacyEventsAndKeepsSchema(t *testing.T) {
+	// Exact shape of a local schema before the optional route field.
+	legacy := []byte(`[{"first":"2026-12-18T12:00:00Z","last":"2026-12-18T12:01:00Z","kind":1,"code":5,"transport":0,"incident":[4,3,2,1,0,0,0,0],"count":3}]`)
+	now := time.Date(2026, 12, 18, 12, 1, 1, 0, time.UTC)
+	var saved []byte
+	d := diagLog{read: func() ([]byte, error) { return legacy, nil }, save: func(b []byte) error { saved = b; return nil }, scheduled: true}
+	rows, bad := d.snapshot(now, time.Hour, "Xray")
+	if bad || len(rows) != 1 || rows[0].Route != diagRouteUnknown || rows[0].Count != 3 {
+		t.Fatalf("legacy data loss: %+v", rows)
+	}
+	id := rows[0].Incident
+	d.recordRouted(diagXrayOutbound, diagDNS, diagTCP, diagRouteSiteDirect, id, now)
+	d.recordRouted(diagXrayOutbound, diagDNS, diagTCP, diagRouteSiteProxy, id, now)
+	d.recordRouted(diagXrayOutbound, diagDNS, diagTCP, diagRouteSiteDirect, id, now)
+	d.flush()
+	if len(saved) == 0 {
+		t.Fatal("mixed data not persisted")
+	}
+	rows, _ = d.snapshot(now, time.Hour, "Xray")
+	if len(rows) != 3 || rows[1].Count != 2 || rows[2].Count != 1 {
+		t.Fatalf("mixed routes improperly coalesced: %+v", rows)
+	}
+	b, err := buildDiagZIP(diagReportInfo{Generated: now}, rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	z, err := zip.NewReader(bytes.NewReader(b), int64(len(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := z.Open("events.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	// A previous schema 1 consumer accepts additive JSON fields unchanged.
+	var oldReader struct {
+		Schema int
+		Events []struct {
+			Code, Protocol string
+			Count          int
+		}
+	}
+	if err := json.NewDecoder(f).Decode(&oldReader); err != nil || oldReader.Schema != 1 ||
+		len(oldReader.Events) != 3 || oldReader.Events[0].Code != "outbound_failed:dns_failed" ||
+		oldReader.Events[0].Protocol != "" || oldReader.Events[1].Protocol != "TCP" || oldReader.Events[1].Count != 2 {
+		t.Fatalf("report schema incompatibility: %+v %v", oldReader, err)
 	}
 }

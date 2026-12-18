@@ -18,25 +18,46 @@ const (
 	dashboardPaneBottom       = 506
 	dashboardJournalY         = 523
 	dashboardLeftEdge         = 24
-	dashboardServerEdge       = 482
-	dashboardRuleEdge         = 498
-	dashboardRuleBody         = 518
+	dashboardServerEdge       = 527
+	dashboardRuleEdge         = 543
+	dashboardRuleBody         = 563
 	dashboardEndX             = 930
 	dashboardServerRowHeight  = 43
 	dashboardProgramRowHeight = 32
+	dashboardFooterY          = 456
+	dashboardFooterHeight     = 32
+	dashboardFooterGap        = 5
+	dashboardFooterTextInset  = 4
+	dashboardServerFooterPad  = 12
+	dashboardSwitchWidth      = 64
+	dashboardRemoveWidth      = 63
+	dashboardTCPWidth         = 65
+	dashboardHTTPSWidth       = 80
+	dashboardSpeedWidth       = 67
+	dashboardCheckAllWidth    = 101
+	dashboardRuleActionWidth  = 108
+	dashboardRuleActionGap    = 7
 )
 
 var mainSiteLabels map[uintptr]bool
 var mainSurfaceLabels map[uintptr]bool
 var mainSiteBrush, mainListBrush uintptr
 var mainRenderedLogo uintptr
-var mainRuleLabel, siteCardState uintptr
+var mainRuleLabel uintptr
 var dashboardStatusDetail, dashboardServerCaption, dashboardServerName uintptr
-var dashboardRouteCaption, dashboardRouteCounts, dashboardSiteModeLabel uintptr
+var dashboardRouteCaption, dashboardRouteCounts uintptr
 var dashboardServerCount uintptr
 var programSearchOpen, dashboardShowSites bool
 var dashboardStatusTone int // 0 idle, 1 active, 2 needs attention.
 var dashboardSiteRows [][2]string
+
+func dashboardUsesFooterFont(id int) bool {
+	switch id {
+	case idSwitch, idRemove, idTCP, idTest, idSpeed, idCheckAll, idBrowse, idRunning, idDelRule:
+		return true
+	}
+	return false
+}
 
 func dashboardExtra() (left, right, pane, journal int) {
 	return dashboardPanelDeltas(mainLayoutWidth, mainLayoutHeight, dashboardPanels)
@@ -84,7 +105,7 @@ func dashboardPosition(e mainLayoutItem) windowRect {
 			y += pane
 		}
 		switch e.id {
-		case idAdd, idCheckAll, idServerCheckMenu:
+		case idAdd, idTCP, idTest, idSpeed, idCheckAll, idServerCheckMenu:
 			x += left
 		}
 	default:
@@ -97,8 +118,10 @@ func dashboardPosition(e mainLayoutItem) windowRect {
 			y += pane
 		}
 		switch e.id {
-		case idSitesInMain, idDelRule:
+		case idSitesInMain:
 			x += right
+		case idBrowse, idRunning, idDelRule:
+			x += right / 2
 		case idProgramSearch:
 			w += right
 		}
@@ -108,9 +131,6 @@ func dashboardPosition(e mainLayoutItem) windowRect {
 		}
 		if e.hwnd == programCount {
 			w = max(1, sc(programTableX)+left+programPathOffset()-x-sc(7))
-		}
-		if e.hwnd == siteCardState {
-			w += right
 		}
 	}
 	return windowRect{left: int32(x), top: int32(y), right: int32(x + w), bottom: int32(y + h)}
@@ -166,7 +186,7 @@ func drawDashboard(dc uintptr, client windowRect) {
 	rp.right += dx
 	rp.bottom += int32(pane)
 	round(rp, panelColor, outlineColor)
-	for _, y := range [...]int32{sc(202), sc(442) + int32(pane), sc(482) + int32(pane)} {
+	for _, y := range [...]int32{sc(202), sc(442) + int32(pane)} {
 		line(rp.left+1, y, rp.right-1, y+1)
 	}
 
@@ -359,16 +379,8 @@ func rebuildDashboardSiteRules() {
 }
 
 func updateSiteCard() {
-	s := state.Sites
-	detail := "Выключен"
-	if s.Enabled && s.AutoBrowser {
-		detail = "Автоматически (Windows)"
-	} else if s.Enabled {
-		detail = "Сохраните правила заново"
-	}
-	setDashboardText(siteCardState, detail)
 	setDashboardText(controls[idProgramTab], fmt.Sprintf("Программы · %d", len(state.Rules)))
-	setDashboardText(controls[idSitesTab], fmt.Sprintf("Сайты · %d", dashboardSiteRuleCount(s)))
+	setDashboardText(controls[idSitesTab], fmt.Sprintf("Сайты · %d", dashboardSiteRuleCount(state.Sites)))
 	setDashboardText(dashboardServerCount, fmt.Sprintf("%02d", len(state.Profiles)))
 	rebuildDashboardSiteRules()
 }
