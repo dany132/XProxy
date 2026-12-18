@@ -63,12 +63,19 @@ type browserProxyTxn struct {
 }
 
 func (t browserProxyTxn) start(port int) error {
+	return t.startExpected(port, nil)
+}
+
+func (t browserProxyTxn) startExpected(port int, expected *browserProxyState) error {
 	if old, e := t.journal.load(); e != nil || old != nil {
 		return fmt.Errorf("Сначала восстановите прежний системный прокси Windows")
 	}
 	before, e := t.backend.current()
 	if e != nil {
 		return e
+	}
+	if expected != nil && before != *expected {
+		return fmt.Errorf("Настройки системного прокси изменились; переподключение отменено")
 	}
 	if before.Flags & ^(browserProxyDirect|browserProxyDetect) != 0 {
 		return fmt.Errorf("В Windows уже действует другой прокси или сценарий настройки (PAC). XProxy оставил их без изменений")
@@ -263,6 +270,10 @@ func preflightBrowserProxy() error {
 	return nil
 }
 func activateBrowserProxy(r *coreRun) error {
+	return activateBrowserProxyExpected(r, nil)
+}
+
+func activateBrowserProxyExpected(r *coreRun, expected *browserProxyState) error {
 	if r == nil || !r.siteAuto || !r.alive() || !siteAutoHTTPReady(r.sitePort) {
 		return fmt.Errorf("Браузерный прокси XProxy не запустился")
 	}
@@ -274,7 +285,7 @@ func activateBrowserProxy(r *coreRun) error {
 	if e := preflightBrowserProxy(); e != nil {
 		return e
 	}
-	if e := liveBrowserTxn().start(r.sitePort); e != nil {
+	if e := liveBrowserTxn().startExpected(r.sitePort, expected); e != nil {
 		return e
 	}
 	r.browserLease = true

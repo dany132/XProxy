@@ -299,7 +299,7 @@ func createAppUpdateStage(ctx context.Context, trust appUpdateTrust, r appReleas
 	return stage, mode, nil
 }
 
-func startAppUpdateInstaller(stage, mode string) error {
+func startAppUpdateInstaller(stage, mode string, resume appUpdateResume) error {
 	self, err := syscall.GetCurrentProcess()
 	if err != nil {
 		return err
@@ -310,9 +310,19 @@ func startAppUpdateInstaller(stage, mode string) error {
 	}
 	defer syscall.CloseHandle(inherit)
 	path := filepath.Join(stage, appUpdateStagedName)
-	cmd := exec.Command(path, appUpdateMode, strconv.FormatUint(uint64(inherit), 10), appVersion, mode, strconv.Itoa(os.Getpid()))
+	pipe, err := appUpdateResumePipe(resume)
+	if err != nil {
+		return err
+	}
+	if pipe != 0 {
+		defer syscall.CloseHandle(pipe)
+	}
+	args, handles := appendAppUpdateResumeHandle(
+		[]string{appUpdateMode, strconv.FormatUint(uint64(inherit), 10), appVersion, mode, strconv.Itoa(os.Getpid())},
+		[]syscall.Handle{inherit}, pipe)
+	cmd := exec.Command(path, args...)
 	cmd.Dir = stage
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000, AdditionalInheritedHandles: []syscall.Handle{inherit}}
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000, AdditionalInheritedHandles: handles}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -424,11 +434,15 @@ func appUpdateReplace(dest, next, prior string, existing bool) error {
 	return nil
 }
 
-func appUpdateRestart(dest string) (ready, exited bool, err error) {
-	return appUpdateRestartWithCmd(dest, 45*time.Second, exec.Command)
+func appUpdateRestart(dest string, resume appUpdateResume) (ready, exited bool, err error) {
+	return appUpdateRestartWithResumeCmd(dest, 45*time.Second, exec.Command, resume)
 }
 
 func appUpdateRestartWithCmd(dest string, timeout time.Duration, factory func(string, ...string) *exec.Cmd) (ready, exited bool, err error) {
+	return appUpdateRestartWithResumeCmd(dest, timeout, factory, appUpdateResume{})
+}
+
+func appUpdateRestartWithResumeCmd(dest string, timeout time.Duration, factory func(string, ...string) *exec.Cmd, resume appUpdateResume) (ready, exited bool, err error) {
 	e, _, eerr := kernel.NewProc("CreateEventW").Call(0, 1, 0, 0)
 	if e == 0 {
 		return false, true, eerr
@@ -439,9 +453,17 @@ func appUpdateRestartWithCmd(dest string, timeout time.Duration, factory func(st
 		return false, true, err
 	}
 	defer syscall.CloseHandle(h)
-	cmd := factory(dest, appUpdateReadyMode, strconv.FormatUint(uint64(h), 10))
+	pipe, err := appUpdateResumePipe(resume)
+	if err != nil {
+		return false, true, fmt.Errorf("не удалось подготовить безопасное переподключение: %w", err)
+	}
+	if pipe != 0 {
+		defer syscall.CloseHandle(pipe)
+	}
+	args, handles := appendAppUpdateResumeHandle([]string{appUpdateReadyMode, strconv.FormatUint(uint64(h), 10)}, []syscall.Handle{h}, pipe)
+	cmd := factory(dest, args...)
 	cmd.Dir = filepath.Dir(dest)
-	cmd.SysProcAttr = &syscall.SysProcAttr{AdditionalInheritedHandles: []syscall.Handle{h}}
+	cmd.SysProcAttr = &syscall.SysProcAttr{AdditionalInheritedHandles: handles}
 	if err := cmd.Start(); err != nil {
 		return false, true, err
 	}
@@ -466,7 +488,9 @@ func appUpdateRestartWithCmd(dest string, timeout time.Duration, factory func(st
 }
 
 func runAppUpdateInstaller(args []string) error {
-	if !admin() || len(args) != 4 {
+	// preview.13–15 do not have a reconnect intent; continue to accept
+	// their original four arguments without adding any reconnect behavior.
+	if !admin() || (len(args) != 4 && len(args) != 5) {
 		return errors.New("недопустимый запуск обновления")
 	}
 	trust, err := configuredAppUpdate()
@@ -527,7 +551,11 @@ func runAppUpdateInstaller(args []string) error {
 	if err := appUpdateReplace(dest, next, prior, existing); err != nil {
 		return fmt.Errorf("не удалось заменить приложение: %w", err)
 	}
-	ready, exited, err := appUpdateRestart(dest)
+	var resume appUpdateResume
+	if len(args) == 5 {
+		resume = consumeAppUpdateResume(args[4], h)
+	}
+	ready, exited, err := appUpdateRestart(dest, resume)
 	return finishAppUpdateRestart(dest, prior, existing, ready, exited, err, func(path string) error {
 		cmd := exec.Command(path)
 		cmd.Dir = filepath.Dir(path)
@@ -559,16 +587,22 @@ func finishAppUpdateRestart(dest, prior string, existing, ready, exited bool, er
 	return fmt.Errorf("%w; предыдущая сборка восстановлена и запущена", err)
 }
 
-func appUpdateRestartHandle(args []string) syscall.Handle {
-	if len(args) != 2 || args[0] != appUpdateReadyMode || !admin() {
-		return 0
+func appUpdateRestartHandle(args []string) (h syscall.Handle, resume appUpdateResume, intended bool) {
+	if (len(args) != 2 && len(args) != 3) || args[0] != appUpdateReadyMode || !admin() {
+		return 0, resume, false
 	}
 	base, err := appUpdateBasePath()
 	if err != nil || !strings.EqualFold(filepath.Join(base, appUpdateInstalledName), ownExe) || appUpdateProtectedDir(base, false) != nil {
-		return 0
+		return 0, resume, false
 	}
-	h, _ := parseAppUpdateHandle(args[1])
-	return h
+	h, err = parseAppUpdateHandle(args[1])
+	if err != nil {
+		return 0, resume, false
+	}
+	if len(args) == 3 {
+		return h, consumeAppUpdateResume(args[2], h), true
+	}
+	return h, resume, false
 }
 
 func signalAppUpdateReady(h syscall.Handle) {

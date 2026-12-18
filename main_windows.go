@@ -266,7 +266,9 @@ func status() {
 	if locked {
 		s = "Ошибка чтения профилей — операции заблокированы"
 	} else if active != nil {
-		if active.alive() {
+		if active.updateResumeFailed {
+			s = "Переподключение не выполнено. Нажмите «Отключить»"
+		} else if active.alive() {
 			if componentWarning != "" {
 				s = componentWarning + " · фильтрация прервана"
 			} else {
@@ -398,21 +400,29 @@ func browse() string {
 	}
 	return syscall.UTF16ToString(f)
 }
+func stopCurrentSession(r *coreRun, closeApp bool) taskResult {
+	if e := recoverSession(); e != nil {
+		return taskResult{err: e}
+	}
+	if r != nil {
+		r.stop()
+	}
+	cleanupRuntime()
+	return taskResult{msg: "Фильтр остановлен; исходная конфигурация восстановлена", stopped: true, close: closeApp}
+}
 func finishStop(closeApp bool) {
+	if appUpdateDownloadCancel != nil {
+		appUpdateDownloadCancel()
+	}
 	r := active
-	task(func() taskResult {
-		e := recoverSession()
-		if e != nil {
-			return taskResult{err: e}
-		}
-		if r != nil {
-			r.stop()
-		}
-		cleanupRuntime()
-		return taskResult{msg: "Фильтр остановлен; исходная конфигурация восстановлена", stopped: true, close: closeApp}
-	})
+	task(func() taskResult { return stopCurrentSession(r, closeApp) })
 }
 func exitApp() {
+	if appUpdateDownloadCancel != nil {
+		exitRequested = true
+		appUpdateDownloadCancel()
+		return
+	}
 	if busy {
 		exitRequested = true
 		return
@@ -658,7 +668,10 @@ func handle(id int) {
 		finishStop(false)
 	}
 }
-func startConnectionsCore(s State, installed bool) (result taskResult) {
+func startConnectionsCore(s State, installed bool) taskResult {
+	return startConnectionsCoreMode(s, installed, false, nil)
+}
+func startConnectionsCoreMode(s State, installed, existingOnly bool, filter *appUpdateFilterBaseline) (result taskResult) {
 	incident := newDiagIncident()
 	failure := func(kind diagKind) { recordDiagnostic(kind, diagUnknown, diagNoTransport, incident) }
 	s = withGlobalServer(s, globalServer(s))
@@ -669,7 +682,7 @@ func startConnectionsCore(s State, installed bool) (result taskResult) {
 		return taskResult{err: fmt.Errorf("Сначала выберите сервер")}
 	}
 	if len(s.Rules) == 0 {
-		r, _, e := startCoreWithDiagnostics(s, []string{s.SelectedProfileID}, incident)
+		r, _, e := startCoreWithMode(s, []string{s.SelectedProfileID}, incident, existingOnly)
 		if e != nil {
 			failure(diagXrayStartup)
 			return taskResult{err: e}
@@ -689,17 +702,24 @@ func startConnectionsCore(s State, installed bool) (result taskResult) {
 		return taskResult{err: err}
 	}
 	ids := ruleProfileIDs(s.Rules)
-	if !installed {
-		if e := installFilter(); e != nil {
+	if existingOnly {
+		if _, err := appUpdateExistingFilterReady(); err != nil {
 			failure(diagFilterStart)
-			return taskResult{err: e}
+			return taskResult{err: err}
 		}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
-	defer cancel()
-	if err := ensureFilterDriver(ctx); err != nil {
-		failure(diagDriverStart)
-		return taskResult{err: err}
+	} else {
+		if !installed {
+			if e := installFilter(); e != nil {
+				failure(diagFilterStart)
+				return taskResult{err: e}
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
+		defer cancel()
+		if err := ensureFilterDriver(ctx); err != nil {
+			failure(diagDriverStart)
+			return taskResult{err: err}
+		}
 	}
 	fs, e := getService()
 	if e != nil || fs.State != "Stopped" || fs.StartMode != "Manual" {
@@ -709,7 +729,7 @@ func startConnectionsCore(s State, installed bool) (result taskResult) {
 		}
 		return taskResult{err: fmt.Errorf("Проверьте службу ProxiFyre: текущее состояние %s, тип запуска %s. XProxy запускает остановленную службу с ручным типом запуска", fs.State, fs.StartMode)}
 	}
-	r, f, e := startCoreWithDiagnostics(s, ids, incident)
+	r, f, e := startCoreWithMode(s, ids, incident, existingOnly)
 	if e != nil {
 		failure(diagXrayStartup)
 		return taskResult{err: e}
@@ -717,7 +737,7 @@ func startConnectionsCore(s State, installed bool) (result taskResult) {
 	if path, err := serviceConfig(fs); err == nil {
 		r.filterLog = newFilterTail(filepath.Join(filepath.Dir(path), "logs", "logfile.txt"))
 	}
-	if e = prepareFilter(f); e == nil {
+	if e = prepareFilterExpected(f, filter); e == nil {
 		e = serviceCommand("start", "Running")
 	}
 	if e != nil {
@@ -880,6 +900,9 @@ func wnd(h, m, w, l uintptr) uintptr {
 		if r.startup != nil {
 			startupOn, startupStatusKnown = *r.startup, true
 		}
+		if appUpdateStopped(h, r) {
+			return 0
+		}
 		if r.err != nil {
 			journalLine("Ошибка: "+r.err.Error(), true)
 			message(r.err.Error(), 0x10)
@@ -945,7 +968,7 @@ func main() {
 		}
 		return
 	}
-	updateReady := appUpdateRestartHandle(os.Args[1:])
+	updateReady, updateResume, updateResumeIntended := appUpdateRestartHandle(os.Args[1:])
 	startup := len(os.Args) > 1 && os.Args[1] == "--startup"
 	if !admin() {
 		args := ""
@@ -972,6 +995,7 @@ func main() {
 	defer kernel.NewProc("CloseHandle").Call(mu)
 	defer appDiagnostics.flush()
 	defer restoreBrowserProxy()
+	pendingBrowserRecovery := hasBrowserProxyJournal()
 	browserRestoreError := restoreBrowserProxy()
 	instance := moduleHandle()
 	name := utf(mainWindowClass)
@@ -1037,6 +1061,8 @@ func main() {
 		journalLine("Ошибка восстановления прокси Windows: "+browserRestoreError.Error(), true)
 	}
 	checkComponentsInJournal()
+	// Snapshot unresolved recovery before starting any asynchronous work.
+	resumeAllowed := updateResumeIntended && !locked && browserRestoreError == nil && !pendingBrowserRecovery && !hasJournal()
 	if !locked {
 		saved := cloneState()
 		auto := startup && prefs.AutoConnect && saved.hasRoutes() && globalServer(saved) != ""
@@ -1069,6 +1095,14 @@ func main() {
 		if !locked {
 			signalAppUpdateReady(updateReady)
 			log("Обновление XProxy установлено: " + appVersion)
+			// Handshake proves the application launched, not that a remote
+			// server works. Never roll back a working EXE on a network error.
+			if resumeAllowed && updateResume != (appUpdateResume{}) && !busy {
+				s := cloneState()
+				task(func() taskResult { return startAppUpdateResume(s, updateResume) })
+			} else if updateResumeIntended {
+				journalLine("Переподключение после обновления пропущено. Проверьте прежний сеанс, затем нажмите «Подключить».", true)
+			}
 			if err := refreshStartupCopy(); err != nil {
 				log("Не удалось обновить копию для автозапуска: " + err.Error())
 			}

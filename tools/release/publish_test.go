@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: MIT
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+const fixtureCommitSHA = "1234567890123456789012345678901234567890"
+const fixtureTreeSHA = "ab12345678901234567890123456789012345678"
+const fixtureTag = "v0.7.2-preview.16"
+
+type publisherRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f publisherRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func publisherResponse(status int, v any) *http.Response {
+	b, _ := json.Marshal(v)
+	return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewReader(b)), Header: make(http.Header)}
+}
+
+func writeFixture(t *testing.T, path string, contents []byte) {
+	t.Helper()
+	if e := os.WriteFile(path, contents, 0600); e != nil {
+		t.Fatal(e)
+	}
+}
+
+func createPublisherStage(t *testing.T) string {
+	t.Helper()
+	s := t.TempDir()
+	if e := os.MkdirAll(filepath.Join(s, "tools", "release"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	files := map[string]string{
+		"app_version.go":                 "package main\nconst appVersion = \"0.7.2-preview.16\"\n",
+		"LICENSE":                        "example license\n",
+		"THIRD_PARTY.md":                 "example notices\n",
+		"tools/release/source-files.txt": "app_version.go\nLICENSE\nTHIRD_PARTY.md\ntools/release/source-files.txt\n",
+	}
+	for n, b := range files {
+		writeFixture(t, filepath.Join(s, filepath.FromSlash(n)), []byte(b))
+	}
+	return s
+}
+
+func TestPublisherValidatesSignedFilesBeforeNetwork(t *testing.T) {
+	s, d := createPublisherStage(t), t.TempDir()
+	notes := filepath.Join(t.TempDir(), "notes.txt")
+	writeFixture(t, notes, []byte("Portable settings and updater fixture.\n"))
+	pub, pvt, e := ed25519.GenerateKey(rand.Reader)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer clear(pvt)
+	fixture := filepath.Join(t.TempDir(), "harmless.go")
+	writeFixture(t, fixture, []byte(fmt.Sprintf("package main\nfunc main(){println(%q,%q,%q)}\n", publisherRepo, hex.EncodeToString(pub), strings.TrimPrefix(fixtureTag, "v"))))
+	goTool := filepath.Join(runtime.GOROOT(), "bin", "go")
+	if runtime.GOOS == "windows" {
+		goTool += ".exe"
+	}
+	exe := filepath.Join(d, assetName(strings.TrimPrefix(fixtureTag, "v")))
+	cmd := exec.Command(goTool, "build", "-ldflags", "-H windowsgui", "-o", exe, fixture)
+	cmd.Env = isolatedBuildEnv(os.Environ())
+	if b, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("fixture PE: %v: %s", err, b)
+	}
+	raw, sig, err := signExecutable(exe, publisherRepo, strings.TrimPrefix(fixtureTag, "v"), pvt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, filepath.Join(d, manifestName), raw)
+	writeFixture(t, filepath.Join(d, signatureName), sig)
+	for _, f := range []string{"LICENSE", "THIRD_PARTY.md"} {
+		b, err := os.ReadFile(filepath.Join(s, f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFixture(t, filepath.Join(d, f), b)
+	}
+	plan, err := signedReleasePlan(s, d, fixtureCommitSHA, notes, pub)
+	if err != nil || len(plan.files) != 5 || plan.tag != fixtureTag || !plan.preview || !strings.Contains(plan.body, "xproxy-release-publisher:v1") {
+		t.Fatalf("valid signed release rejected: %v", err)
+	}
+	writeFixture(t, filepath.Join(d, "extra.txt"), []byte("must not be uploaded"))
+	if _, err := signedReleasePlan(s, d, fixtureCommitSHA, notes, pub); err == nil {
+		t.Fatal("extra artifact accepted")
+	}
+	if err := os.Remove(filepath.Join(d, "extra.txt")); err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, filepath.Join(d, signatureName), []byte(strings.Repeat("0", 128)))
+	if _, err := signedReleasePlan(s, d, fixtureCommitSHA, notes, pub); err == nil {
+		t.Fatal("invalid signature accepted")
+	}
+	writeFixture(t, filepath.Join(d, signatureName), sig)
+	writeFixture(t, filepath.Join(d, "LICENSE"), []byte("different license"))
+	if _, err := signedReleasePlan(s, d, fixtureCommitSHA, notes, pub); err == nil {
+		t.Fatal("changed license accepted")
+	}
+	lic, _ := os.ReadFile(filepath.Join(s, "LICENSE"))
+	writeFixture(t, filepath.Join(d, "LICENSE"), lic)
+	writeFixture(t, exe, []byte("modified PE"))
+	if _, err := signedReleasePlan(s, d, fixtureCommitSHA, notes, pub); err == nil {
+		t.Fatal("substituted executable accepted")
+	}
+	called := false
+	if err := runPublisher([]string{"publish", "-source", s, "-dist", d, "-commit", fixtureCommitSHA, "-notes", notes},
+		io.Discard, nil, func() (string, error) { called = true; return "", nil }); err == nil || called {
+		t.Fatal("failed local release checks must not reach credential lookup")
+	}
+}
+
+func TestPublisherChecksExactStagedGitTree(t *testing.T) {
+	s := createPublisherStage(t)
+	hashes, err := stagedBlobs(s)
+	if err != nil || len(hashes) != 4 {
+		t.Fatalf("staged source: %v", err)
+	}
+	remote := []gitTreeEntry{{Path: "tools", Type: "tree", Mode: "040000"}}
+	for n, sha := range hashes {
+		remote = append(remote, gitTreeEntry{Path: n, SHA: sha, Mode: "100644", Type: "blob"})
+	}
+	writes := 0
+	client := publisherHTTP{client: publisherClient(publisherRoundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.Method != "GET" {
+			writes++
+		}
+		switch r.URL.Path {
+		case publisherPath + "/commits/" + fixtureCommitSHA:
+			return publisherResponse(200, map[string]any{"sha": fixtureCommitSHA, "commit": map[string]any{"tree": map[string]string{"sha": fixtureTreeSHA}}}), nil
+		case publisherPath + "/git/trees/" + fixtureTreeSHA:
+			if r.URL.Query().Get("recursive") != "1" {
+				t.Fatal("missing recursive tree request")
+			}
+			return publisherResponse(200, map[string]any{"sha": fixtureTreeSHA, "tree": remote}), nil
+		default:
+			t.Fatalf("unexpected API path %s", r.URL.Path)
+			return nil, errors.New("unexpected request")
+		}
+	}))}
+	if err := client.verifySource(context.Background(), s, fixtureCommitSHA); err != nil {
+		t.Fatal(err)
+	}
+	remote[1].Mode = "120000"
+	if err := client.verifySource(context.Background(), s, fixtureCommitSHA); err == nil {
+		t.Fatal("mismatched non-regular remote file accepted")
+	}
+	writeFixture(t, filepath.Join(s, "unsafe-extra.txt"), []byte("extra file"))
+	if err := client.verifySource(context.Background(), s, fixtureCommitSHA); err == nil || writes != 0 {
+		t.Fatal("unexpected local file accepted or write attempted")
+	}
+}
+
+func TestPublisherCheckAuthUsesAuthenticatedIdentityAndNoWrites(t *testing.T) {
+	token := "github" + "_pat_" + strings.Repeat("A", 60)
+	push := true
+	identity := publisherOwner
+	var paths []string
+	httpFake := publisherRoundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.Method != "GET" || r.URL.Host != "api.github.com" || r.Header.Get("Authorization") != "Bearer "+token {
+			t.Fatal("unexpected authentication request")
+		}
+		paths = append(paths, r.URL.Path)
+		switch r.URL.Path {
+		case "/user":
+			return publisherResponse(200, map[string]string{"login": identity}), nil
+		case publisherPath:
+			return publisherResponse(200, map[string]any{"full_name": publisherRepo, "permissions": map[string]bool{"push": push}}), nil
+		default:
+			t.Fatal("unexpected request")
+			return nil, errors.New("unexpected request")
+		}
+	})
+	var out bytes.Buffer
+	run := func() error {
+		return runPublisher([]string{"check-auth"}, &out, httpFake, func() (string, error) { return token, nil })
+	}
+	if err := run(); err != nil || len(paths) != 2 || paths[0] != "/user" ||
+		!strings.Contains(out.String(), "No writes performed") || strings.Contains(out.String(), token) {
+		t.Fatalf("check-auth contract failed: %v", err)
+	}
+	push = false
+	if err := run(); err == nil {
+		t.Fatal("read-only repo metadata misreported as push access")
+	}
+	identity = "not-publisher"
+	if err := run(); err == nil || paths[len(paths)-1] != "/user" {
+		t.Fatal("wrong authenticated account was accepted")
+	}
+}
+
+func TestPublisherNeverFollowsRedirectOrEchoesResponse(t *testing.T) {
+	calls := 0
+	client := publisherHTTP{token: "do-not-echo", client: publisherClient(publisherRoundTrip(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if calls != 1 || r.URL.Host != "api.github.com" {
+			t.Fatal("unexpected redirect followed")
+		}
+		res := publisherResponse(307, map[string]string{"secret": "do-not-echo"})
+		res.Header.Set("Location", "https://example.test/collect")
+		return res, nil
+	}))}
+	var v any
+	err := client.get(context.Background(), "/user", nil, &v)
+	if !isGithubStatus(err, 307) || calls != 1 || strings.Contains(err.Error(), "do-not-echo") {
+		t.Fatal("redirect or output constraint failed")
+	}
+	if err := client.request(context.Background(), "POST", "https://example.test", publisherPath, nil, nil, "", &v); err == nil || calls != 1 {
+		t.Fatal("unexpected API origin accepted")
+	}
+}
+
+func mockPlan() releasePlan {
+	r := releasePlan{tag: fixtureTag, commit: fixtureCommitSHA, preview: true, title: "fixture title", body: "fixture body"}
+	for _, name := range []string{"LICENSE", "THIRD_PARTY.md", assetName(strings.TrimPrefix(fixtureTag, "v")), manifestName, signatureName} {
+		data := []byte("fixture data for " + name)
+		sum := sha256.Sum256(data)
+		r.files = append(r.files, releaseFile{name, data, "sha256:" + hex.EncodeToString(sum[:])})
+	}
+	return r
+}
+
+type publisherMock struct {
+	t              *testing.T
+	plan           releasePlan
+	release        *githubRelease
+	unsafeTag      bool
+	loseUpload     bool
+	assetStarter   bool
+	mismatchDigest bool
+	writes         int
+	patches        int
+}
+
+func (f *publisherMock) roundTrip(req *http.Request) (*http.Response, error) {
+	f.t.Helper()
+	p := f.plan
+	path := req.URL.Path
+	tagRef := publisherPath + "/git/ref/tags/" + p.tag
+	pub := publisherPath + "/releases/tags/" + p.tag
+	mutate := req.Method != "GET"
+	if mutate {
+		f.writes++
+		if req.Header.Get("Authorization") != "Bearer synthetic" {
+			f.t.Fatal("no authentication on mock mutation")
+		}
+	}
+	switch {
+	case req.Method == "GET" && path == tagRef:
+		if !f.unsafeTag {
+			return publisherResponse(404, map[string]any{}), nil
+		}
+		return publisherResponse(200, map[string]any{"ref": "refs/tags/" + p.tag, "object": map[string]string{"type": "commit", "sha": strings.Repeat("a", 40)}}), nil
+	case req.Method == "GET" && path == publisherPath+"/releases":
+		if f.release == nil {
+			return publisherResponse(200, []any{}), nil
+		}
+		return publisherResponse(200, []githubRelease{*f.release}), nil
+	case req.Method == "GET" && path == pub:
+		if req.Header.Get("Authorization") != "" || f.release == nil || f.release.Draft {
+			f.t.Fatal("public verification is not anonymous or release is not published")
+		}
+		return publisherResponse(200, f.release), nil
+	case req.Method == "GET" && path == publisherPath+"/commits/"+p.tag:
+		if req.Header.Get("Authorization") != "" {
+			f.t.Fatal("public commit verification leaked authentication")
+		}
+		return publisherResponse(200, map[string]string{"sha": p.commit}), nil
+	case req.Method == "POST" && path == publisherPath+"/releases" && req.URL.Host == "api.github.com":
+		var body map[string]any
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			f.t.Fatal(err)
+		}
+		if f.release != nil || body["tag_name"] != p.tag || body["target_commitish"] != p.commit ||
+			body["body"] != p.body || body["draft"] != true || body["prerelease"] != true || body["make_latest"] != "false" {
+			f.t.Fatal("unexpected draft creation")
+		}
+		f.release = &githubRelease{ID: 31, Tag: p.tag, Target: p.commit, Draft: true, Prerelease: true, Name: p.title, Body: p.body}
+		return publisherResponse(201, f.release), nil
+	case req.Method == "POST" && path == publisherPath+"/releases/31/assets" && req.URL.Host == "uploads.github.com":
+		var want releaseFile
+		for _, x := range p.files {
+			if x.name == req.URL.Query().Get("name") {
+				want = x
+			}
+		}
+		b, err := io.ReadAll(req.Body)
+		if f.release == nil || !f.release.Draft || err != nil || want.name == "" || !bytes.Equal(b, want.data) ||
+			req.Header.Get("Content-Type") != "application/octet-stream" || req.ContentLength != int64(len(b)) {
+			f.t.Fatal("unexpected upload")
+		}
+		a := githubAsset{want.name, "uploaded", want.digest, int64(len(b))}
+		if f.assetStarter {
+			a.State = "starter"
+		}
+		if f.mismatchDigest {
+			a.Digest = "sha256:" + strings.Repeat("0", 64)
+		}
+		f.release.Assets = append(f.release.Assets, a)
+		if f.loseUpload {
+			f.loseUpload = false
+			return nil, errors.New("simulated lost upload response")
+		}
+		return publisherResponse(201, a), nil
+	case req.Method == "PATCH" && path == publisherPath+"/releases/31" && req.URL.Host == "api.github.com":
+		var body map[string]any
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			f.t.Fatal(err)
+		}
+		if f.release == nil || !f.release.Draft || len(f.release.Assets) != len(p.files) || len(body) != 2 || body["draft"] != false || body["make_latest"] != "false" {
+			f.t.Fatal("publish attempted before verification")
+		}
+		if _, err := matchRelease(p, *f.release, true); err != nil {
+			f.t.Fatal(err)
+		}
+		f.patches++
+		f.release.Draft = false
+		return publisherResponse(200, f.release), nil
+	default:
+		f.t.Fatalf("unexpected API operation %s %s", req.Method, req.URL.Path)
+		return nil, errors.New("unexpected request")
+	}
+}
+
+func TestPublisherResumesAfterLostUploadAndDoesNotMutatePublicRelease(t *testing.T) {
+	mock := publisherMock{t: t, plan: mockPlan(), loseUpload: true}
+	c := publisherHTTP{publisherClient(publisherRoundTrip(mock.roundTrip)), "synthetic"}
+	if err := c.publish(context.Background(), mock.plan); err == nil || mock.patches != 0 || !mock.release.Draft || len(mock.release.Assets) != 1 {
+		t.Fatal("lost response should leave reconciliable draft")
+	}
+	if err := c.publish(context.Background(), mock.plan); err != nil || mock.patches != 1 || mock.release.Draft || mock.writes != 7 {
+		t.Fatalf("draft did not resume exactly once: err=%v writes=%d", err, mock.writes)
+	}
+	if err := c.publish(context.Background(), mock.plan); err != nil || mock.patches != 1 || mock.writes != 7 {
+		t.Fatalf("matching public release must be an idempotent no-op; %v", err)
+	}
+}
+
+func TestPublisherRefusesConflictingTagAndAssets(t *testing.T) {
+	tests := []struct {
+		name      string
+		configure func(*publisherMock)
+		writes    int
+	}{
+		{"existing-tag-wrong-commit", func(m *publisherMock) { m.unsafeTag = true }, 0},
+		{"incompatible-draft", func(m *publisherMock) {
+			m.release = &githubRelease{ID: 31, Tag: fixtureTag, Target: fixtureCommitSHA, Draft: true, Prerelease: true, Name: m.plan.title, Body: "different notes"}
+		}, 0},
+		{"partial-asset", func(m *publisherMock) { m.assetStarter = true }, 2},
+		{"bad-digest", func(m *publisherMock) { m.mismatchDigest = true }, 2},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := publisherMock{t: t, plan: mockPlan()}
+			tc.configure(&m)
+			c := publisherHTTP{publisherClient(publisherRoundTrip(m.roundTrip)), "synthetic"}
+			if err := c.publish(context.Background(), m.plan); err == nil || m.patches != 0 || m.writes != tc.writes {
+				t.Fatalf("unsafe state allowed: err=%v patches=%d writes=%d", err, m.patches, m.writes)
+			}
+		})
+	}
+}

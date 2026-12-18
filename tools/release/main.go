@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-// Command release prepares XProxy release artifacts without network access.
+// Command release builds signed XProxy artifacts offline and can publish them to GitHub.
 package main
 
 import (
@@ -48,9 +48,12 @@ func main() {
 
 func run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: release keygen|pubkey|build [flags]")
+		return errors.New("usage: release keygen|pubkey|build|check-auth|publish [flags]")
 	}
 	cmd := args[0]
+	if cmd == "check-auth" || cmd == "publish" {
+		return runPublisher(args, out, nil, readPublisherCredential)
+	}
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	key := fs.String("key", "", "DPAPI key file outside the source and build folders")
 	var source, dist, repo, goTool *string

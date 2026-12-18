@@ -9,17 +9,25 @@ import (
 )
 
 func startConnections(s State, installed bool) taskResult {
+	return startConnectionsMode(s, installed, false, nil, nil)
+}
+
+func startConnectionsExisting(s State, before *browserProxyState, filter *appUpdateFilterBaseline) taskResult {
+	return startConnectionsMode(s, true, true, before, filter)
+}
+
+func startConnectionsMode(s State, installed, existingOnly bool, before *browserProxyState, filter *appUpdateFilterBaseline) taskResult {
 	auto := s.Sites.Enabled && s.Sites.AutoBrowser
 	if auto {
 		if e := preflightBrowserProxy(); e != nil {
 			return taskResult{err: e}
 		}
 	}
-	result := startConnectionsCore(s, installed)
+	result := startConnectionsCoreMode(s, installed, existingOnly, filter)
 	if !auto || result.err != nil || result.run == nil {
 		return result
 	}
-	if e := activateBrowserProxy(result.run); e != nil {
+	if e := activateBrowserProxyExpected(result.run, before); e != nil {
 		if restore := recoverSession(); restore != nil {
 			result.err = fmt.Errorf("%v; не удалось полностью восстановить прежние настройки: %w", e, restore)
 			return result

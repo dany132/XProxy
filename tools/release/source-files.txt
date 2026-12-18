@@ -115,3 +115,9 @@ tools/release/source-files.txt
 tools/release/stage-public.ps1
 xproxy.ico
 xproxy_windows_amd64.syso
+app_update_reconnect_windows_test.go
+app_update_reconnect_windows.go
+tools/release/publish_test.go
+tools/release/publish.go
+tools/release/publisher_cred_other.go
+tools/release/publisher_cred_windows.go

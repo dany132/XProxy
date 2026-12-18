@@ -339,6 +339,10 @@ func recoverSession() error {
 	return os.Remove(journalPath())
 }
 func prepareFilter(f obj) error {
+	return prepareFilterExpected(f, nil)
+}
+
+func prepareFilterExpected(f obj, expected *appUpdateFilterBaseline) error {
 	if _, e := os.Stat(journalPath()); !os.IsNotExist(e) {
 		return fmt.Errorf("Есть незавершённый сеанс; сначала нажмите Стоп / восстановить")
 	}
@@ -353,15 +357,42 @@ func prepareFilter(f obj) error {
 	if e != nil {
 		return e
 	}
-	old, e := os.ReadFile(p)
+	var old []byte
+	if expected != nil {
+		old, e = appUpdateReadLocal(p, 16<<20)
+	} else {
+		old, e = os.ReadFile(p)
+	}
 	exists := e == nil
 	if e != nil && !os.IsNotExist(e) {
 		return e
 	}
+	if expected != nil && appUpdateFilterDigest(p, exists, old) != *expected {
+		return fmt.Errorf("Конфигурация ProxiFyre изменилась; переподключение отменено")
+	}
 	b := jsonBytes(f)
 	j := journal{ConfigPath: p, OldExists: exists, Old: old, NewHash: hash(b), NormalizedHash: hash(comparableFilterConfig(b))}
-	if e = atomicWrite(journalPath(), jsonBytes(j)); e != nil {
+	record := jsonBytes(j)
+	if e = atomicWrite(journalPath(), record); e != nil {
 		return e
+	}
+	if expected != nil {
+		// Just as WinINet does, check the last observed baseline again
+		// after saving the journal and before changing external settings.
+		now, readErr := appUpdateReadLocal(p, 16<<20)
+		matches := (readErr == nil || os.IsNotExist(readErr)) &&
+			appUpdateFilterDigest(p, readErr == nil, now) == *expected
+		clear(now)
+		if !matches {
+			// Remove only the unchanged record we just wrote. The
+			// standard recovery path handles remaining journals.
+			cur, readErr := appUpdateReadLocal(journalPath(), int64(len(record)))
+			if readErr == nil && bytes.Equal(cur, record) {
+				_ = os.Remove(journalPath())
+			}
+			clear(cur)
+			return fmt.Errorf("Конфигурация ProxiFyre изменилась; переподключение отменено")
+		}
 	}
 	if e = atomicWrite(p, b); e != nil {
 		return e
@@ -427,6 +458,7 @@ type coreRun struct {
 	exitReported             bool
 	diagnosticID             [8]byte
 	updateFallback           string
+	updateResumeFailed       bool // A partial start needs manual cleanup, not a connected badge.
 }
 
 func (r *coreRun) stop() {
@@ -481,12 +513,23 @@ func startCore(s State, ids []string) (*coreRun, obj, error) {
 }
 
 func startCoreWithDiagnostics(s State, ids []string, incident [8]byte) (*coreRun, obj, error) {
+	return startCoreWithMode(s, ids, incident, false)
+}
+
+func startCoreWithMode(s State, ids []string, incident [8]byte, existingOnly bool) (*coreRun, obj, error) {
+	ensure := ensureXray
+	if existingOnly {
+		ensure = func() error { return appUpdateCorePresent(coreExe()) }
+	}
 	if selected, binary, ok := selectedCoreUpdate(); ok {
+		if existingOnly && appUpdateCorePresent(binary) != nil {
+			return nil, nil, fmt.Errorf("выбранное ядро Xray недоступно")
+		}
 		r, f, e := startCoreBinary(s, ids, incident, binary)
 		if e == nil {
 			return r, f, nil
 		}
-		if e = ensureXray(); e != nil {
+		if e = ensure(); e != nil {
 			return nil, nil, fmt.Errorf("новый Xray не запустился и встроенное ядро недоступно")
 		}
 		r, f, e = startCoreBinary(s, ids, incident, coreExe())
@@ -494,12 +537,12 @@ func startCoreWithDiagnostics(s State, ids []string, incident [8]byte) (*coreRun
 			return nil, nil, fmt.Errorf("новый Xray не запустился; встроенное ядро тоже не запустилось: %w", e)
 		}
 		r.updateFallback = selected.Version
-		if incident != ([8]byte{}) {
+		if !existingOnly && incident != ([8]byte{}) {
 			_ = revertComponentCore()
 		}
 		return r, f, nil
 	}
-	if e := ensureXray(); e != nil {
+	if e := ensure(); e != nil {
 		return nil, nil, fmt.Errorf("Не удалось подготовить Xray: %w", e)
 	}
 	return startCoreBinary(s, ids, incident, coreExe())
