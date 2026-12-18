@@ -159,13 +159,34 @@ func actionColors(id, state uint32, connected, mainHeader bool) buttonColors {
 
 func drawGraphiteSettingsIcon(dc uintptr, centerX, centerY int32, color uintptr) {
 	s := func(px int) int32 { return int32(scaleMain(px)) }
-	p := func(a, b, c, d int) [4]int32 {
-		return [4]int32{centerX + s(a), centerY + s(b), centerX + s(c), centerY + s(d)}
+	// Rotate one quarter of the silhouette so the eight teeth stay symmetric.
+	quarter := [...]point{{-2, -10}, {2, -10}, {2, -7}, {3, -7}, {4, -6},
+		{6, -8}, {8, -6}, {6, -4}, {7, -3}, {7, -2}}
+	var outline [4 * len(quarter)]point
+	for side := 0; side < 4; side++ {
+		for i, corner := range quarter {
+			x, y := corner.X, corner.Y
+			for turn := 0; turn < side; turn++ {
+				x, y = -y, x
+			}
+			outline[side*len(quarter)+i] = point{centerX + s(int(x)), centerY + s(int(y))}
+		}
 	}
-	drawLineSegmentsWithWidth(dc, color, 1, p(-2, -6, 2, -6), p(2, -6, 6, -2), p(6, -2, 6, 2),
-		p(6, 2, 2, 6), p(2, 6, -2, 6), p(-2, 6, -6, 2), p(-6, 2, -6, -2), p(-6, -2, -2, -6),
-		p(-1, -2, 2, -2), p(2, -2, 2, 2), p(2, 2, -2, 2), p(-2, 2, -2, -1), p(-2, -1, -1, -2),
-		p(0, -8, 0, -6), p(0, 6, 0, 8), p(-8, 0, -6, 0), p(6, 0, 8, 0))
+	pen, _, _ := gdi.NewProc("CreatePen").Call(0, uintptr(max(1, scaleMain(1))), color)
+	if pen == 0 {
+		return
+	}
+	defer gdi.NewProc("DeleteObject").Call(pen)
+	brush, _, _ := gdi.NewProc("GetStockObject").Call(5) // NULL_BRUSH: preserve the button fill.
+	selectObject := gdi.NewProc("SelectObject")
+	oldPen, _, _ := selectObject.Call(dc, pen)
+	defer selectObject.Call(dc, oldPen)
+	oldBrush, _, _ := selectObject.Call(dc, brush)
+	defer selectObject.Call(dc, oldBrush)
+	gdi.NewProc("Polygon").Call(dc, uintptr(unsafe.Pointer(&outline[0])), uintptr(len(outline)))
+	radius := max(int32(2), s(3))
+	gdi.NewProc("Ellipse").Call(dc, uintptr(centerX-radius), uintptr(centerY-radius),
+		uintptr(centerX+radius+1), uintptr(centerY+radius+1))
 }
 
 func drawGraphiteTab(d *drawItem, caption string) {

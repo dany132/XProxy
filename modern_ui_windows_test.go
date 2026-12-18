@@ -184,6 +184,9 @@ func TestModernWindowRendering(t *testing.T) {
 				t.Errorf("journal too small: %d", got)
 			}
 			for child := call("GetWindow", win, 5); child != 0; child = call("GetWindow", child, 2) {
+				if textOf(child) == "00" || textOf(child) == "02" {
+					t.Error("standalone server count still visible")
+				}
 				if textOf(child) == "Сервер" {
 					t.Error("redundant header")
 				}

@@ -91,6 +91,15 @@ func checkSplitActionCaptions(t *testing.T, h uintptr) {
 func checkDashboardFooter(t *testing.T, h uintptr) {
 	t.Helper()
 	head := controlClientRect(h, controls[idSwitch])
+	left, right, _, _ := dashboardExtra()
+	browse := controlClientRect(h, controls[idBrowse])
+	remove := controlClientRect(h, controls[idDelRule])
+	if want := int32(scaleMain(dashboardRuleEdge+dashboardRuleFooterPad) + left); browse.left != want {
+		t.Errorf("rule import actions not anchored left: %d; want %d", browse.left, want)
+	}
+	if want := int32(scaleMain(dashboardEndX-dashboardRuleFooterPad-dashboardRuleActionWidth) + scaleMain(dashboardRuleActionWidth) + left + right); remove.right != want {
+		t.Errorf("rule remove action not anchored right: %d; want %d", remove.right, want)
+	}
 	var ruleWidth int32
 	for i, id := range []int{idSwitch, idRemove, idTCP, idTest, idSpeed, idCheckAll, idBrowse, idRunning, idDelRule} {
 		r := controlClientRect(h, controls[id])

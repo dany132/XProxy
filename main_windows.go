@@ -169,7 +169,6 @@ func makeUI() {
 	setMainButtonVisible(controls[idStop], false)
 
 	surfaceLabel("Серверы", serverTitleX, 133, 95, 28, section, false)
-	dashboardServerCount = surfaceLabel("00", 146, 137, 27, 24, small, true)
 	button("Добавить сервер", dashboardServerEdge-166, 130, 148, 34, idAdd)
 	profiles := ctrl("LISTBOX", "", 0x00210151, 0, serverListX, serverListY, serverListWidth, serverListHeight, idProfiles)
 	send(profiles, 0x1a0, 0, uintptr(scaleMain(dashboardServerRowHeight)))
@@ -200,10 +199,10 @@ func makeUI() {
 	send(sites, 0x1a0, 0, uintptr(scaleMain(dashboardProgramRowHeight)))
 	setMainButtonVisible(sites, false)
 	const ruleActionStep = dashboardRuleActionWidth + dashboardRuleActionGap
-	const ruleFooterX = dashboardRuleEdge + (dashboardEndX-dashboardRuleEdge-3*dashboardRuleActionWidth-2*dashboardRuleActionGap)/2
+	const ruleFooterX = dashboardRuleEdge + dashboardRuleFooterPad
 	button("Из файла", ruleFooterX, dashboardFooterY, dashboardRuleActionWidth, dashboardFooterHeight, idBrowse)
 	button("Из запущенных", ruleFooterX+ruleActionStep, dashboardFooterY, dashboardRuleActionWidth, dashboardFooterHeight, idRunning)
-	button("Удалить", ruleFooterX+ruleActionStep*2, dashboardFooterY, dashboardRuleActionWidth, dashboardFooterHeight, idDelRule)
+	button("Удалить", dashboardEndX-dashboardRuleFooterPad-dashboardRuleActionWidth, dashboardFooterY, dashboardRuleActionWidth, dashboardFooterHeight, idDelRule)
 	surfaceLabel("Журнал", journalTextX, journalTitleY, 170, journalTitleH, section, false)
 	button("Все события", 774, dashboardJournalY+8, 138, 30, idJournalFilter)
 	createJournal()

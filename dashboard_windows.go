@@ -37,6 +37,7 @@ const (
 	dashboardCheckAllWidth    = 101
 	dashboardRuleActionWidth  = 108
 	dashboardRuleActionGap    = 7
+	dashboardRuleFooterPad    = 18
 )
 
 var mainSiteLabels map[uintptr]bool
@@ -46,7 +47,6 @@ var mainRenderedLogo uintptr
 var mainRuleLabel uintptr
 var dashboardStatusDetail, dashboardServerCaption, dashboardServerName uintptr
 var dashboardRouteCaption, dashboardRouteCounts uintptr
-var dashboardServerCount uintptr
 var programSearchOpen, dashboardShowSites bool
 var dashboardStatusTone int // 0 idle, 1 active, 2 needs attention.
 var dashboardSiteRows [][2]string
@@ -118,10 +118,8 @@ func dashboardPosition(e mainLayoutItem) windowRect {
 			y += pane
 		}
 		switch e.id {
-		case idSitesInMain:
+		case idSitesInMain, idDelRule:
 			x += right
-		case idBrowse, idRunning, idDelRule:
-			x += right / 2
 		case idProgramSearch:
 			w += right
 		}
@@ -381,7 +379,6 @@ func rebuildDashboardSiteRules() {
 func updateSiteCard() {
 	setDashboardText(controls[idProgramTab], fmt.Sprintf("Программы · %d", len(state.Rules)))
 	setDashboardText(controls[idSitesTab], fmt.Sprintf("Сайты · %d", dashboardSiteRuleCount(state.Sites)))
-	setDashboardText(dashboardServerCount, fmt.Sprintf("%02d", len(state.Profiles)))
 	rebuildDashboardSiteRules()
 }
 
