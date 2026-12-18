@@ -368,17 +368,22 @@ func updateSiteCard() {
 	rebuildDashboardSiteRules()
 }
 
-func updateDashboardStatus(s string) {
+func updateDashboardStatus(s string, routing bool) {
 	title, detail := "Отключено", ""
-	connected := s == "Подключено"
-	if connected != dashboardConnected {
-		dashboardConnected = connected
+	verified := s == routeStatusConnected
+	started := verified || s == routeStatusUnverified || s == routeStatusChecking || s == routeStatusProbeFailed || s == routeStatusWindowsPending
+	if routing != dashboardConnected {
+		dashboardConnected = routing
 		r := windowRect{left: int32(scaleMain(36)), top: int32(scaleMain(39)), right: int32(scaleMain(76)), bottom: int32(scaleMain(78))}
 		call("InvalidateRect", win, uintptr(unsafe.Pointer(&r)), 0)
 	}
 	switch {
-	case connected:
-		title, detail = s, "Маршрутизация активна"
+	case verified:
+		title, detail = s, "HTTPS-проверка пройдена"
+	case s == routeStatusProbeFailed:
+		title, detail = "Канал не отвечает", s
+	case started:
+		title, detail = "Прокси запущен", s
 	case busy:
 		title, detail = "Подождите", s
 	case s != "Нет активного подключения":
@@ -401,8 +406,8 @@ func updateDashboardStatus(s string) {
 		sites = dashboardSiteRuleCount(state.Sites)
 	}
 	setDashboardText(dashboardRouteCounts, dashboardCount(len(state.Rules), [3]string{"программа", "программы", "программ"})+" · "+dashboardCount(sites, [3]string{"правило", "правила", "правил"}))
-	if connected {
-		setDashboardText(dashboardRouteCaption, "ЧЕРЕЗ ПРОКСИ")
+	if routing {
+		setDashboardText(dashboardRouteCaption, "ПРАВИЛА ПРОКСИ")
 	} else {
 		setDashboardText(dashboardRouteCaption, "НАСТРОЕННЫЕ ПРАВИЛА")
 	}

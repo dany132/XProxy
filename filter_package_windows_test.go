@@ -51,8 +51,27 @@ func filterFixtureTransport(t *testing.T, data []byte, rel componentRelease, req
 	})}
 }
 
+func filterPackageTestArchive(t *testing.T) []byte {
+	t.Helper()
+	if path := os.Getenv("XPROXY_TEST_OFFICIAL_PROXIFYRE_ZIP"); path != "" {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(b)
+		if len(b) != 1906765 || hex.EncodeToString(sum[:]) != "bfa21ffb13a5bf6af9c304d276988b5df0e31ec6f829c87512c4eb88330c7150" {
+			t.Fatal("fixture is not the published x64 ZIP")
+		}
+		return b
+	}
+	if len(filterArchive) == 0 {
+		t.Skip("verified ProxiFyre ZIP fixture not supplied")
+	}
+	return filterArchive
+}
+
 func TestProxiFyreOfficialZipAndCacheWithoutService(t *testing.T) {
-	blob := filterArchive
+	blob := filterPackageTestArchive(t)
 	expected := filterFixtureMetadata(blob)
 	rel := componentRelease{Tag: "v2.11.0", Page: "https://github.com/wiresock/ProxiFyre/releases/tag/v2.11.0",
 		Assets: []componentAsset{{Name: "ProxiFyre-2.11.0-win-x64-setup.exe", State: "uploaded", Size: 3}, expected.Package}}
@@ -103,7 +122,7 @@ func TestProxiFyreOfficialZipAndCacheWithoutService(t *testing.T) {
 }
 
 func TestProxiFyreRejectsUnsignedMetadataOrWrongDigest(t *testing.T) {
-	blob := filterArchive
+	blob := filterPackageTestArchive(t)
 	valid := filterFixtureMetadata(blob)
 	base := componentRelease{Tag: "v2.11.0", Page: "https://github.com/wiresock/ProxiFyre/releases/tag/v2.11.0"}
 	ctx := context.Background()

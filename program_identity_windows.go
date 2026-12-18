@@ -76,12 +76,18 @@ func (p programRulePaths) effectiveState(s State) (State, error) {
 	out := make([]Rule, 0, len(s.Rules))
 	seen := make(map[string]string, len(s.Rules))
 	for _, rule := range s.Rules {
+		if err := validateProgramRuleExecutable(rule.Path, ownExe); err != nil {
+			return s, err
+		}
 		found := p.lookup(rule.Path)
 		if found.path == "" {
 			if found.ambiguous {
 				return s, fmt.Errorf("Для %s найдено несколько подходящих версий. Выберите нужный EXE в правиле", filepath.Base(rule.Path))
 			}
 			return s, fmt.Errorf("Файл %s не найден. Выберите его правило и укажите EXE на этом компьютере", filepath.Base(rule.Path))
+		}
+		if err := validateProgramRuleExecutable(found.path, ownExe); err != nil {
+			return s, err
 		}
 		rule.Path = found.path
 		key := activityKey(rule.Path)

@@ -1,0 +1,359 @@
+//go:build windows
+
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"unsafe"
+)
+
+var (
+	errStartupIdentityMismatch = errors.New("XProxy открыт от имени другой учётной записи администратора. Автозапуск не изменён. Откройте XProxy в сеансе той же учётной записи, под которой подтверждаете запрос Windows. При входе под обычной учётной записью запускайте XProxy вручную")
+	errStartupIdentityUnknown  = errors.New("Не удалось определить учётную запись текущего сеанса Windows. Автозапуск не изменён. Откройте XProxy с рабочего стола после завершения входа")
+	startupSIDPattern          = regexp.MustCompile(`^S-1-[0-9]+(?:-[0-9]+)+$`)
+	startupErrorPattern        = regexp.MustCompile(`^XPROXY_STARTUP_ERROR\|(identity|query|validate|register|remove|verify)\|([A-Za-z]+)\|([0-9A-F]{8})$`)
+)
+
+func startupTokenSID(process syscall.Handle) (string, error) {
+	var token syscall.Token
+	if err := syscall.OpenProcessToken(process, syscall.TOKEN_QUERY, &token); err != nil {
+		return "", err
+	}
+	defer token.Close()
+	info, err := token.GetTokenUser()
+	if err != nil {
+		return "", err
+	}
+	return info.User.Sid.String()
+}
+
+func startupInteractiveSIDs() (current, interactive string, err error) {
+	// The shell is on this session's desktop, including RDP; a machine-wide
+	// active console or inherited username may name a different account.
+	h := call("GetShellWindow")
+	var pid uint32
+	if h == 0 || call("GetWindowThreadProcessId", h, uintptr(unsafe.Pointer(&pid))) == 0 || pid == 0 {
+		return "", "", errStartupIdentityUnknown
+	}
+	const processQueryLimited = 0x1000
+	shellProcess, err := syscall.OpenProcess(processQueryLimited, false, pid)
+	if err != nil {
+		return "", "", err
+	}
+	defer syscall.CloseHandle(shellProcess)
+	self, err := syscall.GetCurrentProcess()
+	if err != nil {
+		return "", "", err
+	}
+	current, err = startupTokenSID(self)
+	if err != nil {
+		return "", "", err
+	}
+	interactive, err = startupTokenSID(shellProcess)
+	return
+}
+
+func checkedStartupSID(read func() (current, interactive string, err error)) (string, error) {
+	current, interactive, err := read()
+	if err != nil || len(current) > 184 || len(interactive) > 184 ||
+		!startupSIDPattern.MatchString(current) || !startupSIDPattern.MatchString(interactive) {
+		return "", errStartupIdentityUnknown
+	}
+	if current != interactive {
+		return "", errStartupIdentityMismatch
+	}
+	return current, nil
+}
+
+func startupUser() (string, error) { return checkedStartupSID(startupInteractiveSIDs) }
+
+func startupPowerShellEnvelope(body string) string {
+	// stderr may contain code excerpts, usernames and paths. Emit an
+	// allowlisted diagnostic record and never echo raw PowerShell output.
+	return `
+$ErrorActionPreference = 'Stop'
+$stage = 'identity'
+function FailureCode($record) {
+    if ($record.FullyQualifiedErrorId -match '^HRESULT 0x([0-9A-Fa-f]{8}),') {
+        return $Matches[1].ToUpperInvariant()
+    }
+    $e = $record.Exception
+    while ($e.InnerException) { $e = $e.InnerException }
+    return '{0:X8}' -f $e.HResult
+}
+try {
+` + body + `
+} catch {
+    [Console]::Error.WriteLine(('XPROXY_STARTUP_ERROR|{0}|{1}|{2}' -f $stage, $_.CategoryInfo.Category, (FailureCode $_)))
+    exit 1
+}
+`
+}
+
+const startupPSPrelude = `
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+if ($identity.User.Value -cne $expectedSid) { throw 'Identity check failed.' }
+$taskName = 'XProxy Logon ' + $expectedSid
+$stage = 'query'
+$exe = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxy\startup\XProxy.exe'
+$scheduler = New-Object -ComObject 'Schedule.Service'
+$scheduler.Connect()
+$root = $scheduler.GetFolder('\')
+function ReadExactTask {
+    try { return $root.GetTask($taskName) } catch {
+        # Only ERROR_FILE_NOT_FOUND from GetTask means absent. Access errors,
+        # missing services and failed providers must not become "off".
+        if ((FailureCode $_) -cne '80070002') { throw }
+    }
+}
+function AccountSid([string] $account) {
+    if ($account -match '^S-1-') {
+        return ([Security.Principal.SecurityIdentifier]::new($account)).Value
+    }
+    return ([Security.Principal.NTAccount]::new($account)).Translate([Security.Principal.SecurityIdentifier]).Value
+}
+function ConfirmTask($candidate) {
+    if (!$candidate) { return }
+    $d = $candidate.Definition
+    if ($d.Actions.Count -ne 1 -or $d.Actions.Item(1).Type -ne 0 -or
+        $d.Actions.Item(1).Path -ne $exe -or $d.Actions.Item(1).Arguments -cne '--startup' -or
+        $d.Principal.LogonType -ne 3 -or $d.Principal.RunLevel -ne 1 -or
+        (AccountSid $d.Principal.UserId) -cne $expectedSid -or
+        $d.Triggers.Count -ne 1 -or $d.Triggers.Item(1).Type -ne 9 -or
+        (AccountSid $d.Triggers.Item(1).UserId) -cne $expectedSid) {
+        throw 'The existing scheduled task does not belong to XProxy.'
+    }
+}
+$task = ReadExactTask
+$stage = 'validate'
+ConfirmTask $task
+`
+
+type startupOperation uint8
+
+const (
+	startupRead startupOperation = iota
+	startupEnable
+	startupDisable
+)
+
+func runStartupTask(sid string, op startupOperation) (bool, error) {
+	if len(sid) > 184 || !startupSIDPattern.MatchString(sid) {
+		return false, errStartupIdentityUnknown
+	}
+	var mutation string
+	switch op {
+	case startupRead:
+	case startupEnable:
+		mutation = `
+$stage = 'register'
+$action = New-ScheduledTaskAction -Execute $exe -Argument '--startup'
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
+$principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Highest
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskPath '\' -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Starts XProxy at Windows sign-in.' -Force | Out-Null
+$stage = 'verify'
+$task = ReadExactTask
+ConfirmTask $task
+if (!$task -or !$task.Enabled) { throw 'Task did not become enabled.' }
+`
+	case startupDisable:
+		mutation = `
+$stage = 'remove'
+if ($task) { Unregister-ScheduledTask -TaskPath '\' -TaskName $taskName -Confirm:$false }
+$stage = 'verify'
+$task = ReadExactTask
+if ($task) { throw 'Task is still registered.' }
+`
+	default:
+		return false, errors.New("Неизвестная операция автозапуска")
+	}
+	b, err := ps(startupPowerShellEnvelope("$expectedSid = '" + sid + "'\n" + startupPSPrelude + mutation + `
+if ($task -and $task.Enabled) { 'on' } else { 'off' }
+`))
+	if err != nil {
+		return false, startupPowerShellError(err)
+	}
+	switch strings.TrimSpace(string(b)) {
+	case "on":
+		return true, nil
+	case "off":
+		return false, nil
+	default:
+		return false, errors.New("Планировщик заданий вернул неожиданный ответ. Состояние автозапуска не подтверждено")
+	}
+}
+
+func startupPowerShellError(err error) error {
+	var status *exec.ExitError
+	if !errors.As(err, &status) {
+		// PathError/exec error strings can include a private executable path.
+		return errors.New("Не удалось запустить Windows PowerShell для настройки автозапуска")
+	}
+	for _, line := range strings.Split(string(status.Stderr), "\n") {
+		m := startupErrorPattern.FindStringSubmatch(strings.TrimSpace(line))
+		if m == nil {
+			continue
+		}
+		var cause string
+		switch m[1] {
+		case "identity":
+			return errStartupIdentityMismatch
+		case "validate":
+			cause = "существующее задание не удалось подтвердить как задание XProxy этой учётной записи"
+		case "register":
+			cause = "не удалось создать или включить задание"
+		case "remove":
+			cause = "не удалось отключить задание"
+		case "verify":
+			cause = "результат изменения не удалось подтвердить"
+		default:
+			cause = "не удалось прочитать состояние задания"
+		}
+		if m[2] == "PermissionDenied" || m[2] == "SecurityError" || m[3] == "80070005" || m[3] == "80070522" {
+			cause += "; Windows отказала в доступе"
+		} else if m[2] == "ObjectNotFound" || m[3] == "80070424" {
+			cause += "; компонент Планировщика не найден"
+		}
+		return fmt.Errorf("Планировщик заданий: %s (код Windows 0x%s)", cause, m[3])
+	}
+	if status.ExitCode() == -1 {
+		return errors.New("Windows PowerShell не завершил проверку Планировщика заданий вовремя")
+	}
+	return fmt.Errorf("Не удалось выполнить команду Планировщика заданий в Windows PowerShell (код завершения %d). Состояние автозапуска не подтверждено", status.ExitCode())
+}
+
+func startupEnabled() (bool, error) {
+	sid, err := startupUser()
+	if err != nil {
+		return false, err
+	}
+	return runStartupTask(sid, startupRead)
+}
+
+func changeStartup(enable bool, user func() (string, error), run func(string, startupOperation) (bool, error), copyExe func() error) error {
+	sid, err := user()
+	if err != nil {
+		return err
+	}
+	op := startupDisable
+	if enable {
+		if _, err := run(sid, startupRead); err != nil {
+			return err
+		}
+		if err := copyExe(); err != nil {
+			return err
+		}
+		op = startupEnable
+	}
+	on, err := run(sid, op)
+	if err != nil {
+		return err
+	}
+	if on != enable {
+		return errors.New("Планировщик заданий не подтвердил изменение состояния автозапуска")
+	}
+	return nil
+}
+
+func setStartup(enable bool) error {
+	return changeStartup(enable, startupUser, runStartupTask, copyStartupExecutable)
+}
+
+func startupPaths() (base, target string, err error) {
+	base, err = appUpdateBasePath()
+	if err != nil {
+		return "", "", errors.New("Не удалось проверить системный каталог Program Files для автозапуска")
+	}
+	target = appUpdateScheduledCopy(base)
+	if !strings.EqualFold(filepath.Clean(protectedDir()), filepath.Dir(filepath.Dir(target))) {
+		return "", "", errors.New("Путь к защищённому каталогу XProxy не совпадает с системным каталогом Program Files")
+	}
+	return
+}
+
+func readStartupExecutable(path string, installed bool) ([]byte, error) {
+	reopen := "Откройте XProxy заново из папки, где сейчас находится XProxy.exe"
+	if installed {
+		reopen = "Восстановите установленную копию XProxy; переносная версия её не заменит"
+	}
+	if path == "" || !filepath.IsAbs(path) {
+		return nil, fmt.Errorf("Не найден исходный файл XProxy.exe. %s", reopen)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("Исходный XProxy.exe перемещён или удалён. %s", reopen)
+		}
+		return nil, fmt.Errorf("Не удалось прочитать исходный XProxy.exe. %s и проверьте, что Windows разрешает чтение файла", reopen)
+	}
+	return b, nil
+}
+
+func copyStartupExecutable() error {
+	base, target, err := startupPaths()
+	if err != nil {
+		return err
+	}
+	source := ownExe
+	installed := filepath.Join(base, appUpdateInstalledName)
+	isInstalled := false
+	// Never overwrite an installed update's scheduled copy with a portable EXE.
+	if _, err := os.Lstat(installed); err == nil {
+		if appUpdateProtectedDir(base, false) != nil || appUpdatePathCheck(installed, false) != nil {
+			return errors.New("Не удалось подтвердить защиту установленного XProxy.exe. Восстановите установленную копию; переносная версия её не заменит")
+		}
+		source, isInstalled = installed, true
+	} else if !os.IsNotExist(err) {
+		return errors.New("Не удалось проверить установленную копию XProxy. Переносная версия её не заменит")
+	}
+	dir := filepath.Dir(target)
+	if appUpdatePathCheck(filepath.Dir(dir), true) != nil {
+		return errors.New("Не удалось проверить защищённый каталог XProxy для автозапуска")
+	}
+	if err := appUpdatePathCheck(dir, true); err != nil && !os.IsNotExist(err) {
+		return errors.New("Не удалось проверить каталог резервной копии XProxy для автозапуска")
+	}
+	if err := appUpdatePathCheck(target, false); err != nil && !os.IsNotExist(err) {
+		return errors.New("Не удалось проверить резервный XProxy.exe для автозапуска")
+	}
+	if strings.EqualFold(ownExe, target) {
+		_, err := readStartupExecutable(target, false)
+		return err
+	}
+	b, err := readStartupExecutable(source, isInstalled)
+	if err != nil {
+		return err
+	}
+	if err := atomicWrite(target, b); err != nil {
+		return errors.New("Не удалось сохранить копию XProxy.exe в защищённом каталоге для автозапуска. Проверьте права на этот каталог")
+	}
+	return nil
+}
+
+func refreshStartupCopy() error {
+	_, target, err := startupPaths()
+	if err != nil {
+		return err
+	}
+	if strings.EqualFold(ownExe, target) {
+		return nil
+	}
+	if err := appUpdatePathCheck(target, false); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return errors.New("Не удалось проверить сохранённую копию XProxy.exe для автозапуска")
+	}
+	on, err := startupEnabled()
+	if err != nil || !on {
+		return err
+	}
+	return copyStartupExecutable()
+}

@@ -177,3 +177,15 @@ func TestMissingExeInCurrentRegisteredPackageDoesNotUseStaleVersion(t *testing.T
 		t.Fatalf("without registration evidence preserve the exact existing rule: %+v", got)
 	}
 }
+
+func TestEffectiveProgramRulesRejectFilterExclusion(t *testing.T) {
+	good := `C:\Apps\Editor.exe`
+	blocked := `C:\Apps\Example-Assistant-Client.exe`
+	for _, paths := range [][2]string{{blocked, ""}, {good, blocked}} {
+		state := State{Rules: []Rule{{Path: paths[0], ProfileID: "one"}}}
+		resolved := programRulePaths{activityKey(paths[0]): {path: paths[1]}}
+		if _, err := resolved.effectiveState(state); err == nil || !strings.Contains(err.Error(), "служебным исключением") {
+			t.Fatalf("expected an explicit exclusion conflict, got %v", err)
+		}
+	}
+}

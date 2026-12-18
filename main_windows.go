@@ -299,16 +299,24 @@ func hasJournal() bool {
 }
 func status() {
 	s := "Нет активного подключения"
+	routing := false
 	if locked {
 		s = "Ошибка чтения профилей — операции заблокированы"
 	} else if active != nil {
 		if active.updateResumeFailed {
-			s = "Переподключение не выполнено. Нажмите «Отключить»"
+			s = "Сеанс не готов. Нажмите «Отключить»"
 		} else if active.alive() {
 			if componentWarning != "" {
 				s = componentWarning + " · фильтрация прервана"
+			} else if activeBrowserLease.failed(active) {
+				routing = len(state.Rules) != 0
+				s = "Системный прокси Windows не подтверждён"
+			} else if !activeBrowserLease.usable(active) {
+				routing = true
+				s = routeStatusWindowsPending
 			} else {
-				s = "Подключено"
+				routing = true
+				s = activeRouteProbe.status(time.Now(), selectedRouteProbeKey())
 			}
 		} else {
 			s = "Xray остановился. Нажмите «Отключить»"
@@ -319,13 +327,13 @@ func status() {
 	if busy {
 		s = "Выполняется операция…"
 		if siteApplyCancel != nil {
-			s = "Применяем правила сайтов…"
+			s = siteApplyOperation
 		}
 		if siteApplyStopRequested {
 			s = "Отключаем XProxy…"
 		}
 	}
-	updateDashboardStatus(s)
+	updateDashboardStatus(s, routing && !busy)
 	updateSiteCard()
 	setMainButtonVisible(controls[idStart], active == nil && !hasJournal())
 	setMainButtonVisible(controls[idStop], active != nil || hasJournal())
@@ -375,6 +383,8 @@ func task(f func() taskResult) {
 		return
 	}
 	busy = true
+	activeRouteProbe.pause()
+	activeBrowserLease.step(time.Now(), nil, false, nil)
 	status()
 	go func() { r := f(); results <- r; call("PostMessageW", win, wmResult, 0, 0) }()
 }
@@ -445,7 +455,7 @@ func browse() string {
 }
 func stopCurrentSession(r *coreRun, closeApp bool) taskResult {
 	if e := recoverSession(); e != nil {
-		return taskResult{err: e}
+		return taskResult{err: e, siteRecoveryNeeded: r != nil}
 	}
 	if r != nil {
 		r.stop()
@@ -520,40 +530,10 @@ func applyRuleState(next State, msg, path string) {
 		}
 		return
 	}
-	if !active.alive() {
+	if !canEditSiteRules() {
 		return
 	}
-	previous := cloneState()
-	current := active
-	log("Применяем правила программ…")
-	task(func() taskResult {
-		if err := recoverSession(); err != nil {
-			return taskResult{err: err}
-		}
-		current.stop()
-		if err := saveState(next); err != nil {
-			r := startConnections(previous, true)
-			r.stopped = true
-			if r.err != nil {
-				err = fmt.Errorf("%v; прежний сеанс тоже не запустился: %v", err, r.err)
-			}
-			r.err = fmt.Errorf("Не удалось сохранить правила: %w", err)
-			return r
-		}
-		if !next.hasRoutes() {
-			return taskResult{stopped: true, newState: &next, msg: msg + " · фильтр остановлен"}
-		}
-		r := startConnections(next, true)
-		r.stopped = true
-		r.newState = &next
-		r.selectPath = path
-		if r.err != nil {
-			r.err = fmt.Errorf("Правила сохранены, но переподключение не удалось: %w", r.err)
-		} else {
-			r.msg = msg + " · фильтр переподключён"
-		}
-		return r
-	})
+	startProgramRuleApply(active, cloneState(), next, msg, path)
 }
 func handle(id int) {
 	switch id {
@@ -624,8 +604,8 @@ func handle(id int) {
 			return
 		}
 		path = filepath.Clean(path)
-		if !validExe(path) || strings.EqualFold(path, ownExe) {
-			message("Выберите обычный локальный EXE-файл. Системные и сетевые процессы запрещены.", 0x30)
+		if err := validateProgramRuleExecutable(path, ownExe); err != nil {
+			message(err.Error(), 0x30)
 			return
 		}
 		fi, e := os.Stat(path)
@@ -807,6 +787,7 @@ func startConnectionsCoreMode(s State, installed, existingOnly bool, filter *app
 		err2 := recoverSession()
 		if err2 != nil {
 			failure(diagRecoveryFailed)
+			r.updateResumeFailed = true
 			return taskResult{run: r, err: fmt.Errorf("%v; восстановление не удалось: %v", e, err2)}
 		}
 		failure(diagRecoverySucceeded)
@@ -817,6 +798,7 @@ func startConnectionsCoreMode(s State, installed, existingOnly bool, filter *app
 		failure(diagXrayExit)
 		if e = recoverSession(); e != nil {
 			failure(diagRecoveryFailed)
+			r.updateResumeFailed = true
 			return taskResult{run: r, err: e}
 		}
 		failure(diagRecoverySucceeded)
@@ -970,6 +952,11 @@ func wnd(h, m, w, l uintptr) uintptr {
 		} else if r.programPaths != nil {
 			rebuildProgramList(previousVisibleRulePath(), true)
 		}
+		if r.run != nil && r.err == nil {
+			activeProgramPathWatch = newProgramPathWatch(r.run, state.Rules, r.programPaths, time.Now())
+		} else if r.stopped || r.run != nil {
+			activeProgramPathWatch = nil
+		}
 		if r.startup != nil {
 			startupOn, startupStatusKnown = *r.startup, true
 		}
@@ -1014,12 +1001,17 @@ func wnd(h, m, w, l uintptr) uintptr {
 		pollActivity(active)
 		recoverLostBrowserProxy()
 		watchFilter()
+		now := time.Now()
+		pollProgramPathWatch(now, active, !busy && !locked && !exitRequested)
+		checkActiveBrowserLease(now)
+		activeRouteProbe.step(now, selectedRouteProbeKey(), !busy, probeSelectedHTTPS)
 		if !busy {
 			status()
 		}
 		return 0
 	case 0x16: // WM_ENDSESSION
 		if w != 0 {
+			activeRouteProbe.bind(routeProbeKey{})
 			browserProxyEndSession()
 		} // The journal remains if Windows prevents restoration.
 		return 0
@@ -1036,6 +1028,7 @@ func wnd(h, m, w, l uintptr) uintptr {
 		}
 		return 0
 	case 2:
+		activeRouteProbe.bind(routeProbeKey{})
 		endDashboardSplit(h, true)
 		_ = flushDashboardPanels()
 		flushMainPlacement(h)

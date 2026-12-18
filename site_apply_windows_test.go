@@ -3,7 +3,10 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
@@ -95,9 +98,9 @@ func TestConnectedSiteApplyTransaction(t *testing.T) {
 		{name: "success", calls: []string{"check", "stop-old", "start-new", "save"}, changed: true, stopped: true, run: newRun},
 		{name: "preflight conflict leaves active alone", before: errors.New("другой прокси"), calls: []string{"check"}, errorHas: "другой прокси"},
 		{name: "stop failure requires cleanup badge", firstStop: errCleanup, calls: []string{"check", "stop-old"}, recovery: true, errorHas: "повреждён журнал"},
-		{name: "new launch fails then rollback", newStart: taskResult{err: errStart}, calls: []string{"check", "stop-old", "start-new", "start-old"}, stopped: true, run: restored, errorHas: "восстановлено"},
-		{name: "partial launch cleaned before rollback", newStart: taskResult{run: newRun, err: errStart}, calls: []string{"check", "stop-old", "start-new", "clean-new", "start-old"}, stopped: true, run: restored, errorHas: "восстановлено"},
-		{name: "journal only partial start cleaned", newStart: taskResult{err: errStart}, pending: true, calls: []string{"check", "stop-old", "start-new", "clean-pending", "start-old"}, stopped: true, run: restored, errorHas: "восстановлено"},
+		{name: "new launch fails then rollback", newStart: taskResult{err: errStart}, calls: []string{"check", "stop-old", "start-new", "start-old"}, stopped: true, run: restored, errorHas: "восстановлен локально"},
+		{name: "partial launch cleaned before rollback", newStart: taskResult{run: newRun, err: errStart}, calls: []string{"check", "stop-old", "start-new", "clean-new", "start-old"}, stopped: true, run: restored, errorHas: "восстановлен локально"},
+		{name: "journal only partial start cleaned", newStart: taskResult{err: errStart}, pending: true, calls: []string{"check", "stop-old", "start-new", "clean-pending", "start-old"}, stopped: true, run: restored, errorHas: "восстановлен локально"},
 		{name: "no rollback over broken recovery", newStart: taskResult{run: newRun, err: errStart}, cleanup: errCleanup, calls: []string{"check", "stop-old", "start-new", "clean-new"}, stopped: true, run: newRun, errorHas: "Нажмите «Отключить»"},
 		{name: "failed rollback keeps previous on disk", newStart: taskResult{err: errStart}, oldStart: taskResult{err: errors.New("фильтр недоступен")}, calls: []string{"check", "stop-old", "start-new", "start-old"}, stopped: true, errorHas: "прежние правила остались в настройках"},
 		{name: "failed save cleans candidate and restores old", storage: errStorage, calls: []string{"check", "stop-old", "start-new", "save", "clean-new", "start-old"}, stopped: true, run: restored, errorHas: "нет доступа к файлу"},
@@ -106,7 +109,7 @@ func TestConnectedSiteApplyTransaction(t *testing.T) {
 		{name: "stop during successful new launch", cancelOn: "start-new", calls: []string{"check", "stop-old", "start-new", "clean-new"}, stopped: true},
 		{name: "stop during rollback", cancelOn: "start-old", newStart: taskResult{err: errStart}, calls: []string{"check", "stop-old", "start-new", "start-old", "clean-old-restart"}, stopped: true},
 		{name: "disabling only route saves without reconnect", disable: true, calls: []string{"check", "stop-old", "save"}, changed: true, stopped: true},
-		{name: "failed save disabling only route restores old", disable: true, storage: errStorage, calls: []string{"check", "stop-old", "save", "start-old"}, stopped: true, run: restored, errorHas: "восстановлено"},
+		{name: "failed save disabling only route restores old", disable: true, storage: errStorage, calls: []string{"check", "stop-old", "save", "start-old"}, stopped: true, run: restored, errorHas: "восстановлен локально"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			newRun.updateResumeFailed, restored.updateResumeFailed = false, false
@@ -186,5 +189,183 @@ func TestConnectedSiteApplyTransaction(t *testing.T) {
 				t.Fatalf("wrong error: %v; expect substring %q", got.err, tc.errorHas)
 			}
 		})
+	}
+}
+
+func TestProgramServerChangeTransaction(t *testing.T) {
+	old := State{Profiles: []Profile{{ID: "old"}, {ID: "new"}}, SelectedProfileID: "old", Rules: []Rule{{Path: "app.exe", ProfileID: "old"}}}
+	next := withGlobalServer(old, "new")
+	stopErr := errors.New("недоступно восстановление")
+	failure := errors.New("маршрут не подтвердился")
+	for _, c := range []struct {
+		name, abortAt     string
+		errAt             string
+		calls             []string
+		wantDisk, wantRun string
+		cleanupBlocked    bool
+	}{
+		{name: "success", calls: []string{"preflight", "stop-old", "start-new", "verify-new", "save-new"}, wantDisk: "new", wantRun: "new"},
+		{name: "preflight rejects bad new profile", errAt: "preflight", calls: []string{"preflight"}, wantDisk: "old", wantRun: ""},
+		{name: "manual stop during preflight", abortAt: "preflight", errAt: "preflight", calls: []string{"preflight"}, wantDisk: "old", wantRun: ""},
+		{name: "start failure restores old server", errAt: "start-new", calls: []string{"preflight", "stop-old", "start-new", "start-old"}, wantDisk: "old", wantRun: "old"},
+		{name: "route verification failure cleans new server before rollback", errAt: "verify-new", calls: []string{"preflight", "stop-old", "start-new", "verify-new", "stop-new", "start-old"}, wantDisk: "old", wantRun: "old"},
+		{name: "manual stop during route check never restarts old", abortAt: "verify-new", calls: []string{"preflight", "stop-old", "start-new", "verify-new", "stop-new"}, wantDisk: "old", wantRun: ""},
+		{name: "persist error restores old server", errAt: "save-new", calls: []string{"preflight", "stop-old", "start-new", "verify-new", "save-new", "stop-new", "start-old"}, wantDisk: "old", wantRun: "old"},
+		{name: "unsuccessful cleanup leaves pending journal and no rollback", errAt: "verify-new", calls: []string{"preflight", "stop-old", "start-new", "verify-new", "stop-new"}, wantDisk: "old", wantRun: "new", cleanupBlocked: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			current, candidate, restored := &coreRun{}, &coreRun{}, &coreRun{}
+			names := map[*coreRun]string{nil: "", current: "old", candidate: "new", restored: "old"}
+			disk := old
+			cancelled := false
+			var calls []string
+			step := func(name string) error {
+				calls = append(calls, name)
+				cancelled = cancelled || c.abortAt == name
+				if c.errAt == name {
+					return failure
+				}
+				return nil
+			}
+			ops := siteRuleApplyOps{
+				preflight: func() error { return step("preflight") },
+				stop: func(r *coreRun) taskResult {
+					_ = step("stop-" + names[r])
+					if c.cleanupBlocked && r == candidate {
+						return taskResult{err: stopErr}
+					}
+					return taskResult{stopped: true}
+				},
+				start: func(s State) taskResult {
+					id := s.SelectedProfileID
+					if len(s.Rules) != 1 || s.Rules[0].ProfileID != id {
+						t.Fatal("selected profile and EXE route diverged")
+					}
+					if e := step("start-" + id); e != nil {
+						return taskResult{err: e}
+					}
+					if id == "new" {
+						return taskResult{run: candidate}
+					}
+					return taskResult{run: restored}
+				},
+				verify: func(s State, r *coreRun) error {
+					if s.SelectedProfileID != "new" || r != candidate {
+						t.Fatal("verification was not for selected candidate")
+					}
+					return step("verify-new")
+				},
+				persist: func(s State) error {
+					if e := step("save-" + s.SelectedProfileID); e != nil {
+						return e
+					}
+					disk = s
+					return nil
+				},
+				ready:     func(*coreRun) bool { return true },
+				pending:   func() bool { return c.cleanupBlocked },
+				cancelled: func() bool { return cancelled },
+			}
+			got := applyConnectedRouteRules(current, old, next, ops, ruleChangeLabels{committed: "saved", cancelled: "cancelled"})
+			if !reflect.DeepEqual(calls, c.calls) || disk.SelectedProfileID != c.wantDisk || names[got.run] != c.wantRun ||
+				(got.newState != nil) != (c.wantDisk == "new") || (c.cleanupBlocked && !candidate.updateResumeFailed) {
+				t.Fatalf("calls=%v saved=%s run=%s result=%+v", calls, disk.SelectedProfileID, names[got.run], got)
+			}
+			if c.abortAt != "" && (got.err != nil || got.msg != "cancelled") {
+				t.Fatalf("manual stop treated as failure: %+v", got)
+			}
+			if c.errAt != "" && c.abortAt == "" && got.err == nil {
+				t.Fatalf("did not report operation failure: %+v", got)
+			}
+		})
+	}
+}
+
+func TestProgramRulePreflightRunsIsolatedCandidate(t *testing.T) {
+	if len(xrayArchive) == 0 {
+		t.Skip("requires the verified native Xray test fixture")
+	}
+	t.Setenv("ProgramFiles", t.TempDir())
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	if err := os.Mkdir(protectedDir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureXray(); err != nil {
+		t.Fatal(err)
+	}
+	old, err := parseProfile("socks5://127.0.0.1:19091")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := parseProfile("socks5://127.0.0.1:19092")
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, _, err := startCore(State{Profiles: []Profile{old}}, []string{old.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer original.stop()
+	testExe := filepath.Join(t.TempDir(), "AuditSample.exe")
+	if err := os.WriteFile(testExe, []byte("only used as a rule path; never executed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	preview := State{Profiles: []Profile{old, next}, SelectedProfileID: next.ID, Rules: []Rule{{Path: testExe, ProfileID: next.ID}}}
+	calls := 0
+	check := func(_ context.Context, port int) bool {
+		calls++
+		if port == 0 || port == original.ports[old.ID] || !socksReady(port) || !original.alive() {
+			t.Fatalf("candidate did not have its own ready port or old Xray stopped: %d", port)
+		}
+		return false
+	}
+	err = preflightProgramRuleCandidate(context.Background(), preview, check)
+	if calls != 1 || err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatalf("optional probe did not reject unsuccessful candidate: calls=%d err=%v", calls, err)
+	}
+	if err := preflightProgramRuleCandidate(context.Background(), preview, nil); err != nil {
+		t.Fatal(err)
+	}
+	if hasJournal() || !original.alive() || !socksReady(original.ports[old.ID]) {
+		t.Fatal("preflight changed active routes")
+	}
+	onDisk, err := os.ReadDir(filepath.Join(protectedDir(), "runtime"))
+	if err != nil || len(onDisk) != 1 || onDisk[0].Name() != filepath.Base(original.dir) {
+		t.Fatalf("candidate runtime was not removed: %v, %v", onDisk, err)
+	}
+}
+
+func TestReconnectPreflightRefusesForeignFilterConfig(t *testing.T) {
+	t.Setenv("ProgramFiles", t.TempDir())
+	p := filepath.Join(protectedDir(), "app-config.json")
+	owned := []byte(`{"dns":{"mode":"Direct"},"proxies":[{"socks5ProxyEndpoint":"127.0.0.1:1234","includeChildren":false}]}`)
+	normalized := []byte(`{"proxies":[{"socks5ProxyEndpoint":"127.0.0.1:1234","tlsAllowInvalidCertificate":false}],"dns":{"mode":"Direct","proxyId":null,"serverOverride":null}}`)
+	original := []byte(`{"other":"pre-existing"}`)
+	j := journal{ConfigPath: p, OldExists: true, Old: original, NewHash: hash(owned), NormalizedHash: hash(comparableFilterConfig(owned))}
+	if err := atomicWrite(journalPath(), jsonBytes(j)); err != nil {
+		t.Fatal(err)
+	}
+	for _, data := range [][]byte{owned, normalized} {
+		if err := atomicWrite(p, data); err != nil {
+			t.Fatal(err)
+		}
+		got, err := activeRuleFilterBaseline(p)
+		if err != nil || got != appUpdateFilterDigest(p, true, original) {
+			t.Fatalf("owned config rejected: %v", err)
+		}
+	}
+	foreign := []byte(strings.ReplaceAll(string(normalized), ":1234", ":4321"))
+	if err := atomicWrite(p, foreign); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := activeRuleFilterBaseline(p); err == nil {
+		t.Fatal("preflight accepted another tool's settings")
+	}
+	got, err := os.ReadFile(p)
+	if err != nil || string(got) != string(foreign) {
+		t.Fatal("preflight rewrote external configuration")
+	}
+	if _, err := os.Stat(journalPath()); err != nil {
+		t.Fatal("preflight removed the recovery record")
 	}
 }

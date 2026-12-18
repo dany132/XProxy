@@ -65,8 +65,8 @@ func mergeBackup(current, imported State) (State, int, error) {
 	for i := range imported.Rules {
 		r := &imported.Rules[i]
 		r.Path = portablePath(r.Path, false)
-		if !validExe(r.Path) || strings.EqualFold(r.Path, ownExe) {
-			return current, 0, fmt.Errorf("Файл содержит недопустимый путь к программе")
+		if err := validateProgramRuleExecutable(r.Path, ownExe); err != nil {
+			return current, 0, fmt.Errorf("Не удалось импортировать правила программ: %w", err)
 		}
 	}
 	subscriptionIDs := map[string]string{}

@@ -151,6 +151,7 @@ func updateAvailableSiteGroups() {
 		s = "Совпадений нет."
 	}
 	setText(siteCatalogStatus, s)
+	updateSiteCatalogPrepareUI()
 }
 
 func updateSiteChosenCount() {
@@ -320,7 +321,9 @@ func siteWnd(h, m, w, l uintptr) uintptr {
 		case idSaveSites:
 			saveSiteRulesFromWindow(h)
 		case idCancelSites:
-			call("DestroyWindow", h)
+			requestSiteEditorClose(h)
+		case idPrepareSiteCatalogs:
+			requestSiteCatalogPreparation(h)
 		case idAddSiteGroups:
 			addChosenSiteGroups()
 		case idRemoveSiteGroups:
@@ -331,8 +334,13 @@ func siteWnd(h, m, w, l uintptr) uintptr {
 			switchSiteCatalog(tabGeoIP)
 		}
 		return 0
+	case 0x113: // WM_TIMER
+		if w == siteCatalogPrepareTimer {
+			pollSiteCatalogPreparation(h)
+			return 0
+		}
 	case 0x10:
-		call("DestroyWindow", h)
+		requestSiteEditorClose(h)
 		return 0
 	case 2:
 		saveSiteEditorClientBounds(h)
@@ -340,6 +348,12 @@ func siteWnd(h, m, w, l uintptr) uintptr {
 		// Do not delete the font until child controls have been destroyed.
 		return 0
 	case 0x82: // WM_NCDESTROY
+		if p := siteCatalogPending; p != nil {
+			p.cancel()
+			call("KillTimer", h, siteCatalogPrepareTimer)
+			siteCatalogPending, busy = nil, false
+		}
+		siteCatalogPrepareButton = 0
 		if siteDialogFont != 0 {
 			gdi.NewProc("DeleteObject").Call(siteDialogFont)
 		}
@@ -400,6 +414,7 @@ func makeSiteRulesWindow() bool {
 	p.label(add, "XProxy временно включает прокси Windows и возвращает прежние параметры при отключении.", siteBase, siteMuted, p.smallFont, 22, 122, 714, 20)
 
 	p.label(add, "Каталог правил", siteCard, siteText, p.headingFont, 33, 164, 292, 24)
+	siteCatalogPrepareButton = p.button(add, "Загрузить каталоги", siteCard, 356, 158, 158, 29, idPrepareSiteCatalogs)
 	siteChosenCount = p.labelRight(add, "", siteCard, siteMuted, p.smallFont, 534, 169, 190, 18)
 	siteTabButtons[tabGeoSite] = p.button(add, "GeoSite", siteCard, 30, 190, 82, 33, idTabGeoSite)
 	siteTabButtons[tabGeoIP] = p.button(add, "GeoIP", siteCard, 116, 190, 71, 33, idTabGeoIP)

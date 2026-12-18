@@ -256,7 +256,7 @@ func renderModernPreview(t *testing.T, dir string, scale, w, h int) error {
 		{name: "Discord.exe", path: `C:\Программы\Discord\Discord.exe`},
 		{name: "Telegram.exe", path: `C:\Программы\Telegram\Telegram.exe`},
 	}
-	updateDashboardStatus("Подключено")
+	updateDashboardStatus(routeStatusConnected, true)
 	setMainButtonVisible(controls[idStart], false)
 	setMainButtonVisible(controls[idStop], true)
 

@@ -321,6 +321,28 @@ func validExe(s string) bool {
 	}
 	return true
 }
+
+// Keep these service and control-plane exclusions in sync with rule validation.
+// In ProxiFyre 2.10.1 a bare exclusion is a case-insensitive substring of
+// the executable's name (not its directory), and it takes priority over routes.
+var filterProcessExclusions = [...]string{"xray", "proxifyre", "proxifyreui", "xproxy", "svchost", "assistant"}
+
+func validateProgramRuleExecutable(path, ownExe string) error {
+	if absExe.MatchString(path) {
+		name := path[strings.LastIndex(path, `\`)+1:]
+		upper := strings.ToUpper(name)
+		for _, exclusion := range filterProcessExclusions {
+			if strings.Contains(upper, strings.ToUpper(exclusion)) {
+				return fmt.Errorf("Для %q не получится включить прокси: имя совпадает со служебным исключением фильтра. Выберите другой EXE или удалите это правило", name)
+			}
+		}
+	}
+	if !validExe(path) || strings.EqualFold(path, ownExe) {
+		return fmt.Errorf("Недопустимый путь к EXE. Выберите обычный локальный EXE-файл")
+	}
+	return nil
+}
+
 func configs(s State, ports map[string]int, ownExe string) (obj, obj, error) {
 	return configsWithActivity(s, ports, nil, ownExe)
 }
@@ -346,7 +368,7 @@ func configsWithActivity(s State, ports map[string]int, activity map[string]acti
 	}
 	dnsEnabled := s.DNS.Enabled && len(s.Rules) != 0
 	seen := map[string]bool{}
-	excludes := []string{"xray", "proxifyre", "proxifyreui", "xproxy", "svchost", "assistant"}
+	excludes := append([]string(nil), filterProcessExclusions[:]...)
 	pm := map[string]Profile{}
 	for _, p := range s.Profiles {
 		if p.ID == "" || pm[p.ID].ID != "" {
@@ -355,8 +377,8 @@ func configsWithActivity(s State, ports map[string]int, activity map[string]acti
 		pm[p.ID] = p
 	}
 	for _, r := range s.Rules {
-		if !validExe(r.Path) || strings.EqualFold(r.Path, ownExe) {
-			return nil, nil, fmt.Errorf("Недопустимый путь к EXE")
+		if err := validateProgramRuleExecutable(r.Path, ownExe); err != nil {
+			return nil, nil, err
 		}
 		k := strings.ToLower(r.Path)
 		if seen[k] {
@@ -368,10 +390,6 @@ func configsWithActivity(s State, ports map[string]int, activity map[string]acti
 		}
 		if ports[r.ProfileID] == 0 {
 			return nil, nil, fmt.Errorf("Нет локального порта")
-		}
-		base := strings.ToLower(r.Path[strings.LastIndex(r.Path, `\`)+1:])
-		if strings.Contains(base, "assistant") {
-			return nil, nil, fmt.Errorf("Ассистент защищён от перенаправления. Уберите его из списка программ")
 		}
 		for _, other := range s.Rules {
 			if other.Path != r.Path && strings.HasPrefix(strings.ToLower(other.Path), k) {

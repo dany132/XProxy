@@ -17,7 +17,7 @@ func TestDiagnosticReportContainsOnlyAllowlistedFields(t *testing.T) {
 	valid := diagEvent{now, now, diagXrayOutbound, diagTLS, diagTCP, incident, diagRouteUnknown, 2}
 	invalid := valid
 	invalid.Kind = 255
-	b, err := buildDiagZIP(diagReportInfo{now, "dev", "10.0.123", "amd64", "26.11.9", "2.10.1"}, []diagEvent{valid, invalid})
+	b, err := buildDiagZIP(diagReportInfo{Generated: now, XProxy: "dev", Windows: "10.0.123", Architecture: "amd64", BundledXray: "26.11.9", BundledProxiFyre: "2.10.1", InstalledProxiFyre: "2.11.0"}, []diagEvent{valid, invalid})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,6 +40,9 @@ func TestDiagnosticReportContainsOnlyAllowlistedFields(t *testing.T) {
 			t.Fatal(err)
 		}
 		s := string(data)
+		if !strings.Contains(s, "2.11.0") || !strings.Contains(s, "2.10.1") {
+			t.Fatalf("installed and reference versions must be separate in %s", file.Name)
+		}
 		for _, want := range []string{"Xray", "outbound_failed:tls_certificate_failed", "2026-12-17T17:00:00+05:00"} {
 			if !strings.Contains(s, want) {
 				t.Fatalf("%s missing from %s", want, file.Name)

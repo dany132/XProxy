@@ -20,6 +20,9 @@ func startConnectionsMode(s State, installed, existingOnly bool, before *browser
 	auto := s.Sites.Enabled && s.Sites.AutoBrowser
 	if auto {
 		if e := preflightBrowserProxy(); e != nil {
+			if len(s.Rules) > 0 {
+				e = fmt.Errorf("Подключение не началось: правила сайтов и программ не применены. %w", e)
+			}
 			return taskResult{err: e}
 		}
 	}
@@ -29,6 +32,7 @@ func startConnectionsMode(s State, installed, existingOnly bool, before *browser
 	}
 	if e := activateBrowserProxyExpected(result.run, before); e != nil {
 		if restore := recoverSession(); restore != nil {
+			result.run.updateResumeFailed = true
 			result.err = fmt.Errorf("%v; не удалось полностью восстановить прежние настройки: %w", e, restore)
 			return result
 		}

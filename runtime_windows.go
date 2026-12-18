@@ -286,9 +286,24 @@ func matchesSessionConfig(path string, current []byte, expectedHash string) bool
 }
 
 func recoverSession() error {
-	if e := restoreBrowserProxy(); e != nil {
-		return e
+	return recoverSessionParts(restoreBrowserProxy, restoreFilterSession)
+}
+
+func recoverSessionParts(browser, filter func() error) error {
+	// Each restores only the system settings that this session owns.
+	// An independent failure must not prevent the other recovery attempt.
+	browserErr := browser()
+	filterErr := filter()
+	if browserErr != nil && filterErr != nil {
+		return fmt.Errorf("прокси Windows: %w; ProxiFyre: %w", browserErr, filterErr)
 	}
+	if browserErr != nil {
+		return browserErr
+	}
+	return filterErr
+}
+
+func restoreFilterSession() error {
 	b, e := os.ReadFile(journalPath())
 	if os.IsNotExist(e) {
 		return nil
@@ -720,7 +735,7 @@ func webDelay(p int, scheme string) (string, string, error) {
 		u, _ := url.Parse(fmt.Sprintf("socks5h://127.0.0.1:%d", p))
 		t := &http.Transport{Proxy: http.ProxyURL(u), DisableKeepAlives: true, TLSHandshakeTimeout: 5 * time.Second}
 		c := &http.Client{Transport: t, Timeout: 7 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-		n, ok := pingResponse(c, scheme+"://www.gstatic.com/generate_204")
+		n, ok := pingResponse(c, scheme+"://"+serverProbeHostPath)
 		if ok {
 			ms = append(ms, n)
 		}
@@ -825,13 +840,20 @@ func tcpDelay(p Profile) (string, string, error) {
 }
 
 func ensureXray() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	return ensureXrayContext(ctx)
+}
+
+func ensureXrayContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if _, err := os.Stat(coreExe()); err == nil {
 		return nil
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
 	b, e := dependencyPayload(ctx, dependencies.core, xrayArchive)
 	if e != nil {
 		return e
@@ -847,6 +869,9 @@ func ensureXray() error {
 	defer os.RemoveAll(root)
 	found := false
 	for _, f := range z.File {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		n := filepath.Base(f.Name)
 		if n != "xray.exe" && n != "geoip.dat" && n != "geosite.dat" && n != "LICENSE" && n != "README.md" {
 			continue
@@ -872,6 +897,9 @@ func ensureXray() error {
 	}
 	if !found {
 		return fmt.Errorf("В архиве отсутствует xray.exe")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if e = os.Rename(root, filepath.Dir(coreExe())); e != nil {
 		return fmt.Errorf("Не удалось переместить ядро в каталог core: %w", e)

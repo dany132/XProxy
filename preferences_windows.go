@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"unsafe"
 )
 
@@ -22,12 +21,14 @@ const (
 type preferences struct {
 	StartInTray bool
 	AutoConnect bool
+	CheckRoute  bool
 }
 
 var prefs = preferences{StartInTray: true, AutoConnect: true}
 
 const idAutoConnect = 225
 const idDNSSettings = 226
+const idCheckRoute = 363
 
 var startupOn, startupStatusKnown bool
 var startupStatusResults = make(chan bool, 1)
@@ -40,17 +41,6 @@ func queryStartupStatus() {
 		call("PostMessageW", win, wmStartupState, 0, 0)
 	}
 }
-
-const startupTaskPrelude = `
-$ErrorActionPreference = 'Stop'
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$taskName = 'XProxy Logon ' + $identity.User.Value
-$exe = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxy\startup\XProxy.exe'
-$task = Get-ScheduledTask -TaskPath '\' -TaskName $taskName -ErrorAction SilentlyContinue
-if ($task -and ($task.Actions.Count -ne 1 -or $task.Actions[0].Execute -ne $exe -or $task.Actions[0].Arguments -cne '--startup')) {
-    throw 'The existing scheduled task does not belong to XProxy.'
-}
-`
 
 func preferencesPath() string { return filepath.Join(localDir(), "preferences.json") }
 
@@ -68,81 +58,6 @@ func readPreferences() error {
 	}
 	prefs = next
 	return nil
-}
-
-func startupEnabled() (bool, error) {
-	b, err := ps(startupTaskPrelude + `
-if($task -and $task.State -ne 'Disabled'){ 'on' } else { 'off' }
-`)
-	if err != nil {
-		return false, fmt.Errorf("Не удалось прочитать автозапуск XProxy: %w", err)
-	}
-	return strings.TrimSpace(string(b)) == "on", nil
-}
-
-func copyStartupExecutable() error {
-	target := filepath.Join(protectedDir(), "startup", "XProxy.exe")
-	if strings.EqualFold(ownExe, target) {
-		return nil
-	}
-	source := ownExe
-	// A portable build must not overwrite the scheduled startup copy with
-	// itself once an installed signed build exists.
-	if base, err := appUpdateBasePath(); err == nil {
-		installed := filepath.Join(base, appUpdateInstalledName)
-		if _, err := os.Lstat(installed); err == nil {
-			if err := appUpdateProtectedDir(base, false); err != nil {
-				return err
-			}
-			if err := appUpdatePathCheck(installed, false); err != nil {
-				return err
-			}
-			source = installed
-		} else if !os.IsNotExist(err) {
-			return err
-		}
-	}
-	b, err := os.ReadFile(source)
-	if err != nil {
-		return err
-	}
-	return atomicWrite(target, b)
-}
-func refreshStartupCopy() error {
-	target := filepath.Join(protectedDir(), "startup", "XProxy.exe")
-	if strings.EqualFold(ownExe, target) {
-		return nil
-	}
-	if _, err := os.Stat(target); os.IsNotExist(err) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	on, err := startupEnabled()
-	if err != nil || !on {
-		return err
-	}
-	return copyStartupExecutable()
-}
-
-func setStartup(enable bool) error {
-	if !enable {
-		_, err := ps(startupTaskPrelude + `
-if($task){ Unregister-ScheduledTask -TaskPath '\' -TaskName $taskName -Confirm:$false }
-`)
-		return err
-	}
-	if err := copyStartupExecutable(); err != nil {
-		return err
-	}
-	_, err := ps(startupTaskPrelude + `
-$action = New-ScheduledTaskAction -Execute $exe -Argument '--startup'
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
-$principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Highest
-$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-Register-ScheduledTask -TaskPath '\' -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Starts XProxy at Windows sign-in.' -Force | Out-Null
-`)
-	return err
 }
 
 type menuItem struct {
@@ -259,7 +174,11 @@ func settingsMenu() {
 	if locked || busy {
 		dns.flags |= 3
 	}
-	items := []menuItem{auto, minimized, checked(idAutoConnect, "Подключаться при автозапуске", prefs.AutoConnect), dns, importer, exporter, item(idCheckComponents, "Проверить компоненты"), item(idComponentUpdates, componentUpdateMenuLabel()), appUpdateMenuItem(), item(idDiagnostics, "Диагностика…"), item(idHelp, "Справка")}
+	route := checked(idCheckRoute, "Проверять маршрут в фоне…", prefs.CheckRoute)
+	if locked || busy {
+		route.flags |= 3
+	}
+	items := []menuItem{auto, minimized, checked(idAutoConnect, "Подключаться при автозапуске", prefs.AutoConnect), route, dns, importer, exporter, item(idCheckComponents, "Проверить компоненты"), item(idComponentUpdates, componentUpdateMenuLabel()), appUpdateMenuItem(), item(idDiagnostics, "Диагностика…"), item(idHelp, "Справка")}
 	if _, _, ok := selectedCoreUpdate(); ok {
 		items = append(items, item(idRevertComponentCore, "Вернуть встроенный Xray…"))
 	}
@@ -305,6 +224,8 @@ func settingsMenu() {
 		}
 		prefs = next
 		log("Режим запуска сохранён")
+	case idCheckRoute:
+		toggleRouteProbe()
 	case idDNSSettings:
 		openEditor(true)
 	case idSiteRules:

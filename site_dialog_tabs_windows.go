@@ -92,14 +92,18 @@ func siteTabIsActive(id uint32) bool {
 		(id == idTabGeoIP && activeSiteCatalog == tabGeoIP)
 }
 
-func switchSiteCatalog(tab siteCatalogKind) {
-	if tab == activeSiteCatalog || siteWindow == 0 {
-		return
-	}
+func rememberSiteCatalogView() {
 	view := &siteCatalogViews[activeSiteCatalog]
 	view.query = textOf(siteSearch)
 	view.availableTop = send(siteAvailable, 0x18e, 0, 0) // LB_GETTOPINDEX
 	view.chosenTop = send(siteSelected, 0x18e, 0, 0)
+}
+
+func switchSiteCatalog(tab siteCatalogKind) {
+	if tab == activeSiteCatalog || siteWindow == 0 {
+		return
+	}
+	rememberSiteCatalogView()
 	activeSiteCatalog = tab
 	showSiteCatalogTab()
 }

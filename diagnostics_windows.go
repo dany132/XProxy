@@ -106,6 +106,26 @@ func diagMessage(h uintptr, s string, flag uintptr) {
 	call("MessageBoxW", h, uintptr(unsafe.Pointer(utf(s))), uintptr(unsafe.Pointer(utf("Диагностика XProxy"))), flag)
 }
 
+func diagInstalledFilterVersion() string {
+	const unknownVersion = "не определена"
+	s, found, err := inspectService(svcName)
+	if err != nil || !found {
+		return unknownVersion
+	}
+	cfg, err := serviceConfig(s)
+	if err != nil {
+		return unknownVersion
+	}
+	exe := filepath.Join(filepath.Dir(cfg), "ProxiFyre.exe")
+	if !nonReparse(exe, false) {
+		return unknownVersion
+	}
+	if v := readComponentFileVersion(exe); v != "" {
+		return v
+	}
+	return unknownVersion
+}
+
 func saveDiagnosticReport(h uintptr) {
 	f := make([]uint16, 32768)
 	proposal, _ := syscall.UTF16FromString("XProxy-diagnostics-" + time.Now().Format("2006-01-02") + ".zip")
@@ -122,7 +142,10 @@ func saveDiagnosticReport(h uintptr) {
 	if active != nil && active.cmd != nil && strings.EqualFold(active.cmd.Path, coreExe()) {
 		version = embeddedXrayVersion
 	}
-	info := diagReportInfo{time.Now(), appVersion, diagWindowsVersion(), runtime.GOARCH, version, embeddedFilterVersion}
+	info := diagReportInfo{
+		Generated: time.Now(), XProxy: appVersion, Windows: diagWindowsVersion(), Architecture: runtime.GOARCH,
+		BundledXray: version, BundledProxiFyre: embeddedFilterVersion, InstalledProxiFyre: diagInstalledFilterVersion(),
+	}
 	b, err := buildDiagZIP(info, diagCurrent)
 	if err == nil {
 		err = atomicWrite(syscall.UTF16ToString(f), b)

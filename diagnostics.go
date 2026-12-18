@@ -258,17 +258,21 @@ func reportDiag(e diagEvent) (diagReportEvent, bool) {
 }
 
 type diagReportInfo struct {
-	Generated        time.Time `json:"generated"`
-	XProxy           string    `json:"xproxy"`
-	Windows          string    `json:"windows"`
-	Architecture     string    `json:"architecture"`
-	BundledXray      string    `json:"bundled_xray"`
-	BundledProxiFyre string    `json:"bundled_proxifyre"`
+	Generated          time.Time `json:"generated"`
+	XProxy             string    `json:"xproxy"`
+	Windows            string    `json:"windows"`
+	Architecture       string    `json:"architecture"`
+	BundledXray        string    `json:"bundled_xray"`
+	BundledProxiFyre   string    `json:"bundled_proxifyre"`
+	InstalledProxiFyre string    `json:"installed_proxifyre,omitempty"`
 }
 
 func writeDiagZIP(w io.Writer, info diagReportInfo, events []diagEvent) error {
 	z := zip.NewWriter(w)
 	summary := fmt.Sprintf("Диагностика XProxy %s\nСоздано: %s\nWindows: %s (%s)\nВерсии в комплекте: Xray %s; ProxiFyre %s.\n\nЖурнал содержит только диагностические категории, без адресов, имён программ, путей и учётных данных.\nОшибки исходящего соединения относятся к отдельным запросам или проверкам Xray и не означают, что весь сеанс прервался.\n\n", info.XProxy, info.Generated.Format(time.RFC3339), info.Windows, info.Architecture, info.BundledXray, info.BundledProxiFyre)
+	if info.InstalledProxiFyre != "" {
+		summary += fmt.Sprintf("Установленная служба ProxiFyre: %s.\n\n", info.InstalledProxiFyre)
+	}
 	rows := make([]diagReportEvent, 0, len(events))
 	var lines strings.Builder
 	for _, e := range events {

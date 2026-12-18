@@ -7,6 +7,7 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -79,5 +80,33 @@ func TestEmbeddedXrayProfiles(t *testing.T) {
 	version, err := cmd.Output()
 	if err != nil || !strings.Contains(string(version), "26.11.9") {
 		t.Fatalf("unexpected embedded core: %s (%v)", version, err)
+	}
+}
+
+func TestRecoverSessionAttemptsBothIndependentOwners(t *testing.T) {
+	browserErr := errors.New("browser baseline changed")
+	filterErr := errors.New("filter baseline changed")
+	for _, tc := range []struct{ first, second error }{
+		{nil, nil}, {browserErr, nil}, {nil, filterErr}, {browserErr, filterErr},
+	} {
+		calls := 0
+		got := recoverSessionParts(func() error {
+			calls++
+			if calls != 1 {
+				t.Error("browser recovery order")
+			}
+			return tc.first
+		},
+			func() error {
+				calls++
+				if calls != 2 {
+					t.Error("filter recovery must follow browser recovery")
+				}
+				return tc.second
+			})
+		if calls != 2 || (got == nil) != (tc.first == nil && tc.second == nil) ||
+			(tc.first != nil && !errors.Is(got, tc.first)) || (tc.second != nil && !errors.Is(got, tc.second)) {
+			t.Fatalf("calls=%d, want both errors %v and %v, got %v", calls, tc.first, tc.second, got)
+		}
 	}
 }

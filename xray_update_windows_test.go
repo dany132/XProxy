@@ -14,7 +14,18 @@ import (
 
 func TestVerifiedCoreArchiveAndGeodata(t *testing.T) {
 	dir := t.TempDir()
-	if e := unpackVerifiedXray(xrayArchive, dir); e != nil {
+	archive := xrayArchive
+	if path := os.Getenv("XPROXY_TEST_PINNED_XRAY_ZIP"); path != "" {
+		var err error
+		archive, err = os.ReadFile(path)
+		if err != nil || hash(archive) != dependencies.core.sha256 {
+			t.Fatalf("fixture is not the pinned Xray ZIP: %v", err)
+		}
+	}
+	if len(archive) == 0 {
+		t.Skip("verified Xray ZIP fixture not supplied")
+	}
+	if e := unpackVerifiedXray(archive, dir); e != nil {
 		t.Fatal(e)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

@@ -130,3 +130,12 @@ row_selection_windows.go
 row_selection_windows_test.go
 journal_surface_windows.go
 journal_surface_windows_test.go
+
+route_health_windows.go
+route_health_windows_test.go
+site_catalog_prepare_windows.go
+site_catalog_prepare_windows_test.go
+startup_windows.go
+startup_windows_test.go
+program_path_watch_windows.go
+program_path_watch_windows_test.go

@@ -176,3 +176,38 @@ func TestGlobalServerAndSelectedExecutablesOnly(t *testing.T) {
 		t.Fatal("assistant was allowed as a proxy target")
 	}
 }
+
+func TestRejectFilterExclusionCollisions(t *testing.T) {
+	profile, _ := parseProfile("socks5://example.org:1080")
+	ports := map[string]int{profile.ID: 10801}
+	s := State{Profiles: []Profile{profile}}
+	names := []string{"xray", "proxifyre", "proxifyreui", "xproxy", "svchost", "assistant"}
+	for _, token := range names {
+		t.Run(token, func(t *testing.T) {
+			name := "Example-" + strings.ToUpper(token) + "-Client.exe"
+			s.Rules = []Rule{{`C:\Apps\` + name, profile.ID}}
+			x, f, err := configs(s, ports, "")
+			if err == nil || x != nil || f != nil || !strings.Contains(err.Error(), name) ||
+				!strings.Contains(err.Error(), "служебным исключением") {
+				t.Fatalf("expected a descriptive error and no configuration, got %v", err)
+			}
+		})
+	}
+	s.Rules = []Rule{{`C:\Apps\Assistant Toolkit\Editor.exe`, profile.ID}}
+	_, f, err := configs(s, ports, "")
+	if err != nil {
+		t.Fatalf("a directory name should not count as a process name: %v", err)
+	}
+	exclusions := f["excludes"].([]string)
+	if len(exclusions) != len(names)+1 {
+		t.Fatal("filter exclusions unexpectedly changed")
+	}
+	for i, name := range names {
+		if exclusions[i] != name {
+			t.Fatalf("lost service/control-plane exclusion %q", name)
+		}
+	}
+	if exclusions[len(names)] != s.Rules[0].Path+"?*" {
+		t.Fatal("path matching guard unexpectedly changed")
+	}
+}
