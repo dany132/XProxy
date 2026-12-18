@@ -2,7 +2,10 @@
 
 package main
 
-import "unsafe"
+import (
+	"syscall"
+	"unsafe"
+)
 
 const (
 	siteBase = iota
@@ -140,6 +143,41 @@ func (p *siteDialogPaint) tint(m int, dc, control uintptr) uintptr {
 	return p.brushes[l.layer]
 }
 
+func isSiteCatalogList(id uint32) bool {
+	return id == idSiteAvailableList || id == idSiteSelectedList
+}
+
+func siteCatalogRowLabel(list uintptr, item uint32) string {
+	n := int(int32(send(list, 0x18a, uintptr(item), 0))) // LB_GETTEXTLEN
+	if n <= 0 {
+		return ""
+	}
+	text := make([]uint16, n+1)
+	if int32(send(list, 0x189, uintptr(item), uintptr(unsafe.Pointer(&text[0])))) < 0 { // LB_GETTEXT
+		return ""
+	}
+	return syscall.UTF16ToString(text)
+}
+
+func (p *siteDialogPaint) drawCatalogRow(d *drawItem) {
+	outlineFill(d.dc, d.rect, listRowFill(d.item, d.state, false))
+	if d.item == ^uint32(0) {
+		return
+	}
+	r := d.rect
+	r.left += int32(p.px(5))
+	r.right -= int32(p.px(5))
+	selectFont := gdi.NewProc("SelectObject")
+	old, _, _ := selectFont.Call(d.dc, p.bodyFont)
+	defer selectFont.Call(d.dc, old)
+	gdi.NewProc("SetBkMode").Call(d.dc, 1)
+	color := uintptr(siteGraphiteText)
+	if d.state&dDisabled != 0 {
+		color = siteGraphiteMuted
+	}
+	drawServerCell(d.dc, siteCatalogRowLabel(d.window, d.item), r, color, 0x8824)
+}
+
 func (p *siteDialogPaint) draw(d *drawItem) {
 	if p == nil {
 		drawAction(d)
@@ -149,7 +187,7 @@ func (p *siteDialogPaint) draw(d *drawItem) {
 		base := p.background(p.buttons[d.window])
 		tab := d.id == idTabGeoSite || d.id == idTabGeoIP
 		selected := tab && siteTabIsActive(d.id)
-		focused := d.state&dFocus != 0 && d.state&dNoFocus == 0
+		focused := listShowsCaret(d.state)
 		fill, border, fg := uintptr(siteGraphiteControl), uintptr(siteGraphiteBorder), uintptr(siteGraphiteText)
 		if tab {
 			fill, border, fg = base, base, siteGraphiteMuted
@@ -182,7 +220,9 @@ func (p *siteDialogPaint) draw(d *drawItem) {
 		if r.right <= r.left || r.bottom <= r.top {
 			return
 		}
-		if focused {
+		if focused && tab {
+			fill, border = listSelectionFill, listSelectionFill
+		} else if focused {
 			border = siteGraphiteAccent
 		}
 		if !tab || fill != base || focused {

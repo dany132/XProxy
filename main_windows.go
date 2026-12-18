@@ -240,7 +240,7 @@ func drawAction(d *drawItem) {
 		}
 		buttonFrame(d, colors, s)
 		if d.id == idSettings && d.window == controls[idSettings] && d.window != 0 {
-			drawGraphiteSettingsIcon(d.dc, (d.rect.left+d.rect.right)/2, (d.rect.top+d.rect.bottom)/2, colors.text)
+			drawDashboardSettingsGear(d.dc, (d.rect.left+d.rect.right)/2, (d.rect.top+d.rect.bottom)/2, colors.text, colors.fill)
 			return
 		}
 		gdi.NewProc("SetTextColor").Call(d.dc, colors.text)
@@ -1109,6 +1109,7 @@ func main() {
 	applyDarkTitle(win)
 	send(win, 0x80, 1, appIcon)
 	send(win, 0x80, 0, smallAppIcon)
+	hideDashboardCaptionIcon(win)
 	makeUI()
 	placementReady = true
 	firstMainShow = true

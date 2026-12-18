@@ -166,13 +166,11 @@ func renderSiteDialog(t *testing.T, w uintptr, path string) {
 				if line.bottom > area.bottom {
 					break
 				}
-				n := int(int32(send(child, 0x18a, uintptr(idx), 0)))
-				if n < 1 || n > 500 {
-					continue
+				d := drawItem{id: uint32(call("GetDlgCtrlID", child)), item: uint32(idx), window: child, dc: s.dc, rect: line}
+				if send(child, 0x187, uintptr(idx), 0) > 0 { // LB_GETSEL
+					d.state = dPressed
 				}
-				buf := make([]uint16, n+1)
-				send(child, 0x189, uintptr(idx), uintptr(unsafe.Pointer(&buf[0])))
-				paint(syscall.UTF16ToString(buf), line, 0x8824)
+				p.drawCatalogRow(&d)
 			}
 		case "EDIT":
 			v := textOf(child)

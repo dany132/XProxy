@@ -252,7 +252,7 @@ func (v *journalTableView) render(h uintptr) {
 	defer func() {
 		restoreJournalResize(saved)
 		send(h, 0xb, 1, 0)
-		call("InvalidateRect", h, 0, 0)
+		invalidateJournalBackground(h)
 	}()
 	withJournalDC(h, func(dc uintptr) {
 		var rows strings.Builder
@@ -316,7 +316,7 @@ func (v *journalTableView) append(h uintptr, raw string, failed bool) bool {
 			send(h, 0xb1, uintptr(start), uintptr(end))
 			restoreJournalResize(current)
 			send(h, 0xb, 1, 0)
-			call("InvalidateRect", h, 0, 0)
+			invalidateJournalBackground(h)
 		}()
 	}
 	withJournalDC(h, func(dc uintptr) {

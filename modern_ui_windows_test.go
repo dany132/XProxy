@@ -350,3 +350,50 @@ func TestServerCheckMenuOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestDashboardBrandAssets(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	oldScale, oldConnected := mainUIScale, dashboardConnected
+	defer func() { mainUIScale, dashboardConnected = oldScale, oldConnected }()
+	for _, scale := range []int{1000, 1250, 1500, 2000} {
+		mainUIScale = scale
+		s := makeTestSurface(t, 200, 200)
+		bg := uintptr(0x282625)
+		outlineFill(s.dc, windowRect{0, 0, 200, 200}, bg)
+		pixel := func(x, y int) uintptr {
+			c, _, _ := gdi.NewProc("GetPixel").Call(s.dc, uintptr(x), uintptr(y))
+			return c
+		}
+		drawDashboardSettingsGear(s.dc, 100, 100, 0xcccaca, bg)
+		if pixel(100, 100) != bg || pixel(100, 100-scaleMain(6)) == bg {
+			t.Errorf("scale %d: generated gear does not show both a tooth and a transparent centre", scale)
+		}
+		hero := windowRect{0, 0, 180, 180}
+		dashboardConnected = false
+		drawDashboardBrand(s.dc, hero)
+		dashboardConnected = true
+		drawDashboardBrand(s.dc, hero)
+		found := false
+		for y := scaleMain(25); y < scaleMain(25+34) && !found; y++ {
+			for x := scaleMain(15); x < scaleMain(15+34); x++ {
+				if pixel(x, y) != bg {
+					found = true
+					break
+				}
+			}
+		}
+		if !found {
+			t.Errorf("scale %d: actual brand icon missing from connected card", scale)
+		}
+		s.close()
+	}
+	h := call("CreateWindowExW", 0, uintptr(unsafe.Pointer(utf("STATIC"))), uintptr(unsafe.Pointer(utf("XProxy"))), mainWindowStyle, 0, 0, 300, 200, 0, 0, moduleHandle(), 0)
+	if h == 0 {
+		t.Fatal("cannot create caption test window")
+	}
+	defer call("DestroyWindow", h)
+	if !hideDashboardCaptionIcon(h) {
+		t.Fatal("Windows did not accept caption-only icon suppression")
+	}
+}

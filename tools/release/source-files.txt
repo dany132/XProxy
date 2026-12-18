@@ -125,3 +125,8 @@ tools/release/publish_test.go
 tools/release/publish.go
 tools/release/publisher_cred_other.go
 tools/release/publisher_cred_windows.go
+dashboard_brand_windows.go
+row_selection_windows.go
+row_selection_windows_test.go
+journal_surface_windows.go
+journal_surface_windows_test.go

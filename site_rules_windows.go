@@ -22,7 +22,10 @@ const (
 	idSiteAvailableList = 305
 	idSiteSelectedList  = 306
 )
-const siteListStyle = 0x210901 // scrolling list with extended selection and no clipped last line
+
+// Extended selection and native list strings preserve keyboard navigation,
+// accessibility and the existing Add/Remove behavior.
+const siteListStyle = 0x210951 // LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, with existing list flags
 
 var siteWindow, siteOn, siteSearch, siteAvailable, siteSelected, siteDomains, siteCatalogStatus, siteChosenCount uintptr
 var siteAddGroupButton, siteRemoveGroupButton, siteDialogFont, siteFooterNote uintptr
@@ -290,8 +293,19 @@ func siteWnd(h, m, w, l uintptr) uintptr {
 		}
 	case 0x133, 0x134, 0x135, 0x138:
 		return siteDialogSurface.tint(int(m), w, l)
-	case 0x2b:
-		siteDialogSurface.draw((*drawItem)(unsafe.Pointer(l)))
+	case 0x2c: // WM_MEASUREITEM: fixed-height catalog listbox.
+		m := (*measureItem)(unsafe.Pointer(l))
+		if p := siteDialogSurface; p != nil && m.controlType == 2 && isSiteCatalogList(m.controlID) {
+			m.height = uint32(max(1, p.px(22)))
+			return 1
+		}
+	case 0x2b: // WM_DRAWITEM
+		d := (*drawItem)(unsafe.Pointer(l))
+		if p := siteDialogSurface; p != nil && isSiteCatalogList(d.id) {
+			drawButtonBuffered(d, p.drawCatalogRow)
+		} else {
+			siteDialogSurface.draw(d)
+		}
 		return 1
 	case 0x111:
 		id, note := int(w&0xffff), (w>>16)&0xffff

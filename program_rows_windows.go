@@ -39,14 +39,7 @@ func programRowText(rule Rule, exists bool) (string, string) {
 }
 
 func drawProgramRow(d *drawItem) {
-	fill := uintptr(dashboardListColor)
-	if d.item%2 == 1 {
-		fill = dashboardAltColor
-	}
-	if d.state&1 != 0 {
-		fill = focusRowColor
-	}
-	outlineFill(d.dc, d.rect, fill)
+	outlineFill(d.dc, d.rect, listRowFill(d.item, d.state, false))
 	if int(d.item) >= len(displayedPrograms) {
 		return
 	}
@@ -68,9 +61,6 @@ func drawProgramRow(d *drawItem) {
 	col.right = d.rect.right - int32(scaleMain(10))
 	gdi.NewProc("SetTextColor").Call(d.dc, secondaryText)
 	call("DrawTextW", d.dc, uintptr(unsafe.Pointer(utf(row.path))), ^uintptr(0), uintptr(unsafe.Pointer(&col)), 0x4824)
-	if d.state&0x10 != 0 {
-		call("DrawFocusRect", d.dc, uintptr(unsafe.Pointer(&d.rect)))
-	}
 }
 
 // Clipboard data is assigned only in response to the explicit "Copy path" action.
@@ -107,14 +97,7 @@ func copyProgramPath(path string) error {
 }
 
 func drawDashboardSiteRow(d *drawItem) {
-	fill := uintptr(dashboardListColor)
-	if d.item%2 == 1 {
-		fill = dashboardAltColor
-	}
-	if d.state&dPressed != 0 {
-		fill = focusRowColor
-	}
-	outlineFill(d.dc, d.rect, fill)
+	outlineFill(d.dc, d.rect, listRowFill(d.item, d.state, false))
 	if int(d.item) >= len(dashboardSiteRows) {
 		return
 	}
@@ -134,8 +117,5 @@ func drawDashboardSiteRow(d *drawItem) {
 	} else {
 		drawServerCell(d.dc, row[0], left, secondaryText, 0x8824)
 		drawServerCell(d.dc, row[1], right, textColorLight, 0x8824)
-	}
-	if d.state&dFocus != 0 && d.state&dNoFocus == 0 {
-		call("DrawFocusRect", d.dc, uintptr(unsafe.Pointer(&d.rect)))
 	}
 }

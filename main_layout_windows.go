@@ -203,6 +203,8 @@ func applyMainMinimum(h, l uintptr) {
 }
 
 func showRememberedMainWindow(h uintptr) {
+	// Not all ShowWindow modes notify children with WM_SHOWWINDOW.
+	defer func() { restoreJournalBackground(controls[idLog]) }()
 	if firstMainShow {
 		firstMainShow = false
 		if mainPlacement.Maximized {

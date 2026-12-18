@@ -139,23 +139,15 @@ func invalidateServerTableHeader() {
 func drawServerRow(d *drawItem) {
 	restore := clipServerDraw(d.dc, d.rect)
 	defer restore()
-	color := uintptr(dashboardListColor)
-	switch {
-	case int(d.item) < len(state.Profiles) && state.Profiles[d.item].ID == globalServer(state):
-		color = activeRowColor
-	case d.state&dPressed != 0:
-		color = focusRowColor
-	case d.item%2 == 1:
-		color = dashboardAltColor
-	}
+	active := int(d.item) < len(state.Profiles) && state.Profiles[d.item].ID == globalServer(state)
 	// Always repaint the background, including empty/short metric cells.
-	outlineFill(d.dc, d.rect, color)
+	outlineFill(d.dc, d.rect, listRowFill(d.item, d.state, active))
 	if int(d.item) >= len(state.Profiles) {
 		return
 	}
 	p := state.Profiles[d.item]
 	sc := func(v int) int32 { return int32(scaleMain(v)) }
-	if color == activeRowColor {
+	if active {
 		bar := d.rect
 		bar.right = bar.left + max(2, sc(3))
 		outlineFill(d.dc, bar, focusColor)
@@ -172,7 +164,7 @@ func drawServerRow(d *drawItem) {
 	endpoint.bottom -= sc(4)
 	const singleLine = 0x8824 // same ellipsis rules as the old row
 	ink := uintptr(textColorLight)
-	if color == activeRowColor {
+	if active {
 		ink = graphiteAccent
 	}
 	drawServerCell(d.dc, p.Name, label, ink, singleLine)
@@ -181,13 +173,5 @@ func drawServerRow(d *drawItem) {
 	for i, v := range metrics[p.ID] {
 		txt, color := serverMetricText(v)
 		drawServerCell(d.dc, txt, cells[i+1], color, singleLine|1)
-	}
-	if d.state&dFocus != 0 && d.state&dNoFocus == 0 {
-		r := d.rect
-		r.left += sc(5)
-		r.top++
-		r.right--
-		r.bottom--
-		call("DrawFocusRect", d.dc, uintptr(unsafe.Pointer(&r)))
 	}
 }

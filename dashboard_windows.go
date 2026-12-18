@@ -145,6 +145,7 @@ func drawDashboard(dc uintptr, client windowRect) {
 	hero := rect(dashboardLeftEdge, dashboardHeroY, dashboardEndX, 102)
 	hero.right += dx
 	round(hero, panelColor, outlineColor)
+	drawDashboardBrand(dc, hero)
 	line := func(x, y, x2, y2 int32) {
 		outlineFill(dc, windowRect{left: x, top: y, right: x2, bottom: y2}, outlineColor)
 	}
@@ -370,6 +371,11 @@ func updateSiteCard() {
 func updateDashboardStatus(s string) {
 	title, detail := "Отключено", ""
 	connected := s == "Подключено"
+	if connected != dashboardConnected {
+		dashboardConnected = connected
+		r := windowRect{left: int32(scaleMain(36)), top: int32(scaleMain(39)), right: int32(scaleMain(76)), bottom: int32(scaleMain(78))}
+		call("InvalidateRect", win, uintptr(unsafe.Pointer(&r)), 0)
+	}
 	switch {
 	case connected:
 		title, detail = s, "Маршрутизация активна"

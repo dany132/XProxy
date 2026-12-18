@@ -60,10 +60,11 @@ func createJournal() {
 	journalLineMetric.hwnd, journalLineMetric.font, journalLineMetric.height = 0, 0, 0
 	h := ctrl(class, "", 0x00200000|0x0004|0x0800|0x0040|0x00010000, 0, journalViewportX, journalViewportY, journalViewportW, journalViewportH, idLog)
 	journalTable = journalTableView{h: h}
+	installJournalSurface(h)
 	if hasRichJournal {
-		send(h, 0x443, 0, journalBackground) // EM_SETBKGNDCOLOR
-		send(h, 0x435, 0, 100000)            // EM_EXLIMITTEXT
+		send(h, 0x435, 0, 100000) // EM_EXLIMITTEXT
 	}
+	restoreJournalBackground(h)
 	resizeJournalInset()
 }
 
@@ -191,7 +192,7 @@ func journalLine(s string, failed bool) {
 				send(h, 0xb6, 0, firstLine-current)
 			}
 			send(h, 0xb, 1, 0)
-			call("InvalidateRect", h, 0, 1)
+			invalidateJournalBackground(h)
 		}()
 	}
 	n := call("GetWindowTextLengthW", h)
