@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 const fakeStartupUserSID = "S-1-5-21-120-340-560-1001"
@@ -160,5 +161,80 @@ func TestStartupMovedAndUnreadableEXEHint(t *testing.T) {
 		if len(b) != 0 || err == nil || !strings.Contains(err.Error(), tt.hint) || strings.Contains(err.Error(), dir) {
 			t.Fatalf("unexpected read diagnosis: %v", err)
 		}
+	}
+}
+
+func TestRefreshConfirmedStartupCopyUsesOneFreshStatus(t *testing.T) {
+	failure := errors.New("test error")
+	for _, tc := range []struct {
+		name      string
+		on        bool
+		readErr   error
+		copyErr   error
+		wantKnown bool
+		wantCopy  int
+		wantErr   error
+	}{
+		{name: "disabled", wantKnown: true},
+		{name: "enabled", on: true, wantKnown: true, wantCopy: 1},
+		{name: "failed scheduler read", on: true, readErr: failure, wantErr: failure},
+		{name: "failed copy", on: true, copyErr: failure, wantKnown: true, wantCopy: 1, wantErr: failure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			readCalls, copyCalls := 0, 0
+			r := refreshConfirmedStartupCopy(
+				func() (bool, error) { readCalls++; return tc.on, tc.readErr },
+				func() error { copyCalls++; return tc.copyErr },
+			)
+			if readCalls != 1 || copyCalls != tc.wantCopy || r.known != tc.wantKnown ||
+				(r.known && r.enabled != tc.on) || !errors.Is(r.err, tc.wantErr) {
+				t.Fatalf("read count=%d, copy count=%d, status=%+v", readCalls, copyCalls, r)
+			}
+		})
+	}
+}
+
+func TestUpdateStartupCopyTaskIsNonblockingAndSerialized(t *testing.T) {
+	var update updateStartupCopyTask
+	release := make(chan struct{})
+	notified := make(chan struct{})
+	released := false
+	defer func() {
+		if !released {
+			close(release)
+		}
+	}()
+	if !update.start(
+		func() startupCopyResult {
+			<-release
+			return startupCopyResult{enabled: true, known: true}
+		},
+		func() { close(notified) },
+	) || !update.pending() {
+		t.Fatal("startup copy not registered before asynchronous work")
+	}
+	if _, ok := update.take(); ok {
+		t.Fatal("operation should not complete while the worker is blocked")
+	}
+	if update.start(func() startupCopyResult { return startupCopyResult{} }, func() {}) {
+		t.Fatal("another operation was allowed to race the copy")
+	}
+	close(release)
+	released = true
+	select {
+	case <-notified:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not notify after completing")
+	}
+	// The operation remains pending until the UI processes the result.
+	if !update.pending() {
+		t.Fatal("pending ended before the UI handled the result")
+	}
+	r, ok := update.take()
+	if !ok || !r.enabled || !r.known || r.err != nil || update.pending() {
+		t.Fatal("operation did not release its serialization gate after delivery")
+	}
+	if _, ok := update.take(); ok {
+		t.Fatal("same result was delivered twice")
 	}
 }

@@ -285,7 +285,7 @@ func openEditorMode(dns, socks bool) {
 			return h
 		}
 		socksName = field("Название (необязательно)", 18, 0, 120)
-		socksHost = field("IP-адрес или имя сервера", 58, 0, 253)
+		socksHost = field("IP-адрес", 58, 0, 253)
 		socksPort = field("Порт", 98, 0x2000, 5)
 		socksAuth = add("BUTTON", "С авторизацией (логин и пароль)", 0x10003, 0, 22, 139, 600, 28, idSOCKSAuth)
 		socksUser = field("Логин", 182, 0, 255)

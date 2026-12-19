@@ -15,19 +15,42 @@ func TestManualSOCKS5(t *testing.T) {
 	if credentials["user"] != "u@a" || credentials["pass"] != "p:#%" {
 		t.Fatal("credentials did not round-trip")
 	}
-	p, e = manualSOCKS5("", "proxy.example.test", "1", false, "ignored", "ignored")
+	p, e = manualSOCKS5("", " 192.0.2.1 ", "1", false, "ignored", "ignored")
 	if e != nil {
 		t.Fatal(e)
+	}
+	if p.Host != "192.0.2.1" || p.Port != 1 || p.Name != "192.0.2.1:1" {
+		t.Fatalf("wrong IPv4 endpoint or derived name: %+v", p)
 	}
 	if _, ok := p.Outbound["settings"].(obj)["servers"].([]obj)[0]["users"]; ok {
 		t.Fatal("unexpected auth")
 	}
-	for _, bad := range [][2]string{{"127.0.0.999", "80"}, {"[proxy.test]", "80"}, {"a..b", "80"}, {"https://a", "80"}, {"a", "0"}, {"a", "65536"}, {"a", "+1"}} {
+	for _, bad := range [][2]string{
+		{"", "1080"}, {"proxy.example.test", "1080"}, {"[proxy.test]", "1080"},
+		{"127.0.0.999", "1080"}, {"[127.0.0.1]", "1080"}, {"127.0.0.1:1080", "1080"},
+		{"2001:db8:::1", "1080"}, {"[2001:db8::1]:1080", "1080"},
+		{"socks5://127.0.0.1", "1080"}, {"127.0.0.1", "0"}, {"127.0.0.1", "65536"}, {"127.0.0.1", "+1"},
+	} {
 		if _, e := manualSOCKS5("", bad[0], bad[1], false, "", ""); e == nil {
 			t.Errorf("accepted invalid endpoint: %v", bad)
 		}
 	}
 	if _, e := manualSOCKS5("", "127.0.0.1", "1080", true, "user", ""); e == nil {
 		t.Fatal("accepted empty password")
+	}
+}
+
+func TestManualSOCKS5AcceptsBareIPv6AndPreservesDomainURLImport(t *testing.T) {
+	p, err := manualSOCKS5("", "2001:db8::1", "65535", false, "", "")
+	if err != nil || p.Host != "2001:db8::1" || p.Name != "[2001:db8::1]:65535" {
+		t.Fatalf("bare IPv6: %+v, %v", p, err)
+	}
+	p, err = parseProfile("socks5://proxy.example.test:1080#Imported")
+	if err != nil || p.Host != "proxy.example.test" || p.Kind != "SOCKS5" || p.Name != "Imported" {
+		t.Fatalf("domain import: %+v, %v", p, err)
+	}
+	server := p.Outbound["settings"].(obj)["servers"].([]obj)[0]
+	if server["address"] != "proxy.example.test" {
+		t.Fatalf("domain was not preserved in the saved outbound: %+v", server)
 	}
 }

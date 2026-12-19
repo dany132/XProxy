@@ -8,15 +8,20 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func appUpdateTestSigned(t *testing.T, data []byte) (appUpdateTrust, ed25519.PrivateKey, appReleaseManifest, []byte, []byte) {
@@ -185,13 +190,16 @@ func TestXProxyNonAdjacentReleaseSelection(t *testing.T) {
 	}
 	for _, fail := range []string{"", "signature", "network"} {
 		t.Run("case="+fail, func(t *testing.T) {
+			var gotMu sync.Mutex
 			var got []string
 			api := "https://api.github.com/repos/" + tr.repo + "/releases?per_page=30"
 			manifestURL := appDownloadURL(tr, "v"+newest, appUpdateManifestAsset)
 			signatureURL := appDownloadURL(tr, "v"+newest, appUpdateSignatureAsset)
 			client := &http.Client{Transport: appUpdateTestTransport(func(req *http.Request) (*http.Response, error) {
 				endpoint := req.URL.String()
+				gotMu.Lock()
 				got = append(got, endpoint)
+				gotMu.Unlock()
 				var data []byte
 				switch endpoint {
 				case api:
@@ -221,9 +229,14 @@ func TestXProxyNonAdjacentReleaseSelection(t *testing.T) {
 				t.Fatal("broken newest release must fail closed instead of returning an intermediate release")
 			}
 			want := []string{api, manifestURL, signatureURL}
-			if fail == "network" {
+			// Cancellation may stop the sibling before its request reaches the transport.
+			if fail == "network" && len(got) == 2 {
 				want = want[:2]
 			}
+			if len(got) > 1 {
+				slices.Sort(got[1:])
+			}
+			slices.Sort(want[1:])
 			if !slices.Equal(got, want) {
 				t.Fatalf("requests %v, want %v", got, want)
 			}
@@ -286,11 +299,14 @@ func TestXProxyStableReleaseChannelSelection(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			var gotMu sync.Mutex
 			var got []string
 			api := "https://api.github.com/repos/" + tr.repo + "/releases?per_page=30"
 			client := &http.Client{Transport: appUpdateTestTransport(func(req *http.Request) (*http.Response, error) {
 				endpoint := req.URL.String()
+				gotMu.Lock()
 				got = append(got, endpoint)
+				gotMu.Unlock()
 				var data []byte
 				switch endpoint {
 				case api:
@@ -316,9 +332,207 @@ func TestXProxyStableReleaseChannelSelection(t *testing.T) {
 				}
 				want = append(want, manifestURL, signatureURL)
 			}
+			if len(got) > 1 {
+				slices.Sort(got[1:])
+			}
+			slices.Sort(want[1:])
 			if !slices.Equal(got, want) {
 				t.Fatalf("requests %v, want %v", got, want)
 			}
 		})
 	}
 }
+
+func TestXProxyReleaseMetadataFetchOverlapsAndCancels(t *testing.T) {
+	tr, _, m, raw, sig := appUpdateTestSigned(t, bytes.Repeat([]byte{7}, 2048))
+	tag := "v" + m.Version
+	api := "https://api.github.com/repos/" + tr.repo + "/releases?per_page=30"
+	urls := []string{
+		appDownloadURL(tr, tag, appUpdateManifestAsset),
+		appDownloadURL(tr, tag, appUpdateSignatureAsset),
+	}
+	list := []byte(fmt.Sprintf(`[{"tag_name":%q,"prerelease":true,"assets":[{"name":%q},{"name":%q},{"name":%q}]}]`, tag, appUpdateManifestAsset, appUpdateSignatureAsset, m.Asset))
+	payloads := [][]byte{raw, sig}
+	for _, tc := range []struct {
+		name         string
+		failedURL    int
+		cancelParent bool
+	}{
+		{"both-fixtures-complete", -1, false},
+		{"manifest-error-cancels-signature", 0, false},
+		{"signature-error-cancels-manifest", 1, false},
+		{"parent-cause-is-not-disclosed", -1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
+			peerFinished := make(chan struct{})
+			// A backstop for a sequential implementation, not a latency assertion.
+			timeout, stop := context.WithTimeout(context.Background(), 3*time.Second)
+			defer stop()
+			ctx, cancel := context.WithCancelCause(timeout)
+			defer cancel(nil)
+			response := func(status int, data []byte) *http.Response {
+				return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewReader(data)), ContentLength: int64(len(data)), Header: make(http.Header)}
+			}
+			client := &http.Client{Transport: appUpdateTestTransport(func(req *http.Request) (*http.Response, error) {
+				if req.URL.String() == api {
+					return response(http.StatusOK, list), nil
+				}
+				index := slices.Index(urls, req.URL.String())
+				if index < 0 {
+					return nil, errors.New("unexpected fixture endpoint")
+				}
+				close(started[index])
+				// Neither asset can complete until both requests have started.
+				select {
+				case <-started[1-index]:
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				}
+				if tc.cancelParent {
+					cancel(errors.New("private fixture cause"))
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				}
+				if tc.failedURL == index {
+					return response(http.StatusServiceUnavailable, nil), nil
+				}
+				if tc.failedURL >= 0 {
+					defer close(peerFinished)
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				}
+				return response(http.StatusOK, payloads[index]), nil
+			})}
+			got, err := checkAppRelease(ctx, client, tr, "0.7.2-preview.19")
+			if tc.cancelParent {
+				if err == nil || got != nil || err.Error() != "не удалось получить выпуск от GitHub" {
+					t.Fatalf("parent cancellation cause was not sanitized: %v", err)
+				}
+				return
+			}
+			if tc.failedURL < 0 {
+				if err != nil || got == nil || got.appReleaseManifest != m {
+					t.Fatalf("concurrent metadata requests did not produce the signed release: %v", err)
+				}
+				return
+			}
+			if err == nil || err.Error() != "GitHub вернул HTTP 503" || got != nil {
+				t.Fatalf("the triggering failure must be retained, got %v", err)
+			}
+			select {
+			case <-peerFinished:
+			default:
+				t.Fatal("returned before the canceled sibling finished")
+			}
+		})
+	}
+}
+
+// Keep the production origin checks, but route the test request entirely to a
+// local HTTP fixture. No update is executed or staged.
+func appUpdateBinaryFixture(t *testing.T, handler http.HandlerFunc) *http.Client {
+	t.Helper()
+	s := httptest.NewServer(handler)
+	t.Cleanup(s.Close)
+	local, err := url.Parse(s.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := appUpdateBinaryClient()
+	c.Transport = appUpdateTestTransport(func(req *http.Request) (*http.Response, error) {
+		r := req.Clone(req.Context())
+		r.URL.Scheme, r.URL.Host = local.Scheme, local.Host
+		return s.Client().Transport.RoundTrip(r)
+	})
+	return c
+}
+
+const appUpdateBinaryFixtureURL = "https://github.com/example/XProxy/releases/download/v1.0.0/XProxy-1.0.0-x64.exe"
+
+func TestXProxyBinaryDownloadProgressOutlastsOldTotalLimit(t *testing.T) {
+	chunk := bytes.Repeat([]byte{7}, 512)
+	payload := bytes.Repeat(chunk, 4)
+	c := appUpdateBinaryFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		for i := 0; i < 4; i++ {
+			_, _ = w.Write(chunk)
+			w.(http.Flusher).Flush()
+			if i < 3 {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(60 * time.Millisecond):
+				}
+			}
+		}
+	})
+	old := *c
+	old.Timeout = 75 * time.Millisecond // scaled-down model of the old 75s client
+	if err := appUpdateRequest(context.Background(), &old, appUpdateBinaryFixtureURL, io.Discard, int64(len(payload))); err == nil {
+		t.Fatal("the old total budget accepted the slow transfer")
+	}
+	var out bytes.Buffer
+	var progress []int64
+	err := appUpdateBinaryRequest(context.Background(), c, appUpdateBinaryFixtureURL, &out, int64(len(payload)), 400*time.Millisecond, func(n int64) { progress = append(progress, n) })
+	if err != nil || !bytes.Equal(out.Bytes(), payload) {
+		t.Fatalf("ongoing slow transfer failed: bytes=%d error=%v", out.Len(), err)
+	}
+	if len(progress) < 2 || !slices.IsSorted(progress) || progress[0] <= 0 || progress[len(progress)-1] != int64(len(payload)) {
+		t.Fatalf("invalid byte progress: %v", progress)
+	}
+}
+
+func TestXProxyBinaryDownloadReportsStallAndCancel(t *testing.T) {
+	c := appUpdateBinaryFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "2048")
+		_, _ = w.Write(bytes.Repeat([]byte{7}, 512))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})
+	if err := appUpdateBinaryRequest(context.Background(), c, appUpdateBinaryFixtureURL, io.Discard, 2048, 60*time.Millisecond, nil); !errors.Is(err, errAppUpdateDownloadStalled) {
+		t.Fatalf("wrong no-progress error: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := appUpdateBinaryRequest(ctx, c, appUpdateBinaryFixtureURL, io.Discard, 2048, time.Second, func(int64) { cancel() }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("wrong cancellation error: %v", err)
+	}
+}
+
+func TestXProxyBinaryDownloadRejectsWrongLengthAndWriteError(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		length    string
+		payload   int
+		want      error
+		badWriter bool
+	}{
+		{"declared size mismatch", "1024", 1024, errAppUpdateDownloadSize, false},
+		{"oversize chunked", "", 2049, errAppUpdateDownloadSize, false},
+		{"truncated body", "2048", 2047, errAppUpdateDownloadBroken, false},
+		{"write error", "2048", 2048, errAppUpdateDownloadWrite, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := appUpdateBinaryFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+				if tc.length != "" {
+					w.Header().Set("Content-Length", tc.length)
+				} else {
+					w.(http.Flusher).Flush()
+				}
+				_, _ = w.Write(bytes.Repeat([]byte{7}, tc.payload))
+			})
+			var out io.Writer = io.Discard
+			if tc.badWriter {
+				out = appUpdateFailWriter{}
+			}
+			if err := appUpdateBinaryRequest(context.Background(), c, appUpdateBinaryFixtureURL, out, 2048, time.Second, nil); !errors.Is(err, tc.want) {
+				t.Fatalf("wanted %v, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+type appUpdateFailWriter struct{}
+
+func (appUpdateFailWriter) Write([]byte) (int, error) { return 0, errors.New("fixture write failure") }

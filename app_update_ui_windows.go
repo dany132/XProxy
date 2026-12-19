@@ -14,6 +14,12 @@ import (
 const idAppUpdate = 263
 const wmAppUpdate = 0x8059
 
+const (
+	appUpdateMessageResult = iota
+	appUpdateMessageProgress
+	appUpdateMessageVerify
+)
+
 type appUpdateResult struct {
 	release     *appRelease
 	err         error
@@ -32,6 +38,8 @@ var appUpdateResults = make(chan appUpdateResult, 1)
 var appUpdateCheckPending, appUpdateManual, appUpdatePromptOpen bool
 var appUpdateDownloadCancel context.CancelFunc
 var appUpdateDownloadOrigin appUpdateOrigin
+var appUpdateDownloadBytes, appUpdateDownloadTotal int64
+var appUpdateDownloadVerifying, appUpdateDownloadCancelRequested bool
 var appUpdateStopping *appUpdatePrepared
 var appUpdateAvailable *appRelease
 var appUpdateNotifiedVersion string
@@ -39,8 +47,15 @@ var appUpdateNotifiedVersion string
 func appUpdateMenuItem() menuItem {
 	label := "Проверить обновления XProxy…"
 	switch {
+	case appUpdateDownloadCancelRequested:
+		label = "Отмена загрузки XProxy…"
+	case appUpdateDownloadVerifying:
+		label = "Проверка файла обновления XProxy…"
 	case appUpdateDownloadCancel != nil:
-		label = "Скачивание обновления XProxy…"
+		label = "Отменить загрузку XProxy"
+		if appUpdateDownloadTotal > 0 && appUpdateDownloadBytes > 0 {
+			label = fmt.Sprintf("Отменить загрузку XProxy (%d%%)", appUpdateDownloadBytes*100/appUpdateDownloadTotal)
+		}
 	case appUpdateStopping != nil:
 		label = "Установка обновления XProxy…"
 	case appUpdateCheckPending:
@@ -49,15 +64,46 @@ func appUpdateMenuItem() menuItem {
 		label = "Обновить XProxy до " + appUpdateAvailable.Version + "…"
 	}
 	i := item(idAppUpdate, label)
-	if appUpdateDownloadCancel != nil || appUpdateStopping != nil || appUpdatePromptOpen {
+	if appUpdateDownloadCancelRequested || appUpdateDownloadVerifying || appUpdateStopping != nil || appUpdatePromptOpen {
 		i.flags |= 3
 	}
 	return i
 }
 
+func handleAppUpdateMenu() {
+	if appUpdateDownloadCancel != nil {
+		if !appUpdateDownloadCancelRequested && !appUpdateDownloadVerifying && !exitRequested {
+			appUpdateDownloadCancelRequested = true
+			appUpdateDownloadCancel()
+		}
+		return
+	}
+	startAppUpdateCheck(true)
+}
+
 func postAppUpdate(w uintptr, r appUpdateResult) {
 	appUpdateResults <- r
-	call("PostMessageW", w, wmAppUpdate, 0, 0)
+	call("PostMessageW", w, wmAppUpdate, appUpdateMessageResult, 0)
+}
+
+func showAppUpdateDownloadProgress(kind, bytes uintptr) {
+	if appUpdateDownloadCancel == nil || appUpdateDownloadCancelRequested || exitRequested || appUpdateDownloadTotal <= 0 {
+		return
+	}
+	if kind == appUpdateMessageVerify {
+		appUpdateDownloadVerifying = true
+		log("Файл обновления скачан. Проверяется целостность пакета.")
+		return
+	}
+	n := int64(bytes)
+	if appUpdateDownloadVerifying || n <= appUpdateDownloadBytes || n > appUpdateDownloadTotal {
+		return
+	}
+	previous := appUpdateDownloadBytes * 4 / appUpdateDownloadTotal
+	appUpdateDownloadBytes = n
+	if quarter := n * 4 / appUpdateDownloadTotal; quarter > previous && quarter < 4 {
+		log(fmt.Sprintf("Скачивание XProxy: %d%% (%.1f из %.1f МБ).", n*100/appUpdateDownloadTotal, float64(n)/1e6, float64(appUpdateDownloadTotal)/1e6))
+	}
 }
 
 func startAppUpdateCheck(manual bool) {
@@ -99,7 +145,13 @@ func appUpdateNotify(version string) {
 	shell.NewProc("Shell_NotifyIconW").Call(1, uintptr(unsafe.Pointer(&n)))
 }
 
-func showAppUpdateResult(h uintptr) {
+func showAppUpdateResult(h, kind, value uintptr) {
+	if kind != appUpdateMessageResult {
+		if kind == appUpdateMessageProgress || kind == appUpdateMessageVerify {
+			showAppUpdateDownloadProgress(kind, value)
+		}
+		return
+	}
 	var r appUpdateResult
 	select {
 	case r = <-appUpdateResults:
@@ -164,13 +216,22 @@ func showAppUpdateResult(h uintptr) {
 		message("Сеанс изменился до старта загрузки. Повторите обновление вручную.", 0x30)
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
 	appUpdateDownloadCancel = cancel
+	appUpdateDownloadTotal, appUpdateDownloadBytes = r.release.Size, 0
+	appUpdateDownloadVerifying = false
 	appUpdateDownloadOrigin = origin
 	log("Скачивается подписанное обновление XProxy " + version + ".")
 	w := win
 	go func() {
-		stage, mode, err := createAppUpdateStage(ctx, trust, *r.release)
+		lastBucket := int64(-1)
+		stage, mode, err := createAppUpdateStage(ctx, trust, *r.release, func(n int64) {
+			bucket := n * 20 / r.release.Size
+			if bucket != lastBucket {
+				lastBucket = bucket
+				call("PostMessageW", w, wmAppUpdate, appUpdateMessageProgress, uintptr(n))
+			}
+		}, func() { call("PostMessageW", w, wmAppUpdate, appUpdateMessageVerify, 0) })
 		if ctx.Err() != nil {
 			err = ctx.Err()
 		}
@@ -198,12 +259,19 @@ func chooseAppUpdateNextStep(result appUpdateResult, origin, current appUpdateOr
 }
 
 func applyDownloadedAppUpdate(h uintptr, r appUpdateResult) {
+	// The worker may have posted success just before the user clicked Cancel.
+	// An accepted UI cancellation still wins; clean any prepared stage below.
+	if appUpdateDownloadCancelRequested {
+		r.err = context.Canceled
+	}
 	if appUpdateDownloadCancel != nil {
 		appUpdateDownloadCancel()
 		appUpdateDownloadCancel = nil
 	}
 	origin := appUpdateDownloadOrigin
 	appUpdateDownloadOrigin = appUpdateOrigin{}
+	appUpdateDownloadBytes, appUpdateDownloadTotal = 0, 0
+	appUpdateDownloadVerifying, appUpdateDownloadCancelRequested = false, false
 	p := appUpdatePrepared{stage: r.stage, mode: r.mode, origin: origin}
 	if exitRequested {
 		p.clean()

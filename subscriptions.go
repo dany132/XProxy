@@ -78,16 +78,26 @@ func subscriptionTransport(port int) *http.Transport {
 	return t
 }
 
-func fetchSubscription(ctx context.Context, rawURL string, port int) ([]Profile, error) {
+type subscriptionFeed struct {
+	profiles    []Profile
+	unsupported int
+}
+
+func fetchSubscription(ctx context.Context, rawURL string, port int) (subscriptionFeed, error) {
 	t := subscriptionTransport(port)
 	defer t.CloseIdleConnections()
-	return fetchSubscriptionWith(ctx, rawURL, t)
+	return fetchSubscriptionFeedWith(ctx, rawURL, t)
 }
 
 func fetchSubscriptionWith(ctx context.Context, rawURL string, t *http.Transport) ([]Profile, error) {
+	feed, err := fetchSubscriptionFeedWith(ctx, rawURL, t)
+	return feed.profiles, err
+}
+
+func fetchSubscriptionFeedWith(ctx context.Context, rawURL string, t *http.Transport) (subscriptionFeed, error) {
 	u, err := subscriptionURL(rawURL)
 	if err != nil {
-		return nil, err
+		return subscriptionFeed{}, err
 	}
 	c := &http.Client{Transport: t, Timeout: subscriptionTimeout, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		req.Header.Del("Referer")
@@ -98,32 +108,33 @@ func fetchSubscriptionWith(ctx context.Context, rawURL string, t *http.Transport
 	}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return nil, fmt.Errorf("Некорректный адрес подписки")
+		return subscriptionFeed{}, fmt.Errorf("Некорректный адрес подписки")
 	}
 	req.Header.Set("Accept", "text/plain, application/octet-stream")
+	req.Header.Set("Cache-Control", "no-cache")
 	req.Header.Set("User-Agent", "XProxy")
 	res, err := c.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, fmt.Errorf("Загрузка подписки отменена или истекло время ожидания")
+			return subscriptionFeed{}, fmt.Errorf("Загрузка подписки отменена или истекло время ожидания")
 		}
-		return nil, fmt.Errorf("Не удалось загрузить подписку по HTTPS")
+		return subscriptionFeed{}, fmt.Errorf("Не удалось загрузить подписку по HTTPS")
 	}
 	defer res.Body.Close()
 	if res.StatusCode >= 300 && res.StatusCode < 400 {
-		return nil, fmt.Errorf("Подписка перенаправляет на другой адрес: укажите её конечную HTTPS-ссылку")
+		return subscriptionFeed{}, fmt.Errorf("Подписка перенаправляет на другой адрес: укажите её конечную HTTPS-ссылку")
 	}
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("Сервер подписки ответил HTTP %d", res.StatusCode)
+		return subscriptionFeed{}, fmt.Errorf("Сервер подписки ответил HTTP %d", res.StatusCode)
 	}
 	if res.ContentLength > subscriptionMaxResponse {
-		return nil, fmt.Errorf("Ответ подписки превышает 1 МБ")
+		return subscriptionFeed{}, fmt.Errorf("Ответ подписки превышает 1 МБ")
 	}
 	b, err := io.ReadAll(io.LimitReader(res.Body, subscriptionMaxResponse+1))
 	if err != nil {
-		return nil, fmt.Errorf("Не удалось полностью прочитать ответ подписки")
+		return subscriptionFeed{}, fmt.Errorf("Не удалось полностью прочитать ответ подписки")
 	}
-	return parseSubscription(b)
+	return parseSubscriptionFeed(b)
 }
 
 func subscriptionHasText(s string) bool {
@@ -137,8 +148,13 @@ func subscriptionHasText(s string) bool {
 }
 
 func parseSubscription(b []byte) ([]Profile, error) {
+	feed, err := parseSubscriptionFeed(b)
+	return feed.profiles, err
+}
+
+func parseSubscriptionFeed(b []byte) (subscriptionFeed, error) {
 	if len(b) > subscriptionMaxResponse {
-		return nil, fmt.Errorf("Ответ подписки превышает 1 МБ")
+		return subscriptionFeed{}, fmt.Errorf("Ответ подписки превышает 1 МБ")
 	}
 	s := strings.TrimSpace(strings.TrimPrefix(string(b), "\ufeff"))
 	if !subscriptionHasText(s) {
@@ -158,9 +174,9 @@ func parseSubscription(b []byte) ([]Profile, error) {
 		s = strings.TrimSpace(strings.TrimPrefix(string(decoded), "\ufeff"))
 	}
 	if !utf8.ValidString(s) {
-		return nil, fmt.Errorf("Ожидается список ссылок в UTF-8")
+		return subscriptionFeed{}, fmt.Errorf("Ожидается список ссылок в UTF-8")
 	}
-	out := make([]Profile, 0)
+	feed := subscriptionFeed{profiles: make([]Profile, 0)}
 	seen := map[[32]byte]bool{}
 	for i, line := range strings.Split(s, "\n") {
 		line = strings.TrimSpace(line)
@@ -169,34 +185,76 @@ func parseSubscription(b []byte) ([]Profile, error) {
 		}
 		scheme, _, ok := strings.Cut(line, "://")
 		if !ok || scheme == "" || len(line) > 16384 || strings.ContainsFunc(line, unicode.IsControl) {
-			return nil, fmt.Errorf("Недопустимый формат строки %d в подписке", i+1)
+			return subscriptionFeed{}, fmt.Errorf("Недопустимый формат строки %d в подписке", i+1)
 		}
-		if !strings.EqualFold(scheme, "vless") {
+		originalScheme := scheme
+		scheme = strings.ToLower(scheme)
+		switch scheme {
+		case "vless", "trojan", "socks", "socks5", "socks5h", "http", "https":
+		default:
+			feed.unsupported++
 			continue
 		}
-		p, err := parseProfile("vless" + line[len(scheme):])
+		p, err := parseProfile(scheme + line[len(originalScheme):])
 		if err != nil || len([]rune(p.Name)) > 200 || strings.ContainsFunc(p.Name, unicode.IsControl) {
-			return nil, fmt.Errorf("В строке %d некорректная или неподдерживаемая ссылка VLESS", i+1)
+			return subscriptionFeed{}, fmt.Errorf("В строке %d некорректная или неподдерживаемая ссылка %s", i+1, strings.ToUpper(scheme))
 		}
 		fingerprint := subscriptionFingerprint(p)
 		if seen[fingerprint] {
 			continue
 		}
 		seen[fingerprint] = true
-		out = append(out, p)
-		if len(out) > subscriptionMaxProfiles {
-			return nil, fmt.Errorf("В подписке больше 128 уникальных серверов VLESS")
+		feed.profiles = append(feed.profiles, p)
+		if len(feed.profiles) > subscriptionMaxProfiles {
+			return subscriptionFeed{}, fmt.Errorf("В подписке больше 128 уникальных серверов")
 		}
 	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("В подписке не найдено ни одного сервера VLESS")
+	if len(feed.profiles) == 0 {
+		return subscriptionFeed{}, fmt.Errorf("В подписке не найдено ни одного поддерживаемого сервера")
 	}
-	return out, nil
+	return feed, nil
 }
 
 func subscriptionFingerprint(p Profile) [32]byte {
 	b, _ := json.Marshal(p.Outbound)
 	return sha256.Sum256(b)
+}
+
+func selectedSubscriptionPortChange(before, after State, sourceID string) (int, int, bool) {
+	id := globalServer(before)
+	if id == "" || globalServer(after) != id {
+		return 0, 0, false
+	}
+	oldPort := 0
+	for _, p := range before.Profiles {
+		if p.ID == id && p.SubscriptionID == sourceID {
+			oldPort = p.Port
+			break
+		}
+	}
+	for _, p := range after.Profiles {
+		if p.ID == id && p.SubscriptionID == sourceID && oldPort != 0 && p.Port != oldPort {
+			return oldPort, p.Port, true
+		}
+	}
+	return 0, 0, false
+}
+
+func subscriptionForProfile(s State, profileID string) string {
+	if profileID == "" {
+		return ""
+	}
+	for _, p := range s.Profiles {
+		if p.ID == profileID && p.SubscriptionID != "" {
+			for _, source := range s.Subscriptions {
+				if source.ID == p.SubscriptionID {
+					return source.ID
+				}
+			}
+			break
+		}
+	}
+	return ""
 }
 
 func subscriptionPinned(s State) map[string]bool {
@@ -210,7 +268,60 @@ func subscriptionPinned(s State) map[string]bool {
 	return pinned
 }
 
+type subscriptionPortKey struct {
+	name     string
+	outbound [32]byte
+}
+
+// A unique match may carry the selected profile ID across a port change only.
+// Decode a separate snapshot so this never changes either profile.
+func subscriptionKeyWithoutPort(p Profile) (subscriptionPortKey, bool) {
+	data, err := json.Marshal(p.Outbound)
+	if err != nil {
+		return subscriptionPortKey{}, false
+	}
+	var outbound obj
+	if err := json.Unmarshal(data, &outbound); err != nil {
+		return subscriptionPortKey{}, false
+	}
+	key := "servers"
+	switch outbound["protocol"] {
+	case "vless":
+		key = "vnext"
+	case "trojan", "socks", "http":
+	default:
+		return subscriptionPortKey{}, false
+	}
+	settings, _ := outbound["settings"].(map[string]any)
+	servers, _ := settings[key].([]any)
+	if len(servers) != 1 {
+		return subscriptionPortKey{}, false
+	}
+	server, _ := servers[0].(map[string]any)
+	if server == nil || server["port"] != float64(p.Port) || server["address"] != p.Host {
+		return subscriptionPortKey{}, false
+	}
+	delete(server, "port")
+	normalized, err := json.Marshal(outbound)
+	if err != nil {
+		return subscriptionPortKey{}, false
+	}
+	name := strings.ToLower(p.Name)
+	if host, portText, err := net.SplitHostPort(p.Name); err == nil && strings.EqualFold(host, p.Host) {
+		if port, err := strconv.Atoi(portText); err == nil && port == p.Port {
+			// The importer uses host:port as the label for URLs with no fragment.
+			name = ""
+		}
+	}
+	return subscriptionPortKey{name, sha256.Sum256(normalized)}, true
+}
+
 func applySubscription(s State, source Subscription, incoming []Profile, at time.Time) (State, int, error) {
+	return applySubscriptionFeed(s, source, subscriptionFeed{profiles: incoming}, at)
+}
+
+func applySubscriptionFeed(s State, source Subscription, feed subscriptionFeed, at time.Time) (State, int, error) {
+	incoming := feed.profiles
 	if len(incoming) == 0 || len(incoming) > subscriptionMaxProfiles {
 		return s, 0, fmt.Errorf("Не удалось получить список серверов подписки")
 	}
@@ -244,25 +355,28 @@ func applySubscription(s State, source Subscription, incoming []Profile, at time
 		}
 	}
 	// Keep the selected profile ID stable when connection parameters or display names change.
-	// Exact configuration matches win; a unique name within this source is the fallback.
+	// Exact matches win; a unique otherwise-identical server may keep its ID when only the port changed.
 	incoming = append([]Profile(nil), incoming...)
 	used := make([]bool, len(previous))
 	exact := make(map[[32]byte]int, len(previous))
-	prevNames := map[string]int{}
-	prevNameCounts := map[string]int{}
-	newNameCounts := map[string]int{}
+	prevPorts := map[subscriptionPortKey]int{}
+	prevPortCounts := map[subscriptionPortKey]int{}
+	newPortCounts := map[subscriptionPortKey]int{}
 	for i, p := range previous {
 		k := subscriptionFingerprint(p)
 		if j, ok := exact[k]; !ok || (!pinned[previous[j].ID] && pinned[p.ID]) {
 			exact[k] = i
 		}
-		n := strings.ToLower(p.Name)
-		prevNames[n] = i
-		prevNameCounts[n]++
+		if n, ok := subscriptionKeyWithoutPort(p); ok {
+			prevPorts[n] = i
+			prevPortCounts[n]++
+		}
 	}
 	found := make([]bool, len(incoming))
 	for i, p := range incoming {
-		newNameCounts[strings.ToLower(p.Name)]++
+		if n, ok := subscriptionKeyWithoutPort(p); ok {
+			newPortCounts[n]++
+		}
 		if j, ok := exact[subscriptionFingerprint(p)]; ok && !used[j] {
 			incoming[i].ID = previous[j].ID
 			used[j], found[i] = true, true
@@ -270,10 +384,11 @@ func applySubscription(s State, source Subscription, incoming []Profile, at time
 	}
 	for i := range incoming {
 		p := &incoming[i]
-		n := strings.ToLower(p.Name)
-		if j, ok := prevNames[n]; !found[i] && ok && prevNameCounts[n] == 1 && newNameCounts[n] == 1 && !used[j] {
-			p.ID = previous[j].ID
-			used[j] = true
+		if n, ok := subscriptionKeyWithoutPort(*p); ok && !found[i] {
+			if j, exists := prevPorts[n]; exists && prevPortCounts[n] == 1 && newPortCounts[n] == 1 && !used[j] {
+				p.ID = previous[j].ID
+				used[j] = true
+			}
 		}
 		p.SubscriptionID = source.ID
 		p.SubscriptionStale = false
@@ -281,12 +396,15 @@ func applySubscription(s State, source Subscription, incoming []Profile, at time
 	next.Profiles = append(next.Profiles, incoming...)
 	retained := 0
 	for i, p := range previous {
-		if !used[i] && pinned[p.ID] {
-			// One vanished pinned profile stays usable until the user chooses a replacement.
+		if !used[i] && (pinned[p.ID] || feed.unsupported > 0) {
+			// Keep pinned profiles, and do not silently drop prior entries on a partially supported feed.
 			p.SubscriptionStale = true
 			next.Profiles = append(next.Profiles, p)
 			retained++
 		}
+	}
+	if feed.unsupported > 0 && len(incoming)+retained > subscriptionMaxProfiles {
+		return s, 0, fmt.Errorf("Часть подписки не распознана, а сохранение прежних записей превысит лимит")
 	}
 	source.UpdatedAt = at
 	if srcIndex >= 0 {

@@ -123,7 +123,7 @@ func validateBackup(s State) error {
 		if !validBackupOutbound(p, protocol) {
 			return fmt.Errorf("В файле есть некорректный адрес сервера или неподдерживаемая настройка подключения")
 		}
-		if (p.SubscriptionID != "" && (!subscriptions[p.SubscriptionID] || protocol != "vless")) || (p.SubscriptionStale && p.SubscriptionID == "") {
+		if (p.SubscriptionID != "" && !subscriptions[p.SubscriptionID]) || (p.SubscriptionStale && p.SubscriptionID == "") {
 			return fmt.Errorf("В файле есть некорректная ссылка на подписку")
 		}
 		profiles[p.ID] = true

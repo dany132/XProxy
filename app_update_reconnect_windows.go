@@ -111,7 +111,7 @@ var errAppUpdateSessionChanged = errors.New("сеанс или настройк�
 var errAppUpdateInactive = errors.New("текущий сеанс требует восстановления. Сначала штатно отключите XProxy")
 
 func captureAppUpdateOrigin(version string) (appUpdateOrigin, error) {
-	if busy || locked || exitRequested || browserProxyShuttingDown.Load() || !appIsNewer(version, appVersion) {
+	if busy || locked || exitRequested || pendingUpdateStartupCopy.pending() || browserProxyShuttingDown.Load() || !appIsNewer(version, appVersion) {
 		return appUpdateOrigin{}, errors.New("XProxy сейчас выполняет другую операцию или недоступен для обновления")
 	}
 	digest, err := appUpdateRouteDigest(version, state, nil, nil)

@@ -338,22 +338,74 @@ func copyStartupExecutable() error {
 	return nil
 }
 
-func refreshStartupCopy() error {
+// A cheap preflight: do not leave a startup-copy operation pending when no
+// protected scheduled copy exists. The actual copy rechecks access/path safety.
+func startupCopyRefreshNeeded() (bool, error) {
 	_, target, err := startupPaths()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if strings.EqualFold(ownExe, target) {
-		return nil
+		return false, nil
 	}
 	if err := appUpdatePathCheck(target, false); os.IsNotExist(err) {
-		return nil
+		return false, nil
 	} else if err != nil {
-		return errors.New("Не удалось проверить сохранённую копию XProxy.exe для автозапуска")
+		return false, errors.New("Не удалось проверить сохранённую копию XProxy.exe для автозапуска")
 	}
-	on, err := startupEnabled()
-	if err != nil || !on {
+	return true, nil
+}
+
+type startupCopyResult struct {
+	enabled, known bool
+	err            error
+}
+
+func refreshConfirmedStartupCopy(read func() (bool, error), copyExe func() error) startupCopyResult {
+	on, err := read()
+	result := startupCopyResult{enabled: on, known: err == nil, err: err}
+	if err == nil && on {
+		result.err = copyExe()
+	}
+	return result
+}
+
+func refreshStartupCopy() error {
+	need, err := startupCopyRefreshNeeded()
+	if err != nil || !need {
 		return err
 	}
-	return copyStartupExecutable()
+	return refreshConfirmedStartupCopy(startupEnabled, copyStartupExecutable).err
+}
+
+// Owned by the UI thread; a worker only writes to its private, buffered result
+// channel. Keep pending until the UI consumes the result, including after a
+// failed notification, so Exit and autostart mutations cannot race the copy.
+type updateStartupCopyTask struct {
+	result <-chan startupCopyResult
+}
+
+func (s *updateStartupCopyTask) pending() bool { return s.result != nil }
+
+func (s *updateStartupCopyTask) start(run func() startupCopyResult, notify func()) bool {
+	if s.pending() {
+		return false
+	}
+	ch := make(chan startupCopyResult, 1)
+	s.result = ch
+	go func() {
+		ch <- run()
+		notify()
+	}()
+	return true
+}
+
+func (s *updateStartupCopyTask) take() (startupCopyResult, bool) {
+	select {
+	case r := <-s.result:
+		s.result = nil
+		return r, true
+	default:
+		return startupCopyResult{}, false
+	}
 }

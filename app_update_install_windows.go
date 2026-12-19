@@ -238,7 +238,7 @@ func appUpdateCleanStages(base string) {
 	}
 }
 
-func createAppUpdateStage(ctx context.Context, trust appUpdateTrust, r appRelease) (string, string, error) {
+func createAppUpdateStage(ctx context.Context, trust appUpdateTrust, r appRelease, progress func(int64), verifying func()) (string, string, error) {
 	base, err := appUpdateBasePath()
 	if err != nil {
 		return "", "", err
@@ -282,7 +282,10 @@ func createAppUpdateStage(ctx context.Context, trust appUpdateTrust, r appReleas
 	if err != nil {
 		return "", "", err
 	}
-	if err = appUpdateRequest(ctx, appUpdateClient(), appDownloadURL(trust, r.tag, r.Asset), f, r.Size); err == nil {
+	if err = appUpdateBinaryRequest(ctx, appUpdateBinaryClient(), appDownloadURL(trust, r.tag, r.Asset), f, r.Size, appUpdateBinaryIdle, progress); err == nil {
+		if verifying != nil {
+			verifying()
+		}
 		err = f.Sync()
 	}
 	if err == nil {

@@ -217,3 +217,38 @@ func TestAppUpdateFilterBaselineDistinguishesAbsentFromEmptyAndChangedPath(t *te
 		t.Fatal("filter baseline failed to bind path, existence, and content")
 	}
 }
+
+func TestAppUpdateCancelMenuWaitsForWorkerAndCleansLateStage(t *testing.T) {
+	oldCancel, oldRequested, oldVerifying := appUpdateDownloadCancel, appUpdateDownloadCancelRequested, appUpdateDownloadVerifying
+	oldBytes, oldTotal, oldOrigin := appUpdateDownloadBytes, appUpdateDownloadTotal, appUpdateDownloadOrigin
+	oldExit := exitRequested
+	defer func() {
+		appUpdateDownloadCancel, appUpdateDownloadCancelRequested, appUpdateDownloadVerifying = oldCancel, oldRequested, oldVerifying
+		appUpdateDownloadBytes, appUpdateDownloadTotal, appUpdateDownloadOrigin = oldBytes, oldTotal, oldOrigin
+		exitRequested = oldExit
+	}()
+	calls := 0
+	appUpdateDownloadCancel = func() { calls++ }
+	appUpdateDownloadCancelRequested, appUpdateDownloadVerifying, exitRequested = false, false, false
+	appUpdateDownloadBytes, appUpdateDownloadTotal = 25, 100
+	if item := appUpdateMenuItem(); item.flags&3 != 0 || item.label != "Отменить загрузку XProxy (25%)" {
+		t.Fatalf("cancel menu must remain enabled during transfer: %+v", item)
+	}
+	handleAppUpdateMenu()
+	handleAppUpdateMenu()
+	if calls != 1 || appUpdateDownloadCancel == nil || !appUpdateDownloadCancelRequested || appUpdateMenuItem().flags&3 == 0 {
+		t.Fatalf("cancellation did not keep the worker pending: calls=%d", calls)
+	}
+	stage := filepath.Join(t.TempDir(), "isolated-stage")
+	if err := os.Mkdir(stage, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stage, appUpdateStagedName), []byte("fixture, not an EXE"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// The click came before the UI consumed an already queued success.
+	applyDownloadedAppUpdate(0, appUpdateResult{stage: stage})
+	if _, err := os.Stat(stage); !os.IsNotExist(err) || appUpdateDownloadCancel != nil || appUpdateDownloadCancelRequested {
+		t.Fatalf("late stage or pending state remained after cancellation: %v", err)
+	}
+}

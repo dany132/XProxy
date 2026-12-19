@@ -34,12 +34,51 @@ var startupOn, startupStatusKnown bool
 var startupStatusResults = make(chan bool, 1)
 
 const wmStartupState = 0x8005
+const wmUpdateStartupCopy = 0x8006
+
+var pendingUpdateStartupCopy updateStartupCopyTask
 
 func queryStartupStatus() {
 	if on, err := startupEnabled(); err == nil {
 		startupStatusResults <- on
 		call("PostMessageW", win, wmStartupState, 0, 0)
 	}
+}
+
+// An updated process announces that it is ready before touching the startup
+// copy. Scheduler COM inspection and protected copying must not block repaint
+// or delivery of the separate session-resume result.
+func beginUpdateStartupCopy(h uintptr) {
+	needsCopy, err := startupCopyRefreshNeeded()
+	if err != nil {
+		log("Не удалось обновить копию для автозапуска: " + err.Error())
+	}
+	if !needsCopy {
+		go queryStartupStatus()
+		return
+	}
+	pendingUpdateStartupCopy.start(
+		func() startupCopyResult { return refreshConfirmedStartupCopy(startupEnabled, copyStartupExecutable) },
+		func() { call("PostMessageW", h, wmUpdateStartupCopy, 0, 0) },
+	)
+}
+
+// Called by the posted result and also by the main timer if the post failed.
+func finishUpdateStartupCopy() bool {
+	r, ok := pendingUpdateStartupCopy.take()
+	if !ok {
+		return false
+	}
+	if r.known {
+		startupOn, startupStatusKnown = r.enabled, true
+	}
+	if r.err != nil {
+		log("Не удалось обновить копию для автозапуска: " + r.err.Error())
+	}
+	if exitRequested {
+		exitApp()
+	}
+	return true
 }
 
 func preferencesPath() string { return filepath.Join(localDir(), "preferences.json") }
@@ -156,7 +195,7 @@ func drawMenuItem(d *drawItem) {
 
 func settingsMenu() {
 	auto := checked(idAutoStart, "Запускать при входе в Windows", startupOn)
-	if locked || busy {
+	if locked || busy || pendingUpdateStartupCopy.pending() {
 		auto.flags |= 3
 	}
 	minimized := checked(idStartupTray, "При автозапуске сворачивать в трей", prefs.StartInTray)
@@ -178,7 +217,19 @@ func settingsMenu() {
 	if locked || busy {
 		route.flags |= 3
 	}
-	items := []menuItem{auto, minimized, checked(idAutoConnect, "Подключаться при автозапуске", prefs.AutoConnect), route, dns, importer, exporter, item(idCheckComponents, "Проверить компоненты"), item(idComponentUpdates, componentUpdateMenuLabel()), appUpdateMenuItem(), item(idDiagnostics, "Диагностика…"), item(idHelp, "Справка")}
+	subscriptions := item(idSubscriptionsDialog, "Подписки…")
+	if locked || busy {
+		subscriptions.flags |= 3
+	}
+	items := []menuItem{subscriptions, auto, minimized, checked(idAutoConnect, "Подключаться при автозапуске", prefs.AutoConnect), route, dns, importer, exporter, item(idCheckComponents, "Проверить компоненты"), item(idComponentUpdates, componentUpdateMenuLabel()), appUpdateMenuItem(), item(idDiagnostics, "Диагностика…"), item(idHelp, "Справка")}
+	if pendingUpdateStartupCopy.pending() {
+		for i := range items {
+			if items[i].id == idAppUpdate {
+				items[i].flags |= 3
+				break
+			}
+		}
+	}
 	if _, _, ok := selectedCoreUpdate(); ok {
 		items = append(items, item(idRevertComponentCore, "Вернуть встроенный Xray…"))
 	}
@@ -196,6 +247,9 @@ func settingsMenu() {
 	}
 	switch id := openMenuAligned(bounds.right, bounds.bottom+6, 0x08, items); id {
 	case idAutoStart:
+		if pendingUpdateStartupCopy.pending() {
+			return
+		}
 		task(func() taskResult {
 			startup, err := startupEnabled()
 			if err != nil {
@@ -226,6 +280,8 @@ func settingsMenu() {
 		log("Режим запуска сохранён")
 	case idCheckRoute:
 		toggleRouteProbe()
+	case idSubscriptionsDialog:
+		openSubscriptions()
 	case idDNSSettings:
 		openEditor(true)
 	case idSiteRules:
@@ -237,7 +293,7 @@ func settingsMenu() {
 	case idComponentUpdates:
 		startComponentUpdateCheck(true)
 	case idAppUpdate:
-		startAppUpdateCheck(true)
+		handleAppUpdateMenu()
 	case idPrepareFilterPackage:
 		prepareProxiFyrePackage()
 	case idRevertComponentCore:

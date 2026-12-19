@@ -47,7 +47,14 @@ func TestSubscriptionDialogControls(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	oldState := state
-	state = State{Subscriptions: []Subscription{{ID: "test", Name: "Demo", URL: "https://example.invalid/?token=PRIVATE"}}}
+	state = State{
+		SelectedProfileID: "DE-server",
+		Profiles:          []Profile{{ID: "DE-server", SubscriptionID: "test"}},
+		Subscriptions: []Subscription{
+			{ID: "other", Name: "Other", URL: "https://other.invalid/feed"},
+			{ID: "test", Name: "DE", URL: "https://example.invalid/?token=PRIVATE"},
+		},
+	}
 	defer func() { state = oldState }()
 	if !createSubscriptionsWindow() {
 		t.Fatal("dialog was not created")
@@ -58,7 +65,7 @@ func TestSubscriptionDialogControls(t *testing.T) {
 	if bounds.bottom < int32(scaleMain(454)) {
 		t.Fatal("bottom controls exceed client area")
 	}
-	for _, h := range []uintptr{subscriptionList, subscriptionName, subscriptionLink, subscriptionNote, subscriptionAddButton, subscriptionUpdateButton, subscriptionDeleteButton} {
+	for _, h := range []uintptr{subscriptionList, subscriptionName, subscriptionLink, subscriptionNote, subscriptionAddButton, subscriptionUpdateButton, subscriptionDeleteButton, subscriptionDirectButton} {
 		if h == 0 {
 			t.Fatal("missing control")
 		}

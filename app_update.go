@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -31,14 +33,21 @@ const (
 	appUpdateSignatureAsset = appUpdateManifestAsset + ".sig"
 	appUpdateMaxBinary      = 96 << 20
 	appUpdateMaxManifest    = 4096
+	appUpdateBinaryTimeout  = 5 * time.Minute
+	appUpdateBinaryIdle     = 20 * time.Second
 )
 
 var (
-	errAppUpdateUnconfigured  = errors.New("в этой сборке не настроен подписанный канал обновлений XProxy")
-	appUpdateRepoPattern      = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
-	appUpdateVersionPattern   = regexp.MustCompile("^(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})(?:-preview\\.([1-9][0-9]{0,8}))?$")
-	appUpdateDigestPattern    = regexp.MustCompile("^[a-f0-9]{64}$")
-	appUpdateSignaturePattern = regexp.MustCompile("^[a-f0-9]{128}$")
+	errAppUpdateDownloadStalled = errors.New("GitHub перестал передавать файл обновления")
+	errAppUpdateDownloadTimeout = errors.New("истекло общее время скачивания файла обновления")
+	errAppUpdateDownloadBroken  = errors.New("соединение прервалось до окончания скачивания файла обновления")
+	errAppUpdateDownloadWrite   = errors.New("не удалось записать файл обновления на диск")
+	errAppUpdateDownloadSize    = errors.New("размер файла не соответствует подписанному манифесту")
+	errAppUpdateUnconfigured    = errors.New("в этой сборке не настроен подписанный канал обновлений XProxy")
+	appUpdateRepoPattern        = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+	appUpdateVersionPattern     = regexp.MustCompile("^(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})(?:-preview\\.([1-9][0-9]{0,8}))?$")
+	appUpdateDigestPattern      = regexp.MustCompile("^[a-f0-9]{64}$")
+	appUpdateSignaturePattern   = regexp.MustCompile("^[a-f0-9]{128}$")
 )
 
 type appReleaseVersion [4]int
@@ -177,10 +186,19 @@ func appUpdateClient() *http.Client {
 	}
 }
 
-func appUpdateRequest(ctx context.Context, c *http.Client, link string, w io.Writer, maxBytes int64) error {
+func appUpdateBinaryClient() *http.Client {
+	c := appUpdateClient()
+	// The package path is bounded by an overall context deadline and a body
+	// idle deadline, not by the metadata client's shorter wall-clock limit.
+	c.Timeout = 0
+	c.Transport.(*http.Transport).DialContext = (&net.Dialer{Timeout: 10 * time.Second}).DialContext
+	return c
+}
+
+func appUpdateResponse(ctx context.Context, c *http.Client, link string, maxBytes int64) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
 	if err != nil || !validAppUpdateOrigin(req.URL) {
-		return errors.New("недопустимый адрес обновления")
+		return nil, errors.New("недопустимый адрес обновления")
 	}
 	req.Header.Set("User-Agent", "XProxy/"+appVersion)
 	if req.URL.Host == "api.github.com" {
@@ -189,18 +207,96 @@ func appUpdateRequest(ctx context.Context, c *http.Client, link string, w io.Wri
 	resp, err := c.Do(req)
 	if err != nil {
 		// Presigned CDN URLs must not appear in UI or diagnostics.
-		return errors.New("не удалось получить выпуск от GitHub")
+		return nil, errors.New("не удалось получить выпуск от GitHub")
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("GitHub вернул HTTP %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, fmt.Errorf("GitHub вернул HTTP %d", resp.StatusCode)
 	}
 	if resp.ContentLength > maxBytes {
-		return errors.New("файл выпуска слишком большой")
+		resp.Body.Close()
+		return nil, errors.New("файл выпуска слишком большой")
 	}
+	return resp, nil
+}
+
+func appUpdateRequest(ctx context.Context, c *http.Client, link string, w io.Writer, maxBytes int64) error {
+	resp, err := appUpdateResponse(ctx, c, link, maxBytes)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
 	n, err := io.Copy(w, io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil || n > maxBytes {
 		return errors.New("не удалось прочитать файл выпуска в допустимом размере")
+	}
+	return nil
+}
+
+type appUpdateIdleReader struct {
+	io.Reader
+	idle   time.Duration
+	cancel context.CancelCauseFunc
+}
+
+func (r appUpdateIdleReader) Read(p []byte) (int, error) {
+	// Canceling an HTTP request unblocks its body Read. The timer only
+	// measures time waiting for bytes from GitHub, not local disk writes.
+	timer := time.AfterFunc(r.idle, func() { r.cancel(errAppUpdateDownloadStalled) })
+	defer timer.Stop()
+	return r.Reader.Read(p)
+}
+
+type appUpdateProgressWriter struct {
+	io.Writer
+	size, written int64
+	changed       func(int64)
+	failed        bool
+}
+
+func (w *appUpdateProgressWriter) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	w.failed = err != nil || n != len(p)
+	w.written += int64(n)
+	if w.changed != nil && n > 0 && !w.failed && w.written <= w.size {
+		w.changed(w.written)
+	}
+	return n, err
+}
+
+func appUpdateBinaryRequest(ctx context.Context, c *http.Client, link string, w io.Writer, size int64, idle time.Duration, progress func(int64)) error {
+	if size < 1024 || size > appUpdateMaxBinary {
+		return errAppUpdateDownloadSize
+	}
+	deadline, stop := context.WithTimeoutCause(ctx, appUpdateBinaryTimeout, errAppUpdateDownloadTimeout)
+	defer stop()
+	bodyCtx, cancel := context.WithCancelCause(deadline)
+	defer cancel(nil)
+	resp, err := appUpdateResponse(bodyCtx, c, link, size)
+	if err != nil {
+		if cause := context.Cause(bodyCtx); cause != nil {
+			return cause
+		}
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.ContentLength >= 0 && resp.ContentLength != size {
+		return errAppUpdateDownloadSize
+	}
+	reader := appUpdateIdleReader{resp.Body, idle, cancel}
+	out := &appUpdateProgressWriter{Writer: w, size: size, changed: progress}
+	n, err := io.Copy(out, io.LimitReader(reader, size+1))
+	if out.failed {
+		return errAppUpdateDownloadWrite
+	}
+	if cause := context.Cause(bodyCtx); cause != nil {
+		return cause
+	}
+	if n > size {
+		return errAppUpdateDownloadSize
+	}
+	if err != nil || n < size {
+		return errAppUpdateDownloadBroken
 	}
 	return nil
 }
@@ -258,11 +354,29 @@ func checkAppRelease(ctx context.Context, c *http.Client, t appUpdateTrust, curr
 		return nil, nil
 	}
 	var manifest, sig bytes.Buffer
-	if err := appUpdateRequest(ctx, c, appDownloadURL(t, tag, appUpdateManifestAsset), &manifest, appUpdateMaxManifest); err != nil {
-		return nil, err
+	filesCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var firstErr error
+	var failOnce sync.Once
+	fetch := func(asset string, dst *bytes.Buffer, limit int64) {
+		if err := appUpdateRequest(filesCtx, c, appDownloadURL(t, tag, asset), dst, limit); err != nil {
+			failOnce.Do(func() {
+				firstErr = err
+				cancel()
+			})
+		}
 	}
-	if err := appUpdateRequest(ctx, c, appDownloadURL(t, tag, appUpdateSignatureAsset), &sig, 256); err != nil {
-		return nil, err
+	manifestDone := make(chan struct{})
+	go func() {
+		defer close(manifestDone)
+		fetch(appUpdateManifestAsset, &manifest, appUpdateMaxManifest)
+	}()
+	fetch(appUpdateSignatureAsset, &sig, 256)
+	// Wait for the sibling even after cancellation. Both buffers are read
+	// only after their writers are finished.
+	<-manifestDone
+	if firstErr != nil {
+		return nil, firstErr
 	}
 	m, err := verifyAppRelease(t, manifest.Bytes(), sig.Bytes())
 	if err != nil {

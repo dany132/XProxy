@@ -4,13 +4,10 @@ import (
 	"fmt"
 	"net"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
 )
-
-var hostLabel = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
 
 func manualSOCKS5(name, host, port string, auth bool, user, pass string) (Profile, error) {
 	host = strings.TrimSpace(host)
@@ -21,17 +18,7 @@ func manualSOCKS5(name, host, port string, auth bool, user, pass string) (Profil
 		}
 	}
 	if net.ParseIP(host) == nil {
-		if len(host) > 253 || host == "" {
-			return Profile{}, fmt.Errorf("Укажи IP-адрес или имя сервера")
-		}
-		for _, label := range strings.Split(strings.TrimSuffix(host, "."), ".") {
-			if !hostLabel.MatchString(label) {
-				return Profile{}, fmt.Errorf("Укажи IP-адрес или имя сервера без протокола и порта")
-			}
-		}
-		if strings.Contains(host, ".") && strings.Trim(host, "0123456789.") == "" {
-			return Profile{}, fmt.Errorf("Некорректный адрес IPv4")
-		}
+		return Profile{}, fmt.Errorf("Укажи IP-адрес IPv4 или IPv6 без протокола и порта")
 	}
 	port = strings.TrimSpace(port)
 	n, err := strconv.Atoi(port)
@@ -40,7 +27,7 @@ func manualSOCKS5(name, host, port string, auth bool, user, pass string) (Profil
 	}
 	name = strings.TrimSpace(name)
 	if strings.ContainsFunc(name, unicode.IsControl) {
-		return Profile{}, fmt.Errorf("Недопустимое имя сервера")
+		return Profile{}, fmt.Errorf("Недопустимое название")
 	}
 	u := url.URL{Scheme: "socks5", Host: net.JoinHostPort(host, strconv.Itoa(n)), Fragment: name}
 	if auth {

@@ -59,7 +59,7 @@ func TestSubscriptionUpdateAndRemoval(t *testing.T) {
 	chosen := s.Profiles[1].ID
 	s.SelectedProfileID = chosen
 	s.Rules = []Rule{{Path: "app.exe", ProfileID: chosen}}
-	changed, e := parseSubscription([]byte(strings.Replace(vless, "example.org", "updated.example.org", 1) + "type=tcp#Same"))
+	changed, e := parseSubscription([]byte(strings.Replace(vless, ":443", ":8443", 1) + "type=tcp#Same"))
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -67,7 +67,7 @@ func TestSubscriptionUpdateAndRemoval(t *testing.T) {
 	if e != nil || retained != 0 {
 		t.Fatal("could not update")
 	}
-	if len(s.Profiles) != 3 || len(next.Profiles) != 2 || next.Profiles[0].ID != manual.ID || next.Profiles[1].Host != "updated.example.org" || next.Profiles[1].ID != chosen || next.Rules[0].ProfileID != chosen {
+	if len(s.Profiles) != 3 || len(next.Profiles) != 2 || next.Profiles[0].ID != manual.ID || next.Profiles[1].Port != 8443 || next.Profiles[1].ID != chosen || next.Rules[0].ProfileID != chosen {
 		t.Fatal("correct ID or existing profile not carried forward")
 	}
 	replaced, e := parseSubscription([]byte(vless + "type=ws&path=%2Fc#Different"))
@@ -178,5 +178,233 @@ func TestSubscriptionHTTPSRefreshErrorsAndNoFallback(t *testing.T) {
 		if _, e = newSubscription("TLS", bad); e == nil || strings.Contains(e.Error(), "pass") {
 			t.Fatal("invalid URL accepted or leaked")
 		}
+	}
+}
+
+func TestSubscriptionMixedProtocols(t *testing.T) {
+	links := []string{
+		vless + "type=tcp#Common",
+		"SOCKS5://demo:demo@127.0.0.1:1080#Common",
+		"trojan://demo@example.test:443?security=tls#Trojan",
+		"http://example.test:3128#HTTP",
+		"https://example.test:443#HTTPS",
+		"socks4://example.test:1080#Unsupported",
+		"ss://unsupported",
+		"socks5h://demo:demo@127.0.0.1:1080#Duplicate",
+	}
+	input := strings.Join(links, "\r\n")
+	for _, raw := range []string{input, base64.StdEncoding.EncodeToString([]byte(input)), base64.RawURLEncoding.EncodeToString([]byte(input))} {
+		got, err := parseSubscriptionFeed([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.profiles) != 5 || got.unsupported != 2 {
+			t.Fatalf("got %d usable and %d skipped", len(got.profiles), got.unsupported)
+		}
+		for i, protocol := range []string{"vless", "socks", "trojan", "http", "http"} {
+			if got.profiles[i].Outbound["protocol"] != protocol {
+				t.Fatalf("unexpected outbound at index %d", i)
+			}
+		}
+		if got.profiles[3].Kind != "HTTP" || got.profiles[4].Kind != "HTTPS" {
+			t.Fatal("HTTP and HTTPS were conflated")
+		}
+	}
+	got, err := parseSubscriptionFeed([]byte(input + "\nsocks5://sensitive-demo@host:99999"))
+	if err == nil || len(got.profiles) != 0 || strings.Contains(err.Error(), "sensitive-demo") {
+		t.Fatal("invalid supported link should reject the feed without exposing its contents")
+	}
+}
+
+func TestSubscriptionNameDoesNotSwitchProtocol(t *testing.T) {
+	src, err := newSubscription("Feed", "https://example.test/feed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range [][2]string{
+		{vless + "type=tcp#Same", "socks5://example.test:1080#Same"},
+		{"https://example.test:443#Same", "http://example.test:443#Same"},
+		{vless + "type=tcp#Same", strings.Replace(vless, "example.org", "different.example.org", 1) + "type=tcp#Same"},
+	} {
+		before, err := parseSubscription([]byte(tc[0]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, _, err := applySubscription(State{}, src, before, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldID := s.Profiles[0].ID
+		s.SelectedProfileID = oldID
+		after, err := parseSubscription([]byte(tc[1]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, retained, err := applySubscription(s, src, after, time.Now())
+		if err != nil || len(got.Profiles) != 2 || retained != 1 || got.Profiles[0].ID == oldID ||
+			got.Profiles[1].ID != oldID || !got.Profiles[1].SubscriptionStale || globalServer(got) != oldID {
+			t.Fatal("same name from another protocol changed the selected profile")
+		}
+	}
+}
+
+func TestSubscriptionMixedHTTPSFeed(t *testing.T) {
+	body := strings.Join([]string{
+		vless + "type=tcp#VLESS",
+		"socks5://127.0.0.1:1080#SOCKS5",
+		"trojan://demo@example.test:443?security=tls#Trojan",
+		"socks4://example.test:1080#Unsupported",
+	}, "\n")
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, base64.StdEncoding.EncodeToString([]byte(body)))
+	}))
+	defer server.Close()
+	transport := server.Client().Transport.(*http.Transport).Clone()
+	defer transport.CloseIdleConnections()
+	got, err := fetchSubscriptionFeedWith(context.Background(), server.URL+"/feed", transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.profiles) != 3 || got.unsupported != 1 || got.profiles[1].Kind != "SOCKS5" || !strings.HasPrefix(got.profiles[2].Kind, "TROJAN") {
+		t.Fatal("mixed HTTPS feed lost supported profiles or skip count")
+	}
+}
+
+func TestSubscriptionRefreshChangedPort(t *testing.T) {
+	var requests atomic.Int64
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cache-Control") != "no-cache" {
+			t.Error("manual refresh did not request fresh subscription data")
+		}
+		port := 20001
+		if requests.Add(1) > 1 {
+			port = 20009
+		}
+		fmt.Fprintf(w, "vless://11111111-2222-4333-8444-555555555555@example.test:%d?type=tcp#DE", port)
+	}))
+	defer server.Close()
+	transport := server.Client().Transport.(*http.Transport).Clone()
+	defer transport.CloseIdleConnections()
+	src, err := newSubscription("DE", server.URL+"/feed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := fetchSubscriptionFeedWith(context.Background(), src.URL, transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := applySubscription(State{}, src, first.profiles, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := s.Profiles[0].ID
+	s.SelectedProfileID = id
+	s.Rules = []Rule{{Path: "test.exe", ProfileID: id}}
+	later, err := fetchSubscriptionFeedWith(context.Background(), src.URL, transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, retained, err := applySubscription(s, src, later.profiles, time.Now())
+	if err != nil || retained != 0 || len(next.Profiles) != 1 || next.Profiles[0].Port != 20009 ||
+		s.Profiles[0].Port != 20001 || next.Profiles[0].ID != id || globalServer(next) != id ||
+		next.Rules[0].ProfileID != id || subscriptionForProfile(next, id) != src.ID {
+		t.Fatal("refresh did not update only the saved port while retaining selection and rules")
+	}
+	if oldPort, newPort, ok := selectedSubscriptionPortChange(s, next, src.ID); !ok || oldPort != 20001 || newPort != 20009 {
+		t.Fatal("port change was not identified for the confirmation text")
+	}
+	if subscriptionForProfile(next, "missing") != "" {
+		t.Fatal("nonexistent profile must not select a subscription")
+	}
+}
+
+func TestSubscriptionMixedBackupRoundTrip(t *testing.T) {
+	src, err := newSubscription("DE", "https://example.test/feed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	profiles, err := parseSubscription([]byte(vless + "type=tcp#DE\nsocks5://127.0.0.1:1080#SOCKS\ntrojan://demo@example.test:443?security=tls#Trojan\nhttps://example.test:443#HTTPS"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := applySubscription(State{}, src, profiles, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := encodeBackup(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := openBackup(raw)
+	if err != nil || len(got.Profiles) != len(profiles) {
+		t.Fatalf("mixed backup failed round-trip: %v", err)
+	}
+	for i, p := range got.Profiles {
+		if p.SubscriptionID != src.ID || subscriptionFingerprint(p) != subscriptionFingerprint(profiles[i]) {
+			t.Fatal("mixed backup dropped subscription binding or changed profile")
+		}
+	}
+	got.Profiles[1].SubscriptionID = "missing"
+	if validateBackup(got) == nil {
+		t.Fatal("backup accepted a non-existing subscription")
+	}
+}
+
+func TestSubscriptionPartialFeedKeepsPriorEntries(t *testing.T) {
+	src, err := newSubscription("DE", "https://example.test/feed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := parseSubscriptionFeed([]byte(vless + "type=tcp#DE\nsocks5://127.0.0.1:1080#Other"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := applySubscriptionFeed(State{}, src, first, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherID := s.Profiles[1].ID
+	s.SelectedProfileID = s.Profiles[0].ID
+	partial, err := parseSubscriptionFeed([]byte(vless + "type=tcp#DE\nsocks4://example.test:1080#Ignored"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, retained, err := applySubscriptionFeed(s, src, partial, time.Now())
+	if err != nil || len(got.Profiles) != 2 || retained != 1 || got.Profiles[1].ID != otherID || !got.Profiles[1].SubscriptionStale {
+		t.Fatal("partial feed removed a previously saved entry")
+	}
+	complete, err := parseSubscriptionFeed([]byte(vless + "type=tcp#DE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, retained, err = applySubscriptionFeed(got, src, complete, time.Now())
+	if err != nil || len(got.Profiles) != 1 || retained != 0 {
+		t.Fatal("a full later response should remove the unpinned stale entry")
+	}
+}
+
+func TestSubscriptionUnnamedIPv6PortChange(t *testing.T) {
+	src, err := newSubscription("DE", "https://example.test/feed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := parseSubscriptionFeed([]byte("socks5://[2001:db8::1]:20001"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated, err := parseSubscriptionFeed([]byte("socks5://[2001:db8::1]:20009"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _, err := applySubscriptionFeed(State{}, src, first, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := before.Profiles[0].ID
+	before.SelectedProfileID = id
+	after, retained, err := applySubscriptionFeed(before, src, updated, time.Now())
+	if err != nil || len(after.Profiles) != 1 || retained != 0 || globalServer(after) != id ||
+		after.Profiles[0].Name != "[2001:db8::1]:20009" || after.Profiles[0].Port != 20009 {
+		t.Fatal("address-derived name should not prevent a port-only refresh")
 	}
 }

@@ -265,7 +265,9 @@ func fill(id int, rows []string, index int) {
 	}
 }
 func refresh() {
-	i := sel(idProfiles)
+	refreshWithServerRow(sel(idProfiles))
+}
+func refreshWithServerRow(i int) {
 	keep := previousVisibleRulePath()
 	if active == nil || !active.alive() {
 		displayedRulePaths = resolveProgramRules(state.Rules, windowsProgramRuleResolver())
@@ -488,7 +490,7 @@ func exitApp() {
 		appUpdateDownloadCancel()
 		return
 	}
-	if busy {
+	if busy || pendingUpdateStartupCopy.pending() {
 		exitRequested = true
 		return
 	}
@@ -826,10 +828,13 @@ func wnd(h, m, w, l uintptr) uintptr {
 	}
 	switch m {
 	case wmAppUpdate:
-		showAppUpdateResult(h)
+		showAppUpdateResult(h, w, l)
 		return 0
 	case wmComponentUpdate:
 		showComponentUpdateResult()
+		return 0
+	case wmUpdateStartupCopy:
+		finishUpdateStartupCopy()
 		return 0
 	case wmStartupState:
 		v := <-startupStatusResults
@@ -998,6 +1003,9 @@ func wnd(h, m, w, l uintptr) uintptr {
 			flushMainPlacement(h)
 			return 0
 		}
+		if finishUpdateStartupCopy() {
+			return 0
+		}
 		retryTray()
 		pollActivity(active)
 		recoverLostBrowserProxy()
@@ -1130,7 +1138,9 @@ func main() {
 	prepareTray()
 	startComponentUpdateCheck(false)
 	startAppUpdateCheck(false)
-	go queryStartupStatus()
+	if updateReady == 0 || locked {
+		go queryStartupStatus()
+	}
 	if startup && prefs.StartInTray && !locked {
 		if !trayReady {
 			trayStartupDeadline = time.Now().Add(8 * time.Second)
@@ -1188,9 +1198,7 @@ func main() {
 			} else if updateResumeIntended {
 				journalLine("Переподключение после обновления пропущено. Проверьте прежний сеанс, затем нажмите «Подключить».", true)
 			}
-			if err := refreshStartupCopy(); err != nil {
-				log("Не удалось обновить копию для автозапуска: " + err.Error())
-			}
+			beginUpdateStartupCopy(win)
 		} else {
 			syscall.CloseHandle(updateReady)
 		}
