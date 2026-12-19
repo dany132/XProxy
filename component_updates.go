@@ -68,6 +68,7 @@ type componentRelease struct {
 type componentUpdate struct {
 	Current, Latest string
 	Package         componentAsset
+	FilterZIPReady  bool // official x64 ZIP confirmed by metadata; not installed
 	Found           bool
 	Issue           string
 	Source          string
@@ -220,6 +221,16 @@ func getComponentUpdate(ctx context.Context, c *http.Client, repo, current strin
 	out.Latest = version
 	if prev, known := parseReleaseVersion(current); known {
 		out.Found = v.newerThan(prev)
+	}
+	if repo == filterRepo && out.Found {
+		for _, asset := range rel.Assets {
+			candidate := out
+			candidate.Package = asset
+			if validFilterZipMetadata(candidate) {
+				out.FilterZIPReady = true
+				break
+			}
+		}
 	}
 	return out
 }

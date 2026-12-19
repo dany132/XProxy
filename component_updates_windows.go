@@ -32,7 +32,7 @@ type componentLocalOverview struct {
 var componentChecks = make(chan componentCheckResult, 1)
 
 // These flags and summary are owned by the UI thread.
-var componentCheckPending, componentCheckManual bool
+var componentCheckPending bool
 var componentAvailable bool
 var componentAlertKey string
 
@@ -91,9 +91,7 @@ func componentUpdateMenuLabel() string {
 }
 
 func startComponentUpdateCheck(manual bool) {
-	if manual {
-		componentCheckManual = true
-	}
+	defer renderComponentOverview()
 	if componentCheckPending {
 		return
 	}
@@ -195,8 +193,6 @@ func readComponentLocalOverview(runningBinary, filterVersion string) componentLo
 func showComponentUpdateResult() {
 	r := <-componentChecks
 	componentCheckPending = false
-	manual := componentCheckManual
-	componentCheckManual = false
 	var available []string
 	var xrayVersion, filterVersion string
 	if r.xray.Found {
@@ -222,40 +218,229 @@ func showComponentUpdateResult() {
 			notifyComponentUpdate("Доступно: " + id)
 		}
 	}
-	if !manual {
+	componentOverviewResult = &r
+	renderComponentOverview()
+}
+
+// Action invokes the same verified staging path as the former confirmation
+// dialog; the overview merely separates read-only refresh from consent.
+func stageOverviewXray(update componentUpdate) {
+	if locked || busy || active != nil || hasJournal() || !update.installable() {
 		return
 	}
-	summary := fmt.Sprintf("Xray — установленный комплект: %s.\nЗапущенный Xray: %s.\n%s.\n\nGeoSite: %s.\nGeoIP: %s.\n\nProxiFyre — установлено: %s.\n%s.\n\nДрайвер и системные библиотеки: ручная проверка; автоматическая установка не выполняется.",
-		r.local.installed, r.local.running, componentOfferSummary(xrayRepo, r.xray),
-		r.local.geosite, r.local.geoip, r.local.filter, componentOfferSummary(filterRepo, r.filter)) +
-		"\nИсточники: GitHub Releases — XTLS/Xray-core и wiresock/ProxiFyre."
-	if validFilterZipMetadata(r.filter) {
-		summary += "\nПроверенный ZIP можно скачать через «Настройки → Подготовить пакет ProxiFyre…». Это не меняет сетевую службу и не устанавливает обновление."
-	}
-	if !r.xray.installable() {
-		if r.xray.Found {
-			summary += "\nДля установки Xray из приложения нужен официальный пакет Windows x64 с SHA-256 в метаданных."
-		}
-		message(summary, 0x40)
+	if message("Скачать и проверить Xray "+update.Latest+"? Оно будет использовано при следующем подключении. Если ядро не запустится, XProxy попробует встроенную версию.", 0x124) != 6 {
 		return
 	}
-	if locked || busy || active != nil || hasJournal() {
-		message(summary+"\n\nЧтобы установить новое ядро, отключите сеанс и повторите проверку.", 0x40)
-		return
-	}
-	if message(summary+"\n\nСкачать и проверить Xray "+r.xray.Latest+"? Оно будет использовано при следующем подключении. Если ядро не запустится, XProxy попробует встроенную версию.", 0x124) != 6 {
-		return
-	}
-	update := r.xray
 	if locked || busy || active != nil || hasJournal() {
 		return
 	}
 	task(func() taskResult {
+		if coreVersionForUpdate() != update.Current {
+			return taskResult{err: fmt.Errorf("Версия Xray изменилась. Повторите проверку обновлений.")}
+		}
 		if err := stageComponentCore(update); err != nil {
 			return taskResult{err: fmt.Errorf("Обновление Xray не установлено: %w", err)}
 		}
 		return taskResult{msg: "Xray " + update.Latest + " проверен и готов к следующему подключению. Встроенное ядро сохранено."}
 	})
+}
+
+const (
+	idComponentOverviewCheck  = 410
+	idComponentOverviewXray   = 411
+	idComponentOverviewGeo    = 412
+	idComponentOverviewFilter = 413
+	idComponentOverviewClose  = 414
+)
+
+var componentOverviewWindow uintptr
+var componentOverviewResult *componentCheckResult
+var componentOverviewClass bool
+var componentOverviewStatus, componentOverviewXray, componentOverviewGeo, componentOverviewFilter uintptr
+var componentOverviewAction int
+
+type componentOverviewActions struct{ xray, geo, filter bool }
+
+func overviewActions(r *componentCheckResult, checking, blocked, disconnected, geoEditable bool) componentOverviewActions {
+	if r == nil || checking || blocked {
+		return componentOverviewActions{}
+	}
+	return componentOverviewActions{
+		xray:   disconnected && r.xray.installable(),
+		geo:    disconnected && geoEditable && (r.local.geosite == "Не подготовлен" || r.local.geoip == "Не подготовлен"),
+		filter: r.filter.FilterZIPReady || validFilterZipMetadata(r.filter),
+	}
+}
+
+func currentOverviewActions() componentOverviewActions {
+	disconnected := active == nil && !hasJournal()
+	return overviewActions(componentOverviewResult, componentCheckPending, locked || busy, disconnected, canEditSiteRules())
+}
+
+func renderComponentOverview() {
+	h := componentOverviewWindow
+	if h == 0 {
+		return
+	}
+	status := "Нажмите «Проверить обновления» для запроса официальных версий."
+	if componentCheckPending {
+		status = "Проверка обновлений…"
+	} else if componentOverviewResult != nil {
+		status = "Проверка завершена. Пакеты не скачивались."
+	}
+	setText(componentOverviewStatus, status)
+	setText(componentOverviewXray, "Сведения ещё не получены.")
+	setText(componentOverviewGeo, "Состояние файлов ещё не проверено.")
+	setText(componentOverviewFilter, "Сведения ещё не получены.")
+	if r := componentOverviewResult; r != nil {
+		xray := fmt.Sprintf("Установлен: %s.\r\nЗапущен: %s.\r\n%s.", r.local.installed, r.local.running, componentOfferSummary(xrayRepo, r.xray))
+		if r.xray.installable() && (active != nil || hasJournal()) {
+			xray += "\r\nДля обновления отключите сеанс."
+		}
+		setText(componentOverviewXray, xray)
+		setText(componentOverviewGeo, fmt.Sprintf("GeoSite: %s.\r\nGeoIP: %s.", r.local.geosite, r.local.geoip))
+		setText(componentOverviewFilter, fmt.Sprintf("Установлено: %s.\r\n%s.\r\nДрайвер и системные библиотеки проверяются вручную.", r.local.filter, componentOfferSummary(filterRepo, r.filter)))
+	}
+	a := currentOverviewActions()
+	for _, button := range []struct {
+		id   int
+		show bool
+	}{{idComponentOverviewXray, a.xray}, {idComponentOverviewGeo, a.geo}, {idComponentOverviewFilter, a.filter}} {
+		b := call("GetDlgItem", h, uintptr(button.id))
+		if button.show {
+			call("ShowWindow", b, 5)
+			call("EnableWindow", b, 1)
+		} else {
+			call("EnableWindow", b, 0)
+			call("ShowWindow", b, 0)
+		}
+	}
+	enabled := uintptr(0)
+	if !componentCheckPending {
+		enabled = 1
+	}
+	call("EnableWindow", call("GetDlgItem", h, idComponentOverviewCheck), enabled)
+}
+
+func componentOverviewWnd(h, m, w, l uintptr) uintptr {
+	switch m {
+	case 0x133, 0x134, 0x138:
+		return controlColors(int(m), w, l)
+	case 0x2b:
+		drawAction((*drawItem)(unsafe.Pointer(l)))
+		return 1
+	case 0x111:
+		if w>>16 != 0 {
+			return 0
+		}
+		id := int(w & 0xffff)
+		if id == idComponentOverviewCheck {
+			startComponentUpdateCheck(true)
+			return 0
+		}
+		a := currentOverviewActions()
+		if id == idComponentOverviewClose || id == idComponentOverviewXray && a.xray || id == idComponentOverviewGeo && a.geo || id == idComponentOverviewFilter && a.filter {
+			componentOverviewAction = id
+			call("DestroyWindow", h)
+		}
+		return 0
+	case 0x10:
+		call("DestroyWindow", h)
+		return 0
+	case 2:
+		componentOverviewWindow = 0
+		return 0
+	}
+	return call("DefWindowProcW", h, m, w, l)
+}
+
+func createComponentUpdateDialog(owner uintptr) bool {
+	instance := moduleHandle()
+	class := utf("XProxyComponentOverview")
+	if !componentOverviewClass {
+		wc := wndClass{WndProc: syscall.NewCallback(componentOverviewWnd), Instance: instance, Cursor: call("LoadCursorW", 0, 32512), Icon: appIcon, SmallIcon: smallAppIcon, Background: windowBrush, ClassName: class}
+		wc.Size = uint32(unsafe.Sizeof(wc))
+		componentOverviewClass = call("RegisterClassExW", uintptr(unsafe.Pointer(&wc))) != 0
+		if !componentOverviewClass {
+			return false
+		}
+	}
+	work := mainWorkArea(call("MonitorFromWindow", owner, 2))
+	workW, workH := int(work.right-work.left), int(work.bottom-work.top)
+	scale := max(1, min(max(96, mainWindowDPI(owner))*1000/96, workW*1000/790, workH*1000/670))
+	px := func(n int) uintptr { return uintptr(n * scale / 1000) }
+	width, height := int(px(790)), int(px(640))
+	componentOverviewWindow = call("CreateWindowExW", 1, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(utf("Обновления компонентов"))), 0x80c80000, uintptr(int(work.left)+(workW-width)/2), uintptr(int(work.top)+(workH-height)/2), uintptr(width), uintptr(height), owner, 0, instance, 0)
+	h := componentOverviewWindow
+	if h == 0 {
+		return false
+	}
+	componentOverviewAction = 0
+	applyDarkTitle(h)
+	add := func(kind, label string, style uintptr, x, y, w, height, id int) uintptr {
+		control := call("CreateWindowExW", 0, uintptr(unsafe.Pointer(utf(kind))), uintptr(unsafe.Pointer(utf(label))), 0x50000000|style, px(x), px(y), px(w), px(height), h, uintptr(id), instance, 0)
+		send(control, 0x30, font, 1)
+		styleNativeControl(control, kind)
+		return control
+	}
+	add("STATIC", "Xray", 0, 24, 16, 700, 25, 0)
+	componentOverviewXray = add("STATIC", "", 0, 24, 45, 715, 98, 0)
+	add("BUTTON", "Скачать и обновить Xray", 0x1000b, 24, 150, 280, 34, idComponentOverviewXray)
+	add("STATIC", "GeoSite / GeoIP", 0, 24, 199, 700, 25, 0)
+	componentOverviewGeo = add("STATIC", "", 0, 24, 228, 715, 55, 0)
+	add("BUTTON", "Открыть подготовку каталогов…", 0x1000b, 24, 290, 300, 34, idComponentOverviewGeo)
+	add("STATIC", "ProxiFyre", 0, 24, 339, 700, 25, 0)
+	componentOverviewFilter = add("STATIC", "", 0, 24, 368, 715, 81, 0)
+	add("BUTTON", "Скачать ZIP ProxiFyre", 0x1000b, 24, 455, 280, 34, idComponentOverviewFilter)
+	componentOverviewStatus = add("STATIC", "", 0, 24, 508, 715, 32, 0)
+	add("BUTTON", "Проверить обновления", 0x1000b, 24, 550, 255, 36, idComponentOverviewCheck)
+	add("BUTTON", "Закрыть", 0x1000b, 582, 550, 155, 36, idComponentOverviewClose)
+	renderComponentOverview()
+	return true
+}
+
+func openComponentUpdateOverview() {
+	if componentOverviewWindow != 0 || !createComponentUpdateDialog(win) {
+		return
+	}
+	h := componentOverviewWindow
+	call("EnableWindow", win, 0)
+	call("ShowWindow", h, 5)
+	call("SetFocus", call("GetDlgItem", h, idComponentOverviewCheck))
+	var m msg
+	for componentOverviewWindow != 0 {
+		r := int32(call("GetMessageW", uintptr(unsafe.Pointer(&m)), 0, 0, 0))
+		if r <= 0 {
+			if r == 0 {
+				call("PostQuitMessage", m.WParam)
+			}
+			break
+		}
+		if m.Message == 0x100 && m.WParam == 0x1b && (m.Hwnd == h || call("IsChild", h, m.Hwnd) != 0) {
+			send(h, 0x111, idComponentOverviewClose, 0)
+			continue
+		}
+		if call("IsDialogMessageW", h, uintptr(unsafe.Pointer(&m))) == 0 {
+			call("TranslateMessage", uintptr(unsafe.Pointer(&m)))
+			call("DispatchMessageW", uintptr(unsafe.Pointer(&m)))
+		}
+	}
+	if componentOverviewWindow != 0 {
+		call("DestroyWindow", h)
+	}
+	call("EnableWindow", win, 1)
+	call("SetActiveWindow", win)
+	switch componentOverviewAction {
+	case idComponentOverviewXray:
+		if r := componentOverviewResult; r != nil {
+			componentOverviewResult = nil
+			stageOverviewXray(r.xray)
+		}
+	case idComponentOverviewGeo:
+		openSiteRules()
+	case idComponentOverviewFilter:
+		prepareProxiFyrePackage()
+	}
 }
 
 func undoComponentUpdate() {

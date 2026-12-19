@@ -797,14 +797,18 @@ func startConnectionsCoreMode(s State, installed, existingOnly bool, filter *app
 }
 
 func wnd(h, m, w, l uintptr) uintptr {
+	if handleDashboardSplit(h, m, w, l) {
+		if m == 0x20 { // WM_SETCURSOR
+			return 1
+		}
+		return 0
+	}
 	if m == taskbarCreated && taskbarCreated != 0 {
 		trayReady = false
 		retryTray()
 		return 0
 	}
 	switch m {
-	case 0x01: // WM_CREATE
-		removeMainSizingCommands(h)
 	case 0x7f: // WM_GETICON: shell icons without a native caption icon slot.
 		switch w {
 		case 0, 2: // ICON_SMALL, ICON_SMALL2
@@ -860,26 +864,18 @@ func wnd(h, m, w, l uintptr) uintptr {
 		}
 		return 1
 	case 0x24: // WM_GETMINMAXINFO
-		applyMainFixedTrack(h, l)
+		applyMainMinimum(h, l)
 		return 0
-	case 0x112: // WM_SYSCOMMAND: block Size/Maximize, keep Move/Minimize/Close.
-		if cmd := w & 0xfff0; cmd == 0xf000 || cmd == 0xf030 {
-			return 0
-		}
-	case 0xa3: // WM_NCLBUTTONDBLCLK: clicking the caption twice must not zoom.
-		if w == 2 { // HTCAPTION
-			return 0
-		}
 	case 0x02e0: // WM_DPICHANGED, if the system supplies one for this window.
 		if l != 0 {
-			refitFixedMainWindow(h, (*windowRect)(unsafe.Pointer(l)), int(w&0xffff))
+			refitResizableMainWindow(h, (*windowRect)(unsafe.Pointer(l)), int(w&0xffff))
 		}
 		return 0
 	case 0x7e: // WM_DISPLAYCHANGE
-		refitFixedMainWindow(h, nil, 0)
+		refitResizableMainWindow(h, nil, 0)
 	case 0x1a: // WM_SETTINGCHANGE
 		if w == 0x2f { // SPI_SETWORKAREA
-			refitFixedMainWindow(h, nil, 0)
+			refitResizableMainWindow(h, nil, 0)
 		}
 	case 0x231: // WM_ENTERSIZEMOVE
 		placementMoving = true
@@ -887,7 +883,7 @@ func wnd(h, m, w, l uintptr) uintptr {
 		return 0
 	case 0x232: // WM_EXITSIZEMOVE
 		placementMoving = false
-		refitFixedMainWindow(h, nil, 0)
+		refitResizableMainWindow(h, nil, 0)
 		observeMainPlacement(h)
 		flushMainPlacement(h)
 		return 0
@@ -895,12 +891,6 @@ func wnd(h, m, w, l uintptr) uintptr {
 		observeMainPlacement(h)
 		return 0
 	case 0x05: // WM_SIZE
-		if w == 2 && placementReady && call("IsZoomed", h) != 0 {
-			// Also reject a direct ShowWindow(SW_MAXIMIZE) request.
-			call("ShowWindow", h, 9) // SW_RESTORE
-			refitFixedMainWindow(h, nil, 0)
-			return 0
-		}
 		if w == 1 {
 			flushMainPlacement(h)
 			if win != 0 && trayReady {
@@ -1036,6 +1026,8 @@ func wnd(h, m, w, l uintptr) uintptr {
 		} // The journal remains if Windows prevents restoration.
 		return 0
 	case 0x10:
+		endDashboardSplit(h, true)
+		_ = flushDashboardPanels()
 		observeMainPlacement(h)
 		flushMainPlacement(h)
 		retryTray()
@@ -1047,6 +1039,8 @@ func wnd(h, m, w, l uintptr) uintptr {
 		return 0
 	case 2:
 		activeRouteProbe.bind(routeProbeKey{})
+		endDashboardSplit(h, true)
+		_ = flushDashboardPanels()
 		flushMainPlacement(h)
 		if trayReady {
 			trayCommand(2)
@@ -1107,6 +1101,7 @@ func main() {
 		message("Не удалось зарегистрировать окно", 0x10)
 		return
 	}
+	initDashboardPanels()
 	x, y, width, height := mainWindowBounds()
 	win = call("CreateWindowExW", mainWindowExStyle, uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(utf(mainWindowTitle()))), mainWindowStyle, uintptr(x), uintptr(y), uintptr(width), uintptr(height), 0, 0, instance, 0)
 	if win == 0 {

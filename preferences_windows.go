@@ -312,7 +312,7 @@ func settingsMenu() {
 	case idCheckComponents:
 		checkComponentsInJournal()
 	case idComponentUpdates:
-		startComponentUpdateCheck(true)
+		openComponentUpdateOverview()
 	case idAppUpdate:
 		handleAppUpdateMenu()
 	case idPrepareFilterPackage:

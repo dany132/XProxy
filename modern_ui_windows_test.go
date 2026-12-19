@@ -135,7 +135,7 @@ func TestModernWindowRendering(t *testing.T) {
 				defer gdi.NewProc("DeleteObject").Call(*brushes[i])
 			}
 			frame := mainFrame(systemDPI())
-			w, h := scaleMain(mainClientWidth), scaleMain(mainClientHeight)
+			w, h := scaleMain(mainMinClientWidth), scaleMain(mainClientHeight)
 			win = call("CreateWindowExW", mainWindowExStyle, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(utf(mainWindowTitle()))), mainWindowStyle, 0, 0, uintptr(w+int(frame.right-frame.left)), uintptr(h+int(frame.bottom-frame.top)), 0, 0, instance, 0)
 			if win == 0 {
 				t.Fatal("cannot create hidden window")
@@ -497,18 +497,13 @@ func checkDashboardCaptionContract(t *testing.T, h uintptr) {
 		}
 	}
 	menu := call("GetSystemMenu", h, 0)
-	for _, cmd := range []uintptr{0xf010, 0xf020, 0xf060} { // SC_MOVE, SC_MINIMIZE, SC_CLOSE
+	for _, cmd := range []uintptr{0xf010, 0xf020, 0xf060, 0xf000, 0xf030} { // SC_MOVE, SC_MINIMIZE, SC_CLOSE, SC_SIZE, SC_MAXIMIZE
 		if state := uint32(call("GetMenuState", menu, cmd, 0)); menu == 0 || state == 0xffffffff || state&3 != 0 {
 			t.Fatalf("missing native system command %x", cmd)
 		}
 	}
-	for _, cmd := range []uintptr{0xf000, 0xf030} { // SC_SIZE, SC_MAXIMIZE
-		if state := uint32(call("GetMenuState", menu, cmd, 0)); state != 0xffffffff && state&3 == 0 {
-			t.Fatalf("native system command %x must not be enabled", cmd)
-		}
-	}
-	if style := call("GetWindowLongPtrW", h, ^uintptr(15)); style&0x00cf0000 != 0x00ca0000 {
-		t.Fatalf("window should retain the native caption, move/minimize and close, not resizing/maximization: %#x", style)
+	if style := call("GetWindowLongPtrW", h, ^uintptr(15)); style&0x00cf0000 != 0x00cf0000 {
+		t.Fatalf("window should retain the native caption, move/minimize and close, sizing/maximization: %#x", style)
 	}
 }
 

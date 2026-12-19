@@ -8,12 +8,14 @@ import (
 )
 
 const (
-	mainWindowStyle = 0x02CA0000 // WS_CLIPCHILDREN | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+	mainWindowStyle = 0x02CF0000 // WS_CLIPCHILDREN | WS_OVERLAPPEDWINDOW
 	// With the iconless main class, this native frame has a compact caption.
 	// Shell icon queries remain separate from non-client layout.
 	mainWindowExStyle = 0x00000001 // WS_EX_DLGMODALFRAME
 	mainClientWidth   = 954
 	mainClientHeight  = 809
+	// Keep the 954-DIP layout grid; stretch its controls into the new space.
+	mainMinClientWidth = (mainClientWidth*6 + 2) / 5 // 1145 DIP, nearest whole DIP to +20%.
 )
 
 var mainUIScale = 1000
@@ -36,7 +38,7 @@ func enableMainDPI() {
 func mainScaleForWorkArea(width, height int) int { return mainScaleForDPI(width, height, 96) }
 
 func mainScaleForDPI(width, height, dpi int) int {
-	return max(1, min(max(96, dpi)*1000/96, width*1000/mainClientWidth, height*1000/mainClientHeight))
+	return max(1, min(max(96, dpi)*1000/96, width*1000/mainMinClientWidth, height*1000/mainClientHeight))
 }
 
 func scaleMain(value int) int { return value * mainUIScale / 1000 }
@@ -80,27 +82,20 @@ func mainWindowDPI(h uintptr) int {
 	return systemDPI()
 }
 
-func removeMainSizingCommands(h uintptr) {
-	if menu := call("GetSystemMenu", h, 0); menu != 0 {
-		call("DeleteMenu", menu, 0xf000, 0) // SC_SIZE, MF_BYCOMMAND
-		call("DeleteMenu", menu, 0xf030, 0) // SC_MAXIMIZE
-	}
-}
-
 func mainWindowBounds() (x, y, width, height int) {
 	dpi := systemDPI()
 	saved := loadMainPlacement(placementPath())
 	var monitor uintptr
 	if saved.hasPosition() {
-		// Choose the monitor using only the remembered origin, not the
-		// dimensions of an old resizable or maximized window.
+		// An old restored or detached window must not move this origin
+		// to another monitor just because its historical bounds were larger.
 		r := windowRect{left: int32(saved.X), top: int32(saved.Y), right: int32(saved.X + 1), bottom: int32(saved.Y + 1)}
 		monitor = call("MonitorFromRect", uintptr(unsafe.Pointer(&r)), 2)
 	}
 	work := mainWorkArea(monitor)
-	scale, fixedW, fixedH := mainFixedInWork(work, dpi)
+	scale, minW, minH := mainResizableInWork(work, dpi)
 	mainUIScale = scale
-	mainPlacement = fitMainPlacement(saved, work, fixedW, fixedH, dpi)
+	mainPlacement = fitMainPlacement(saved, work, minW, minH, dpi)
 	lastSavedPlacement = saved
 	p := mainPlacement
 	return p.X, p.Y, p.Width, p.Height

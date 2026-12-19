@@ -83,3 +83,21 @@ func TestComponentGeoFileStateDistinguishesSeparatePreparedFiles(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestComponentOverviewActionsRespectVerifiedOffersAndSession(t *testing.T) {
+	r := &componentCheckResult{local: componentLocalOverview{geosite: "Не подготовлен", geoip: "Не подготовлен"}}
+	r.xray = componentUpdate{Found: true, Package: componentAsset{Name: xrayWindowsAsset, Size: 4096, Digest: "sha256:" + strings.Repeat("a", 64)}}
+	r.filter.FilterZIPReady = true
+	if got := overviewActions(r, false, false, true, true); !got.xray || !got.filter || !got.geo {
+		t.Fatalf("available actions not shown: %+v", got)
+	}
+	if got := overviewActions(r, false, false, false, true); got.xray || got.geo || !got.filter {
+		t.Fatalf("connected session policy: %+v", got)
+	}
+	if got := overviewActions(r, true, false, true, true); got != (componentOverviewActions{}) {
+		t.Fatalf("an action was offered during a check: %+v", got)
+	}
+	if got := overviewActions(r, false, true, true, true); got != (componentOverviewActions{}) {
+		t.Fatalf("an action was offered while busy: %+v", got)
+	}
+}

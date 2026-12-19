@@ -191,3 +191,28 @@ func TestStartupUpdateNoticeUnconfiguredTimeoutAndNoOffers(t *testing.T) {
 		t.Fatalf("no offers must settle silently: %q, %t", s, ready)
 	}
 }
+
+func TestOverviewFindsVerifiedFilterZIPEvenWithPreferredInstaller(t *testing.T) {
+	rel := releaseFixture(t, filterRepo, "v2.11.0", "ProxiFyre-2.11.0-win-x64-setup.exe", []byte("setup"))
+	zip := releaseFixture(t, filterRepo, "v2.11.0", filterZipName("2.11.0"), []byte("fixture"))
+	check := func(r componentRelease, current string) componentUpdate {
+		b, _ := json.Marshal(r)
+		c := &http.Client{Transport: updatesFixture(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Host != "api.github.com" {
+				t.Fatal("unexpected host")
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(b)))}, nil
+		})}
+		return getComponentUpdate(context.Background(), c, filterRepo, current)
+	}
+	if r := check(rel, "2.10.1"); r.FilterZIPReady || !r.Found {
+		t.Fatalf("unverified ZIP offered: %+v", r)
+	}
+	rel.Assets = append(rel.Assets, zip.Assets[0])
+	if r := check(rel, "2.10.1"); !r.FilterZIPReady || r.Package.Name != rel.Assets[0].Name {
+		t.Fatalf("ZIP hint changed existing installer policy: %+v", r)
+	}
+	if r := check(rel, "2.11.0"); r.FilterZIPReady {
+		t.Fatal("unneeded download offered")
+	}
+}

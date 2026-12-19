@@ -36,13 +36,13 @@ func TestProgramColumnsHideServerAndPreserveCompletePath(t *testing.T) {
 	}
 }
 
-func TestFixedMainWindowControls(t *testing.T) {
+func TestResizableMainWindowControls(t *testing.T) {
 	t.Setenv("ProgramFiles", t.TempDir())
 	t.Setenv("LOCALAPPDATA", t.TempDir())
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	instance := moduleHandle()
-	class := utf("XProxyFixedWindowSmokeTest")
+	class := utf("XProxyResizableWindowSmokeTest")
 	proc := syscall.NewCallback(func(h, m, w, l uintptr) uintptr {
 		if m == 2 {
 			return 0
@@ -70,36 +70,43 @@ func TestFixedMainWindowControls(t *testing.T) {
 	}()
 	makeUI()
 	style := call("GetWindowLongPtrW", win, ^uintptr(15)) // GWL_STYLE = -16
-	const forbiddenStyles = 0x00040000 | 0x00010000       // WS_THICKFRAME | WS_MAXIMIZEBOX
+	const resizableStyles = 0x00040000 | 0x00010000       // WS_THICKFRAME | WS_MAXIMIZEBOX
 	const nativeControls = 0x00c00000 | 0x00080000 | 0x00020000
-	if style&forbiddenStyles != 0 || style&nativeControls != nativeControls {
-		t.Fatalf("main window is not fixed or lost native controls; style=%#x", style)
+	if style&resizableStyles != resizableStyles || style&nativeControls != nativeControls {
+		t.Fatalf("main window is not resizable or lost native controls; style=%#x", style)
 	}
-	var minMax windowMinMax
+	minMax := windowMinMax{maxTrack: point{4000, 3000}}
 	send(win, 0x24, 0, uintptr(unsafe.Pointer(&minMax)))
-	if minMax.minTrack != (point{int32(w), int32(h)}) || minMax.maxTrack != minMax.minTrack {
-		t.Errorf("track limits do not fix the initial window size: %+v, initial=%dx%d", minMax, w, h)
+	if minMax.minTrack != (point{int32(w), int32(h)}) || minMax.maxTrack != (point{4000, 3000}) {
+		t.Errorf("track limits do not preserve the larger initial minimum and the native maximum: %+v, initial=%dx%d", minMax, w, h)
 	}
-	var before, after windowRect
+	var before windowRect
 	call("GetWindowRect", win, uintptr(unsafe.Pointer(&before)))
 	const systemCommand = 0x112
-	send(win, systemCommand, 0xf000, 0) // SC_SIZE
-	send(win, systemCommand, 0xf030, 0) // SC_MAXIMIZE
-	send(win, 0xa3, 2, 0)               // double click on the native caption
-	call("GetWindowRect", win, uintptr(unsafe.Pointer(&after)))
-	if after != before || call("IsZoomed", win) != 0 {
-		t.Fatalf("manual sizing changed the main window: %v -> %v", before, after)
-	}
 	for _, p := range []point{{before.left + 1, before.top + 1}, {before.right - 2, before.bottom - 2}} {
-		if hit := send(win, 0x84, 0, panelMouseParam(int(p.X), int(p.Y))); hit >= 10 && hit <= 17 {
-			t.Fatalf("fixed frame still offers a sizing handle at %v (hit %d)", p, hit)
+		if hit := send(win, 0x84, 0, panelMouseParam(int(p.X), int(p.Y))); hit < 10 || hit > 17 {
+			t.Fatalf("resizable frame has no sizing handle at %v (hit %d)", p, hit)
 		}
 	}
 	var client windowRect
 	call("GetClientRect", win, uintptr(unsafe.Pointer(&client)))
-	if client.right != int32(scaleMain(mainClientWidth)) || client.bottom != int32(scaleMain(mainClientHeight)) {
+	if client.right != int32(scaleMain(mainMinClientWidth)) || client.bottom != int32(scaleMain(mainClientHeight)) {
 		t.Errorf("unexpected client size: %v", client)
 	}
+	// Check the controls consume the additional width, rather than a blank 191-DIP strip.
+	remove := controlClientRect(win, controls[idDelRule])
+	if gap := int(client.right - remove.right); gap > scaleMain(45) || gap < scaleMain(40) {
+		t.Errorf("rules footer leaves an unexpected right margin: %d", gap)
+	}
+	send(win, systemCommand, 0xf030, 0) // SC_MAXIMIZE
+	if call("IsZoomed", win) == 0 {
+		t.Fatal("maximize did not use the native window frame")
+	}
+	send(win, systemCommand, 0xf120, 0) // SC_RESTORE
+	if call("IsZoomed", win) != 0 {
+		t.Fatal("restore did not return to normal size")
+	}
+	call("GetClientRect", win, uintptr(unsafe.Pointer(&client)))
 	labels := map[string]uintptr{}
 	for child := call("GetWindow", win, 5); child != 0; child = call("GetWindow", child, 2) {
 		caption := textOf(child)
@@ -165,6 +172,6 @@ func TestFixedMainWindowControls(t *testing.T) {
 			t.Errorf("control %d lost vertical scroll", id)
 		}
 	}
-	checkFixedDashboardGutters(t, win)
-	checkFixedProgramWindow(t, win)
+	checkInteractiveDashboardSplits(t, win)
+	checkResizableProgramWindow(t, win)
 }

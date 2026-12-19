@@ -11,39 +11,48 @@ import (
 	"unsafe"
 )
 
-func TestFixedPlacementUsesOnlyTheSavedPosition(t *testing.T) {
-	saved := savedMainPlacement{X: -4200, Y: -120, Width: 1550, Height: 1010, DPI: 96, Maximized: true}
-	work := windowRect{left: 100, top: 50, right: 1300, bottom: 750}
-	got := fitMainPlacement(saved, work, 954, 809, 96)
-	if want := (savedMainPlacement{X: 223, Y: 50, Width: 954, Height: 700, DPI: 96}); got != want {
-		t.Fatalf("detached monitor did not recenter the fixed layout: %+v; want %+v", got, want)
+func TestResizablePlacementRestoresSizeAndClampsToMinimum(t *testing.T) {
+	work := windowRect{left: -1600, top: 100, right: 500, bottom: 1600}
+	saved := savedMainPlacement{X: -1400, Y: 200, Width: 1100, Height: 900, DPI: 96, Maximized: true}
+	got := fitMainPlacement(saved, work, 1145, 809, 120)
+	if want := (savedMainPlacement{X: -1400, Y: 200, Width: 1375, Height: 1125, DPI: 120, Maximized: true}); got != want {
+		t.Fatalf("size/position not restored from the saved DPI: %+v; want %+v", got, want)
 	}
-	work = windowRect{left: -1600, top: 100, right: 500, bottom: 1600}
-	saved = savedMainPlacement{X: -1400, Y: 200, Width: 1000, Height: 900, DPI: 96, Maximized: true}
-	got = fitMainPlacement(saved, work, 1100, 1000, 120)
-	if want := (savedMainPlacement{X: -1400, Y: 200, Width: 1100, Height: 1000, DPI: 120}); got != want {
-		t.Fatalf("saved size/maximized affected the fixed size on another DPI: %+v; want %+v", got, want)
+	saved.Width, saved.Height, saved.Maximized = 954, 809, false
+	if got := fitMainPlacement(saved, work, 1145, 809, 96); got.Width != 1145 || got.Height != 809 {
+		t.Fatalf("0.7.13 placement must open at least at the new minimum: %+v", got)
 	}
 	saved.X, saved.Y, saved.Width, saved.Height = 300, 1490, -1, 0
-	got = fitMainPlacement(saved, work, 1100, 1000, 120)
-	if got.X != -600 || got.Y != 600 || got.Width != 1100 || got.Height != 1000 || got.Maximized {
+	if got := fitMainPlacement(saved, work, 1145, 809, 96); got.X != -645 || got.Y != 791 || got.Width != 1145 || got.Height != 809 || got.Maximized {
 		t.Fatalf("valid origin or work-area clamp lost because old size is invalid: %+v", got)
+	}
+	saved = savedMainPlacement{X: -4200, Y: -120, Width: 1550, Height: 1010, DPI: 96}
+	work = windowRect{left: 100, top: 50, right: 1300, bottom: 750}
+	got = fitMainPlacement(saved, work, 1145, 809, 96)
+	if want := (savedMainPlacement{X: 100, Y: 50, Width: 1200, Height: 700, DPI: 96}); got != want {
+		t.Fatalf("detached monitor did not recenter within the work area: %+v; want %+v", got, want)
 	}
 }
 
-func TestFixedWindowFitsWorkAreaAtSeveralDPI(t *testing.T) {
+func TestResizableMinimumFitsWorkAreaAtSeveralDPI(t *testing.T) {
+	if mainClientWidth != 954 || mainMinClientWidth != 1145 || mainClientHeight != 809 {
+		t.Fatalf("the minimum must be 191 DIP wider than 0.7.13 with the same height")
+	}
 	for _, dpi := range []int{96, 120, 144, 192} {
 		frame := mainFrame(dpi)
 		fw, fh := int(frame.right-frame.left), int(frame.bottom-frame.top)
 		for _, work := range []windowRect{{left: -1700, top: 60, right: 1800, bottom: 2200}, {left: 100, top: 45, right: 825, bottom: 600}} {
 			width, height := int(work.right-work.left), int(work.bottom-work.top)
-			scale, w, h := mainFixedInWork(work, dpi)
+			scale, w, h := mainResizableInWork(work, dpi)
 			if scale < 1 || scale > dpi*1000/96 || w > width || h > height ||
-				w-fw != mainClientWidth*scale/1000 || h-fh != mainClientHeight*scale/1000 {
-				t.Fatalf("fixed size %dx%d (scale %d) does not fit %v at DPI %d", w, h, scale, work, dpi)
+				w-fw != mainMinClientWidth*scale/1000 || h-fh != mainClientHeight*scale/1000 {
+				t.Fatalf("minimum %dx%d (scale %d) does not fit %v at DPI %d", w, h, scale, work, dpi)
 			}
 			if width > 3000 && scale != dpi*1000/96 {
 				t.Fatalf("normal display did not get the requested DPI %d: %d", dpi, scale)
+			}
+			if width < 1000 && scale >= 1000 {
+				t.Fatalf("small work area failed to reduce the layout scale: %d", scale)
 			}
 		}
 	}
@@ -63,7 +72,7 @@ func TestPlacementPersistenceWritesNormalPosition(t *testing.T) {
 	rememberMainPlacement(windowRect{left: 34, top: 50, right: 1071, bottom: 950}, 96)
 	flushMainPlacement(0)
 	if got := loadMainPlacement(placementPath()); got != p {
-		t.Fatalf("saved fixed placement: %+v expected %+v", got, p)
+		t.Fatalf("saved normal placement: %+v expected %+v", got, p)
 	}
 	if err := os.WriteFile(placementPath(), []byte("damaged"), 0600); err != nil {
 		t.Fatal(err)
@@ -93,7 +102,7 @@ func TestProgramSearchUsesVisibleToRealIndex(t *testing.T) {
 	}
 }
 
-func checkFixedProgramWindow(t *testing.T, h uintptr) {
+func checkResizableProgramWindow(t *testing.T, h uintptr) {
 	t.Helper()
 	t.Setenv("ProgramFiles", t.TempDir())
 	t.Setenv("LOCALAPPDATA", t.TempDir())
@@ -139,7 +148,7 @@ func checkFixedProgramWindow(t *testing.T, h uintptr) {
 	for id, control := range controls {
 		item := controlClientRect(h, control)
 		if item.right > client.right || item.bottom > client.bottom || item.left < 0 || item.top < 0 {
-			t.Errorf("fixed control %d escaped the client area: %v vs %v", id, item, client)
+			t.Errorf("resizable control %d escaped the client area: %v vs %v", id, item, client)
 		}
 	}
 }
