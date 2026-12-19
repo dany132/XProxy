@@ -28,7 +28,7 @@ type windowMinMax struct {
 const placementTimerID = 12
 
 var mainPlacement, lastSavedPlacement savedMainPlacement
-var placementReady, placementMoving, firstMainShow bool
+var placementReady, placementMoving, firstMainShow, refittingMainWindow bool
 var mainLayoutItems []mainLayoutItem
 var mainLayoutCollecting bool
 var mainLayoutWidth, mainLayoutHeight, mainColumnExtra, mainDesignScale int
@@ -98,7 +98,7 @@ func currentWorkArea(h uintptr) windowRect {
 	return mainWorkArea(call("MonitorFromWindow", h, 2)) // nearest, including minimized
 }
 
-func mainMinInWork(work windowRect, dpi int) (scale, w, h int) {
+func mainFixedInWork(work windowRect, dpi int) (scale, w, h int) {
 	frame := mainFrame(dpi)
 	fw, fh := int(frame.right-frame.left), int(frame.bottom-frame.top)
 	availW, availH := int(work.right-work.left), int(work.bottom-work.top)
@@ -108,26 +108,24 @@ func mainMinInWork(work windowRect, dpi int) (scale, w, h int) {
 	return
 }
 
-func (p savedMainPlacement) valid() bool {
-	return p.DPI >= 48 && p.DPI <= 768 && p.Width >= 100 && p.Width <= 32768 && p.Height >= 100 && p.Height <= 32768 &&
-		p.X >= -65536 && p.X <= 65536 && p.Y >= -65536 && p.Y <= 65536
+func (p savedMainPlacement) hasPosition() bool {
+	// DPI is a presence marker from the existing on-disk format. Size and
+	// maximized state from that format must not influence the fixed window.
+	return p.DPI >= 48 && p.DPI <= 768 && p.X >= -65536 && p.X <= 65536 && p.Y >= -65536 && p.Y <= 65536
 }
 
-func fitMainPlacement(p savedMainPlacement, work windowRect, minWidth, minHeight, dpi int) savedMainPlacement {
+func (p savedMainPlacement) valid() bool {
+	return p.hasPosition() && p.Width >= 100 && p.Width <= 32768 && p.Height >= 100 && p.Height <= 32768
+}
+
+func fitMainPlacement(saved savedMainPlacement, work windowRect, fixedWidth, fixedHeight, dpi int) savedMainPlacement {
 	left, top, right, bottom := int(work.left), int(work.top), int(work.right), int(work.bottom)
 	width, height := max(1, right-left), max(1, bottom-top)
-	minWidth, minHeight = min(width, max(1, minWidth)), min(height, max(1, minHeight))
-	if !p.valid() {
-		return savedMainPlacement{X: left + (width-minWidth)/2, Y: top + (height-minHeight)/2, Width: minWidth, Height: minHeight, DPI: dpi}
-	}
-	// Preserve the saved size in logical units across system DPI changes.
-	p.Width = max(minWidth, min(width, (p.Width*dpi+p.DPI/2)/p.DPI))
-	p.Height = max(minHeight, min(height, (p.Height*dpi+p.DPI/2)/p.DPI))
-	p.DPI = dpi
-	if p.X+p.Width <= left || p.X >= right || p.Y+p.Height <= top || p.Y >= bottom {
+	p := savedMainPlacement{Width: min(width, max(1, fixedWidth)), Height: min(height, max(1, fixedHeight)), DPI: dpi}
+	if !saved.hasPosition() || saved.X+p.Width <= left || saved.X >= right || saved.Y+p.Height <= top || saved.Y >= bottom {
 		p.X, p.Y = left+(width-p.Width)/2, top+(height-p.Height)/2
 	} else {
-		p.X, p.Y = max(left, min(right-p.Width, p.X)), max(top, min(bottom-p.Height, p.Y))
+		p.X, p.Y = max(left, min(right-p.Width, saved.X)), max(top, min(bottom-p.Height, saved.Y))
 	}
 	return p
 }
@@ -148,28 +146,24 @@ func loadMainPlacement(path string) (p savedMainPlacement) {
 	}
 	defer f.Close()
 	b, err := io.ReadAll(io.LimitReader(f, 4097))
-	if err != nil || len(b) > 4096 || json.Unmarshal(b, &p) != nil || !p.valid() {
+	if err != nil || len(b) > 4096 || json.Unmarshal(b, &p) != nil || !p.hasPosition() {
 		return savedMainPlacement{}
 	}
 	return p
 }
-func rememberMainPlacement(rect windowRect, maximized bool, dpi int) {
-	if !maximized {
-		next := savedMainPlacement{X: int(rect.left), Y: int(rect.top), Width: int(rect.right - rect.left), Height: int(rect.bottom - rect.top), DPI: dpi}
-		if next.valid() {
-			mainPlacement = next
-		}
+func rememberMainPlacement(rect windowRect, dpi int) {
+	next := savedMainPlacement{X: int(rect.left), Y: int(rect.top), Width: int(rect.right - rect.left), Height: int(rect.bottom - rect.top), DPI: dpi}
+	if next.valid() {
+		mainPlacement = next
 	}
-	mainPlacement.Maximized = maximized
 }
 func observeMainPlacement(h uintptr) {
-	if !placementReady || firstMainShow || call("IsIconic", h) != 0 {
+	if !placementReady || firstMainShow || call("IsIconic", h) != 0 || call("IsZoomed", h) != 0 {
 		return
 	}
-	zoomed := call("IsZoomed", h) != 0
 	var r windowRect
-	if zoomed || call("GetWindowRect", h, uintptr(unsafe.Pointer(&r))) != 0 {
-		rememberMainPlacement(r, zoomed, systemDPI())
+	if call("GetWindowRect", h, uintptr(unsafe.Pointer(&r))) != 0 {
+		rememberMainPlacement(r, mainWindowDPI(h))
 	}
 	if !placementMoving && mainPlacement != lastSavedPlacement {
 		call("SetTimer", h, placementTimerID, 700, 0)
@@ -192,37 +186,64 @@ func flushMainPlacement(h uintptr) {
 		lastSavedPlacement = mainPlacement
 	}
 }
-func applyMainMinimum(h, l uintptr) {
+func applyMainFixedTrack(h, l uintptr) {
 	if l == 0 {
 		return
 	}
 	m := (*windowMinMax)(unsafe.Pointer(l))
-	_, w, hgt := mainMinInWork(currentWorkArea(h), systemDPI())
-	m.minTrack = point{int32(w), int32(hgt)}
-	// Windows sets the maximum workspace including theme-dependent invisible borders.
+	_, width, height := mainFixedInWork(currentWorkArea(h), mainWindowDPI(h))
+	m.minTrack = point{int32(width), int32(height)}
+	m.maxTrack = m.minTrack
+}
+
+// Refit at an environment change or at the end of a move, not on every
+// pointer event. Moving the fixed window onto a small monitor and restoring
+// it from the tray must not leave the bottom controls off-screen.
+func refitFixedMainWindow(h uintptr, suggested *windowRect, dpi int) {
+	if !placementReady || h == 0 || h != win || refittingMainWindow ||
+		call("IsIconic", h) != 0 || call("IsZoomed", h) != 0 {
+		return
+	}
+	refittingMainWindow = true
+	defer func() { refittingMainWindow = false }()
+	if dpi == 0 {
+		dpi = mainWindowDPI(h)
+	}
+	var current windowRect
+	if call("GetWindowRect", h, uintptr(unsafe.Pointer(&current))) == 0 {
+		return
+	}
+	origin, work := current, currentWorkArea(h)
+	if suggested != nil {
+		origin = *suggested
+		work = mainWorkArea(call("MonitorFromRect", uintptr(unsafe.Pointer(&origin)), 2))
+	}
+	scale, width, height := mainFixedInWork(work, dpi)
+	p := fitMainPlacement(savedMainPlacement{X: int(origin.left), Y: int(origin.top), DPI: dpi}, work, width, height, dpi)
+	scaleChanged := scale != mainDesignScale
+	mainDesignScale = scale
+	if p.X != int(current.left) || p.Y != int(current.top) ||
+		p.Width != int(current.right-current.left) || p.Height != int(current.bottom-current.top) {
+		const flags = 0x0004 | 0x0010 // SWP_NOZORDER | SWP_NOACTIVATE
+		call("SetWindowPos", h, 0, uintptr(p.X), uintptr(p.Y), uintptr(p.Width), uintptr(p.Height), flags)
+	}
+	layoutDashboardWindow(h, scaleChanged)
+	observeMainPlacement(h)
 }
 
 func showRememberedMainWindow(h uintptr) {
 	// Not all ShowWindow modes notify children with WM_SHOWWINDOW.
-	defer func() { restoreJournalBackground(controls[idLog]) }()
-	if firstMainShow {
+	defer func() { repaintJournalAfterShow(controls[idLog]) }()
+	switch {
+	case firstMainShow:
 		firstMainShow = false
-		if mainPlacement.Maximized {
-			call("ShowWindow", h, 3)
-		} else {
-			call("ShowWindow", h, 1)
-		}
-		return
-	}
-	if call("IsIconic", h) != 0 {
-		if mainPlacement.Maximized {
-			call("ShowWindow", h, 3)
-		} else {
-			call("ShowWindow", h, 9)
-		}
-	} else {
+		call("ShowWindow", h, 1)
+	case call("IsIconic", h) != 0 || call("IsZoomed", h) != 0:
+		call("ShowWindow", h, 9)
+	default:
 		call("ShowWindow", h, 5)
 	}
+	refitFixedMainWindow(h, nil, 0)
 }
 
 func layoutMainWindow(h uintptr) { layoutDashboardWindow(h, false) }
@@ -251,7 +272,6 @@ func layoutDashboardWindow(h uintptr, force bool) {
 	var moves [48]dashboardChildMove
 	changed := moves[:0]
 	var journalView journalResizeState
-	journalMoved := false
 	for _, e := range mainLayoutItems {
 		want := dashboardPosition(e)
 		old := dashboardChildRect(h, e.hwnd)
@@ -259,7 +279,6 @@ func layoutDashboardWindow(h uintptr, force bool) {
 			continue
 		}
 		if e.id == idLog {
-			journalMoved = true
 			if old.right-old.left != want.right-want.left || old.bottom-old.top != want.bottom-want.top {
 				journalView = captureJournalResize(e.hwnd)
 			}
@@ -272,19 +291,10 @@ func layoutDashboardWindow(h uintptr, force bool) {
 		restoreJournalResize(journalView)
 	}
 
-	// Update the exposed parent and children together. Splitter drags leave
-	// the entire fixed status strip outside the update region.
-	if !fullClient {
-		if len(changed) == 0 {
-			return
-		}
-		rc.top = int32(scaleMain(dashboardPaneY))
-		if !journalMoved {
-			// A left/right split doesn't change the journal's position or size.
-			// Leave its RichEdit child outside this frame's invalidation, too.
-			_, horizontal := dashboardSplitRects()
-			rc.bottom = horizontal.bottom
-		}
+	// Update the exposed parent and children together. Keep the saved list
+	// and journal scroll positions when DPI or the work area changes.
+	if !fullClient && len(changed) == 0 {
+		return
 	}
 	const flags = 0x01 | 0x04 | 0x80 // RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN
 	call("RedrawWindow", h, uintptr(unsafe.Pointer(&rc)), 0, flags)

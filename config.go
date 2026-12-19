@@ -21,9 +21,18 @@ type Profile struct {
 	SubscriptionStale    bool   `json:",omitempty"`
 }
 type Rule struct{ Path, ProfileID string }
+
+// Machine-local metadata, derived from Windows package registration rather
+// than imported settings. The map key is the saved rule's exact path.
+type programPackageIdentity struct {
+	Family      string
+	RelativeExe string
+}
+
 type State struct {
 	Profiles          []Profile
 	Rules             []Rule
+	ProgramPackages   map[string]programPackageIdentity `json:",omitempty"`
 	SelectedProfileID string
 	DNS               DNSSettings
 	Subscriptions     []Subscription `json:",omitempty"`
@@ -39,6 +48,22 @@ func globalServer(s State) string {
 		}
 	}
 	return ""
+}
+
+// Adding a program must use the already selected global server, not a row
+// that happened to be highlighted while browsing the server list.
+func serverForNewProgramRule(s State, highlighted int) (Profile, bool) {
+	if selected := globalServer(s); selected != "" {
+		for _, p := range s.Profiles {
+			if p.ID == selected {
+				return p, true
+			}
+		}
+	}
+	if highlighted >= 0 && highlighted < len(s.Profiles) && s.Profiles[highlighted].ID != "" {
+		return s.Profiles[highlighted], true
+	}
+	return Profile{}, false
 }
 
 func ruleProfileIDs(rules []Rule) []string {

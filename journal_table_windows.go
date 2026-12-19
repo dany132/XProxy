@@ -31,7 +31,7 @@ func classifyJournal(stamp, raw string, failed bool) journalEntry {
 	}
 	switch {
 	case strings.HasSuffix(raw, " · Маршрут: прокси") && strings.Count(raw, " · ") >= 2 && strings.Contains(raw, " → "):
-		entry.event, entry.details, entry.component = "Маршрут: прокси", strings.TrimSuffix(raw, " · Маршрут: прокси"), "Xray"
+		entry.event, entry.details, entry.component = "Передано прокси", strings.TrimSuffix(raw, " · Маршрут: прокси"), "Xray"
 	case failed && strings.Contains(raw, " → ") && (strings.Contains(raw, " · TCP · Ошибка: ") || strings.Contains(raw, " · UDP · Ошибка: ")):
 		entry.component = "Xray"
 	case strings.HasPrefix(raw, "Сетевой фильтр · "):
@@ -79,6 +79,7 @@ type journalTableView struct {
 	bytes                int
 	nativeLength         uintptr
 	errorsOnly, external bool
+	placeholder          bool
 }
 
 var journalTable journalTableView
@@ -201,11 +202,16 @@ func withJournalDC(h uintptr, run func(uintptr)) {
 }
 
 func journalSetColor(h uintptr, failed bool) {
-	cf := journalFormat{mask: 0x40000001, color: textColorLight}
-	cf.size = uint32(unsafe.Sizeof(cf))
+	color := textColorLight
 	if failed {
-		cf.color = errorText
+		color = errorText
 	}
+	journalSetTextColor(h, uintptr(color))
+}
+
+func journalSetTextColor(h uintptr, color uintptr) {
+	cf := journalFormat{mask: 0x40000001, color: uint32(color)}
+	cf.size = uint32(unsafe.Sizeof(cf))
 	send(h, 0x444, 1, uintptr(unsafe.Pointer(&cf))) // EM_SETCHARFORMAT, SCF_SELECTION
 }
 
@@ -224,7 +230,7 @@ func (v *journalTableView) updateWidth(h uintptr, cols journalColumns) {
 		// fixtures). Do not discard text that this journal did not originate.
 		v.external = true
 	}
-	if !v.external && len(v.entries) != 0 {
+	if !v.external {
 		v.render(h)
 	}
 	if win != 0 {
@@ -271,10 +277,23 @@ func (v *journalTableView) render(h uintptr) {
 			}
 			line++
 		}
+		v.placeholder = line == 0
+		if v.placeholder {
+			// The hint is not part of the structured history or its copy command.
+			if v.errorsOnly {
+				rows.WriteString("Пока нет ошибок")
+			} else {
+				rows.WriteString("Пока нет событий")
+			}
+		}
 		setText(h, rows.String())
 		send(h, 0xb1, 0, ^uintptr(0))
 		journalSetTabs(h, dc, v.cols)
-		journalSetColor(h, false)
+		if v.placeholder {
+			journalSetTextColor(h, secondaryText)
+		} else {
+			journalSetColor(h, false)
+		}
 		for _, i := range failed {
 			a := send(h, 0xbb, uintptr(i), 0)
 			b := send(h, 0xbb, uintptr(i+1), 0)
@@ -305,6 +324,10 @@ func (v *journalTableView) append(h uintptr, raw string, failed bool) bool {
 		return true
 	}
 	if !v.visible(e) {
+		return true
+	}
+	if v.placeholder {
+		v.render(h)
 		return true
 	}
 	current := captureJournalResize(h)
@@ -414,8 +437,22 @@ func journalFullText(entries []journalEntry) string {
 	return out.String()
 }
 
-// Invoked only by a user action; the local live log is not part of the
-// redacted diagnostics export and is not sent anywhere automatically.
+const journalCopyWarning = "В буфер обмена попадёт весь журнал, включая строки, скрытые фильтром. " +
+	"В нём могут быть адреса, имена программ, пути и другие личные данные. " +
+	"Если в Windows включена история или синхронизация буфера, текст может там сохраниться.\r\n\r\n" +
+	"Для отправки в поддержку лучше сохранить отчёт через «Настройки → Диагностика…».\r\n\r\n" +
+	"Скопировать весь журнал?"
+
+// The live log contains unredacted details and can outlive the application in
+// clipboard history. The caller must receive an explicit Yes before copying.
+func copyJournalAfterConfirmation(entries []journalEntry, ask func(string, uintptr) uintptr, copyToClipboard func(string) error) error {
+	const flags = 0x0004 | 0x0030 | 0x0100 // MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 (No).
+	if len(entries) == 0 || ask(journalCopyWarning, flags) != 6 { // IDYES
+		return nil
+	}
+	return copyToClipboard(journalFullText(entries))
+}
+
 func cycleJournalFilter() {
 	h := controls[idJournalFilter]
 	if h == 0 {
@@ -448,7 +485,7 @@ func cycleJournalFilter() {
 	case journalErrorsMenu:
 		setJournalErrorsOnly(true)
 	case journalCopyMenu:
-		if err := copyProgramPath(journalFullText(journalTable.entries)); err != nil {
+		if err := copyJournalAfterConfirmation(journalTable.entries, message, copyProgramPath); err != nil {
 			message(fmt.Sprintf("Не удалось скопировать журнал: %v", err), 0x30)
 		}
 	}

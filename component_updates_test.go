@@ -122,3 +122,72 @@ func TestComponentRedirectBlocksForeignHosts(t *testing.T) {
 		t.Fatal("API request allowed a redirect")
 	}
 }
+
+func TestComponentOfferSummaryDoesNotOverpromiseCompatibility(t *testing.T) {
+	u := componentUpdate{Found: true, Current: "1.0.0", Latest: "1.0.1", Package: componentAsset{Name: xrayWindowsAsset, Digest: "sha256:" + strings.Repeat("a", 64), Size: 100}}
+	if got := componentOfferSummary(xrayRepo, u); !strings.Contains(got, "совместимость проверяется при подготовке") {
+		t.Fatal(got)
+	}
+	u.Package.Digest = ""
+	if got := componentOfferSummary(xrayRepo, u); !strings.Contains(got, "пакет не подтверждён") {
+		t.Fatal(got)
+	}
+	if got := componentOfferSummary(filterRepo, u); !strings.Contains(got, "применимость к установленному драйверу не проверена") {
+		t.Fatal(got)
+	}
+}
+
+func TestStartupUpdateNoticeJoinsBothOrdersOnce(t *testing.T) {
+	for _, appFirst := range []bool{false, true} {
+		n := startupUpdateNotice{}
+		if s, ready := n.take(false); ready || s != "" {
+			t.Fatalf("notice before results: %q, %t", s, ready)
+		}
+		if appFirst {
+			n.recordApp("0.7.13")
+			n.recordApp("duplicate")
+		} else {
+			n.recordComponents("26.12.2", "2.11.0")
+			n.recordComponents("duplicate", "")
+		}
+		if s, ready := n.take(false); ready || s != "" {
+			t.Fatalf("notice before both checks complete: %q, %t", s, ready)
+		}
+		if appFirst {
+			n.recordComponents("26.12.2", "2.11.0")
+		} else {
+			n.recordApp("0.7.13")
+		}
+		if s, ready := n.take(false); !ready || s != "XProxy 0.7.13, Xray 26.12.2, ProxiFyre 2.11.0" {
+			t.Fatalf("missing or reordered versions: %q, %t", s, ready)
+		}
+		n.recordApp("late")
+		if s, ready := n.take(true); ready || s != "" {
+			t.Fatalf("a stale timer could repeat the notice: %q, %t", s, ready)
+		}
+	}
+}
+
+func TestStartupUpdateNoticeUnconfiguredTimeoutAndNoOffers(t *testing.T) {
+	var n startupUpdateNotice
+	n.recordApp("") // Unconfigured, failed, or up-to-date all settle the source.
+	n.recordComponents("", "2.11.0")
+	if s, ready := n.take(false); !ready || s != "ProxiFyre 2.11.0" {
+		t.Fatalf("an unavailable source suppressed the known release: %q, %t", s, ready)
+	}
+	n = startupUpdateNotice{}
+	n.recordApp("0.7.13")
+	if s, ready := n.take(true); !ready || s != "XProxy 0.7.13" {
+		t.Fatalf("a stalled component source blocked the known release: %q, %t", s, ready)
+	}
+	n.recordComponents("26.12.2", "")
+	if s, ready := n.take(false); ready || s != "" {
+		t.Fatalf("late result could repeat the startup notice: %q, %t", s, ready)
+	}
+	n = startupUpdateNotice{}
+	n.recordApp("")
+	n.recordComponents("", "")
+	if s, ready := n.take(false); !ready || s != "" {
+		t.Fatalf("no offers must settle silently: %q, %t", s, ready)
+	}
+}

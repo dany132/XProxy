@@ -27,19 +27,27 @@ func startConnectionsMode(s State, installed, existingOnly bool, before *browser
 		}
 	}
 	result := startConnectionsCoreMode(s, installed, existingOnly, filter)
-	if !auto || result.err != nil || result.run == nil {
+	if result.err != nil || result.run == nil {
+		return result
+	}
+	if !auto {
+		result.run.diagnosticStarted()
 		return result
 	}
 	if e := activateBrowserProxyExpected(result.run, before); e != nil {
+		result.run.recordDiagnostic(diagBrowserApplyFailed, diagUnknown, diagNoTransport, diagRouteUnknown)
 		if restore := recoverSession(); restore != nil {
+			result.run.recordDiagnostic(diagRecoveryFailed, diagUnknown, diagNoTransport, diagRouteUnknown)
 			result.run.updateResumeFailed = true
 			result.err = fmt.Errorf("%v; не удалось полностью восстановить прежние настройки: %w", e, restore)
 			return result
 		}
+		result.run.recordDiagnostic(diagRecoverySucceeded, diagUnknown, diagNoTransport, diagRouteUnknown)
 		result.run.stop()
 		cleanupRuntime()
 		return taskResult{err: e, stopped: true, programPaths: result.programPaths}
 	}
+	result.run.diagnosticStarted()
 	result.msg = "Правила сайтов применяются в браузерах, использующих прокси Windows."
 	if result.run.updateFallback != "" {
 		result.msg += " Новый Xray не прошёл запуск; используется встроенное ядро."

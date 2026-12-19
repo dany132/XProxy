@@ -11,43 +11,65 @@ import (
 	"unsafe"
 )
 
-func TestPlacementClampsDisconnectedMonitorAndShrinksForSmallDisplays(t *testing.T) {
-	p := savedMainPlacement{X: -4200, Y: -120, Width: 1550, Height: 1010, DPI: 96, Maximized: true}
+func TestFixedPlacementUsesOnlyTheSavedPosition(t *testing.T) {
+	saved := savedMainPlacement{X: -4200, Y: -120, Width: 1550, Height: 1010, DPI: 96, Maximized: true}
 	work := windowRect{left: 100, top: 50, right: 1300, bottom: 750}
-	got := fitMainPlacement(p, work, 954, 809, 96)
-	if got.X != 100 || got.Y != 50 || got.Width != 1200 || got.Height != 700 || !got.Maximized {
-		t.Fatalf("detached monitor did not clamp: %+v", got)
+	got := fitMainPlacement(saved, work, 954, 809, 96)
+	if want := (savedMainPlacement{X: 223, Y: 50, Width: 954, Height: 700, DPI: 96}); got != want {
+		t.Fatalf("detached monitor did not recenter the fixed layout: %+v; want %+v", got, want)
 	}
 	work = windowRect{left: -1600, top: 100, right: 500, bottom: 1600}
-	p = savedMainPlacement{X: -1400, Y: 200, Width: 1000, Height: 900, DPI: 96}
-	got = fitMainPlacement(p, work, 1100, 1000, 120)
-	if got.X != -1400 || got.Y != 200 || got.Width != 1250 || got.Height != 1125 {
-		t.Fatalf("DPI relocation failed: %+v", got)
+	saved = savedMainPlacement{X: -1400, Y: 200, Width: 1000, Height: 900, DPI: 96, Maximized: true}
+	got = fitMainPlacement(saved, work, 1100, 1000, 120)
+	if want := (savedMainPlacement{X: -1400, Y: 200, Width: 1100, Height: 1000, DPI: 120}); got != want {
+		t.Fatalf("saved size/maximized affected the fixed size on another DPI: %+v; want %+v", got, want)
+	}
+	saved.X, saved.Y, saved.Width, saved.Height = 300, 1490, -1, 0
+	got = fitMainPlacement(saved, work, 1100, 1000, 120)
+	if got.X != -600 || got.Y != 600 || got.Width != 1100 || got.Height != 1000 || got.Maximized {
+		t.Fatalf("valid origin or work-area clamp lost because old size is invalid: %+v", got)
 	}
 }
 
-func TestPlacementPersistenceRetainsNormalBoundsWhenMaximized(t *testing.T) {
+func TestFixedWindowFitsWorkAreaAtSeveralDPI(t *testing.T) {
+	for _, dpi := range []int{96, 120, 144, 192} {
+		frame := mainFrame(dpi)
+		fw, fh := int(frame.right-frame.left), int(frame.bottom-frame.top)
+		for _, work := range []windowRect{{left: -1700, top: 60, right: 1800, bottom: 2200}, {left: 100, top: 45, right: 825, bottom: 600}} {
+			width, height := int(work.right-work.left), int(work.bottom-work.top)
+			scale, w, h := mainFixedInWork(work, dpi)
+			if scale < 1 || scale > dpi*1000/96 || w > width || h > height ||
+				w-fw != mainClientWidth*scale/1000 || h-fh != mainClientHeight*scale/1000 {
+				t.Fatalf("fixed size %dx%d (scale %d) does not fit %v at DPI %d", w, h, scale, work, dpi)
+			}
+			if width > 3000 && scale != dpi*1000/96 {
+				t.Fatalf("normal display did not get the requested DPI %d: %d", dpi, scale)
+			}
+		}
+	}
+}
+
+func TestPlacementPersistenceWritesNormalPosition(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", t.TempDir())
 	p := savedMainPlacement{X: 34, Y: 50, Width: 1037, Height: 900, DPI: 96}
-	mainPlacement = p
-	lastSavedPlacement = savedMainPlacement{}
 	placementReady = true
 	t.Cleanup(func() {
 		placementReady = false
 		mainPlacement = savedMainPlacement{}
 		lastSavedPlacement = savedMainPlacement{}
 	})
-	rememberMainPlacement(windowRect{right: 1920, bottom: 1080}, true, 96)
+	mainPlacement = savedMainPlacement{X: -300, Y: 52, Width: 1520, Height: 1000, DPI: 96, Maximized: true}
+	lastSavedPlacement = savedMainPlacement{}
+	rememberMainPlacement(windowRect{left: 34, top: 50, right: 1071, bottom: 950}, 96)
 	flushMainPlacement(0)
-	p.Maximized = true
 	if got := loadMainPlacement(placementPath()); got != p {
-		t.Fatalf("restored placement: %+v expected %+v", got, p)
+		t.Fatalf("saved fixed placement: %+v expected %+v", got, p)
 	}
 	if err := os.WriteFile(placementPath(), []byte("damaged"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if got := loadMainPlacement(placementPath()); got.valid() {
-		t.Fatalf("a corrupted file produced a valid placement: %+v", got)
+	if got := loadMainPlacement(placementPath()); got.hasPosition() {
+		t.Fatalf("a corrupted file produced a valid position: %+v", got)
 	}
 }
 
@@ -71,7 +93,7 @@ func TestProgramSearchUsesVisibleToRealIndex(t *testing.T) {
 	}
 }
 
-func checkExpandedProgramWindow(t *testing.T, h uintptr, scale int) {
+func checkFixedProgramWindow(t *testing.T, h uintptr) {
 	t.Helper()
 	t.Setenv("ProgramFiles", t.TempDir())
 	t.Setenv("LOCALAPPDATA", t.TempDir())
@@ -112,25 +134,12 @@ func checkExpandedProgramWindow(t *testing.T, h uintptr, scale int) {
 	if i := selectedRuleIndex(); i != 12 || textOf(controls[idProgramSearch]) != "" {
 		t.Fatalf("selected rule not revealed: %d", i)
 	}
-	var oldOuter windowRect
-	call("GetWindowRect", h, uintptr(unsafe.Pointer(&oldOuter)))
-	oldPrograms := controlClientRect(h, list)
-	oldJournal := controlClientRect(h, controls[idLog])
-	if call("SetWindowPos", h, 0, 0, 0, uintptr(oldOuter.right-oldOuter.left+240), uintptr(oldOuter.bottom-oldOuter.top+230), 0x16) == 0 {
-		t.Fatal("failed to enlarge test window")
-	}
-	var expanded windowRect
-	call("GetClientRect", h, uintptr(unsafe.Pointer(&expanded)))
-	layoutMainWindow(h)
-	newPrograms := controlClientRect(h, list)
-	newJournal := controlClientRect(h, controls[idLog])
-	if newPrograms.bottom-newPrograms.top <= oldPrograms.bottom-oldPrograms.top || newJournal.bottom-newJournal.top <= oldJournal.bottom-oldJournal.top {
-		t.Errorf("lists did not grow: programs %v -> %v, journal %v -> %v", oldPrograms, newPrograms, oldJournal, newJournal)
-	}
+	var client windowRect
+	call("GetClientRect", h, uintptr(unsafe.Pointer(&client)))
 	for id, control := range controls {
 		item := controlClientRect(h, control)
-		if item.right > expanded.right || item.bottom > expanded.bottom || item.left < 0 || item.top < 0 {
-			t.Errorf("resized control %d escaped the client area: %v vs %v", id, item, expanded)
+		if item.right > client.right || item.bottom > client.bottom || item.left < 0 || item.top < 0 {
+			t.Errorf("fixed control %d escaped the client area: %v vs %v", id, item, client)
 		}
 	}
 }

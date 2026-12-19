@@ -38,34 +38,31 @@ func listRowFill(item, state uint32, active bool) uintptr {
 	}
 }
 
-// Keep the entire row the same graphite as the empty list. A muted inset
-// outline identifies selection/focus without making another background stripe.
+// Main dashboard lists use one neutral background. A selected row has a
+// solid muted-blue fill; focus alone is a short marker, never a full outline.
 const (
-	mainListSelectionOutline = 0x74685b // #5B6874
-	mainListCaretOutline     = 0x8c8173 // #73818C
+	mainListBaseFill     = 0x282625 // #252628
+	mainListSelectedFill = 0x544234 // #344254
+	mainListCaretMark    = 0x9c8875 // #75889C
 )
 
-func drawUniformMainListRow(d *drawItem, hasRow bool) {
-	outlineFill(d.dc, d.rect, dashboardListColor)
-	if !hasRow {
+func drawMainListRowBackground(d *drawItem, hasRow bool) {
+	fill := uintptr(mainListBaseFill)
+	selected := hasRow && d.state&dPressed != 0 // ODS_SELECTED
+	if selected {
+		fill = mainListSelectedFill
+	}
+	outlineFill(d.dc, d.rect, fill)
+	if !hasRow || selected || !listShowsCaret(d.state) {
 		return
 	}
-	color := uintptr(0)
-	if listShowsCaret(d.state) {
-		color = mainListCaretOutline
-	} else if d.state&dPressed != 0 { // ODS_SELECTED
-		color = mainListSelectionOutline
+	// Leave room for the active-server stripe at the very left.
+	r := d.rect
+	r.left += int32(scaleMain(5))
+	r.right = min(r.left+int32(max(2, scaleMain(2))), d.rect.right)
+	r.top += int32(scaleMain(5))
+	r.bottom -= int32(scaleMain(5))
+	if r.right > r.left && r.bottom > r.top {
+		outlineFill(d.dc, r, mainListCaretMark)
 	}
-	if color == 0 {
-		return
-	}
-	inset, stroke := int32(max(2, scaleMain(2))), int32(max(1, scaleMain(1)))
-	r := windowRect{d.rect.left + inset, d.rect.top + inset, d.rect.right - inset, d.rect.bottom - inset}
-	if r.right-r.left < 2*stroke || r.bottom-r.top < 2*stroke {
-		return
-	}
-	outlineFill(d.dc, windowRect{r.left, r.top, r.right, r.top + stroke}, color)
-	outlineFill(d.dc, windowRect{r.left, r.bottom - stroke, r.right, r.bottom}, color)
-	outlineFill(d.dc, windowRect{r.left, r.top + stroke, r.left + stroke, r.bottom - stroke}, color)
-	outlineFill(d.dc, windowRect{r.right - stroke, r.top + stroke, r.right, r.bottom - stroke}, color)
 }

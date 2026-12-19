@@ -11,14 +11,27 @@ import (
 )
 
 const (
-	idSubscriptionsDialog = 280
-	idSubscriptionList    = 281
-	idSubscriptionAdd     = 282
-	idSubscriptionUpdate  = 283
-	idSubscriptionDelete  = 284
-	idSubscriptionDone    = 285
-	idSubscriptionDirect  = 286
-	wmSubscriptionResult  = 0x805C
+	idSubscriptionsDialog   = 280
+	idSubscriptionList      = 281
+	idSubscriptionAdd       = 282
+	idSubscriptionUpdate    = 283
+	idSubscriptionDelete    = 284
+	idSubscriptionDone      = 285
+	idSubscriptionDirect    = 286
+	idSubscriptionEdit      = 287
+	idSubscriptionAll       = 288
+	idSubscriptionAllDirect = 289
+	idSubscriptionCancel    = 290
+	wmSubscriptionResult    = 0x805C
+)
+
+type subscriptionAction uint8
+
+const (
+	subscriptionUpdate subscriptionAction = iota
+	subscriptionAdding
+	subscriptionEditing
+	subscriptionAll
 )
 
 type subscriptionResult struct {
@@ -27,20 +40,45 @@ type subscriptionResult struct {
 }
 
 type subscriptionRequest struct {
-	source   Subscription
-	adding   bool
-	viaProxy bool
-	result   chan subscriptionResult
-	cancel   context.CancelFunc
+	action        subscriptionAction
+	sources       []Subscription
+	original      Subscription
+	route         int
+	direct        bool
+	core          *coreRun
+	ctx           context.Context
+	result        chan subscriptionResult
+	cancel        context.CancelFunc
+	serial        uintptr
+	index         int
+	saved, failed int
+	changes       subscriptionChanges
 }
 
-var subscriptionWindow, subscriptionList, subscriptionName, subscriptionLink, subscriptionNote uintptr
+type subscriptionPreviewState struct {
+	source, original Subscription
+	editing          bool
+	feed             subscriptionFeed
+}
+
+var subscriptionWindow, subscriptionList, subscriptionHeader, subscriptionNameLabel, subscriptionURLLabel uintptr
+var subscriptionName, subscriptionLink, subscriptionNote uintptr
 var subscriptionAddButton, subscriptionUpdateButton, subscriptionDeleteButton, subscriptionDirectButton uintptr
+var subscriptionEditButton, subscriptionAllButton, subscriptionAllDirectButton, subscriptionCancelButton uintptr
 var subscriptionWindowClassRegistered bool
-var subscriptionWindowGeneration uintptr
+var subscriptionWindowGeneration, subscriptionRequestSerial uintptr
 var subscriptionActiveRequest *subscriptionRequest
+var subscriptionEditor *Subscription
+var subscriptionPreview *subscriptionPreviewState
+
+// Injectable only for native control tests. Production always uses the same
+// HTTPS validator and captured route.
+var fetchSubscriptionForDialog = fetchSubscription
 
 func selectedSubscription() (Subscription, bool) {
+	if subscriptionPreview != nil {
+		return Subscription{}, false
+	}
 	i := int32(send(subscriptionList, 0x188, 0, 0))
 	if i < 0 || int(i) >= len(state.Subscriptions) {
 		return Subscription{}, false
@@ -54,26 +92,75 @@ func subscriptionButtonState() {
 	if !locked && !busy && subscriptionActiveRequest == nil {
 		enabled = 1
 	}
-	var action uintptr
-	if selected {
-		action = enabled
+	edit, preview := subscriptionEditor != nil, subscriptionPreview != nil
+	var action, all uintptr
+	if !edit && !preview {
+		if selected {
+			action = enabled
+		}
+		if len(state.Subscriptions) != 0 {
+			all = enabled
+		}
 	}
-	call("EnableWindow", subscriptionAddButton, enabled)
-	call("EnableWindow", subscriptionUpdateButton, action)
-	call("EnableWindow", subscriptionDeleteButton, action)
-	direct := uintptr(0)
+	for _, h := range []uintptr{subscriptionUpdateButton, subscriptionDeleteButton, subscriptionEditButton} {
+		call("EnableWindow", h, action)
+	}
+	call("EnableWindow", subscriptionAllButton, all)
+	var direct, directAll uintptr
 	if active != nil || hasJournal() {
-		direct = action
+		direct, directAll = action, all
 	}
 	call("EnableWindow", subscriptionDirectButton, direct)
+	call("EnableWindow", subscriptionAllDirectButton, directAll)
+	call("EnableWindow", subscriptionAddButton, enabled)
 	call("EnableWindow", subscriptionName, enabled)
 	call("EnableWindow", subscriptionLink, enabled)
+	navigation := enabled
+	if edit || preview {
+		// Editing is tied to the original source ID, not to list selection.
+		navigation = 0
+	}
+	if preview {
+		// The preview list is read-only and stays scrollable.
+		navigation = 1
+	}
+	call("EnableWindow", subscriptionList, navigation)
+	var cancel uintptr
+	if edit || preview || subscriptionActiveRequest != nil {
+		cancel = 1
+	}
+	call("EnableWindow", subscriptionCancelButton, cancel)
+}
+
+func setSubscriptionFormMode() {
+	preview, editing := subscriptionPreview != nil, subscriptionEditor != nil
+	var entry uintptr = 5 // SW_SHOW
+	if preview {
+		entry = 0 // SW_HIDE
+	}
+	for _, h := range []uintptr{subscriptionNameLabel, subscriptionURLLabel, subscriptionName, subscriptionLink} {
+		call("ShowWindow", h, entry)
+	}
+	if preview {
+		setText(subscriptionHeader, "Предварительный список серверов")
+		setText(subscriptionAddButton, "Сохранить")
+	} else if editing {
+		setText(subscriptionHeader, "Изменение подписки")
+		setText(subscriptionURLLabel, "Новая HTTPS-ссылка (пусто – не менять)")
+		setText(subscriptionAddButton, "Сохранить изменение")
+	} else {
+		setText(subscriptionHeader, "Сохранённые подписки")
+		setText(subscriptionURLLabel, "HTTPS-ссылка на подписку")
+		setText(subscriptionAddButton, "Проверить и добавить…")
+	}
+	subscriptionButtonState()
 }
 
 func showSubscriptionList(selection string) {
 	send(subscriptionList, 0x184, 0, 0)
 	row := 0
 	now := time.Now()
+	safe := subscriptionDisplayPrivacy(state.Subscriptions, state.Profiles)
 	for i, source := range state.Subscriptions {
 		count, retired := 0, 0
 		for _, p := range state.Profiles {
@@ -93,7 +180,7 @@ func showSubscriptionList(selection string) {
 		if retired > 0 {
 			suffix = fmt.Sprintf(" · сохранено прежних: %d", retired)
 		}
-		label := fmt.Sprintf("%s · Серверов: %d · %s%s", source.Name, count, stamp, suffix)
+		label := fmt.Sprintf("%s · Серверов: %d · %s%s", safe.text(source.Name), count, stamp, suffix)
 		send(subscriptionList, 0x180, 0, uintptr(unsafe.Pointer(utf(label))))
 		if source.ID == selection {
 			row = i
@@ -117,60 +204,166 @@ func subscriptionPort(s State, r *coreRun, recoveryPending bool) (int, error) {
 	return 0, fmt.Errorf("Подключение XProxy недоступно. Запрос напрямую не выполнен")
 }
 
-func startSubscription(adding, direct bool) {
-	if locked || busy || subscriptionActiveRequest != nil {
+func subscriptionRouteUnchanged(req *subscriptionRequest) bool {
+	if req.direct {
+		return true // explicit direct is always direct, including during recovery.
+	}
+	port, err := subscriptionPort(state, active, hasJournal())
+	return err == nil && active == req.core && port == req.route
+}
+
+func subscriptionSnapshotExists(source Subscription) bool {
+	for _, current := range state.Subscriptions {
+		if current == source {
+			return true
+		}
+	}
+	return false
+}
+
+func beginSubscriptionEdit() {
+	if locked || busy || subscriptionActiveRequest != nil || subscriptionPreview != nil {
 		return
 	}
 	source, ok := selectedSubscription()
-	if adding {
-		var err error
-		source, err = newSubscription(textOf(subscriptionName), textOf(subscriptionLink))
+	if !ok {
+		return
+	}
+	subscriptionEditor = &source
+	safe := subscriptionDisplayPrivacy(state.Subscriptions, state.Profiles)
+	name := safe.text(source.Name)
+	if name == inventoryHidden {
+		name = "" // never copy a recognized credential into a new edit control.
+	}
+	setText(subscriptionName, name)
+	setText(subscriptionLink, "")
+	setText(subscriptionNote, "Текущая ссылка не показывается. Оставьте поле ссылки пустым, чтобы поменять только название.")
+	setSubscriptionFormMode()
+	call("SetFocus", subscriptionName)
+}
+
+func startSubscription(adding, direct bool) {
+	if locked || busy || subscriptionActiveRequest != nil || subscriptionPreview != nil {
+		return
+	}
+	if !adding {
+		if source, ok := selectedSubscription(); ok && subscriptionEditor == nil {
+			startSubscriptionRequest(subscriptionUpdate, []Subscription{source}, Subscription{}, direct)
+		}
+		return
+	}
+	if subscriptionEditor != nil {
+		original := *subscriptionEditor
+		updated, err := editSubscriptionSource(state, original, textOf(subscriptionName), textOf(subscriptionLink))
 		if err != nil {
 			setText(subscriptionNote, err.Error())
 			return
 		}
-		if len(state.Subscriptions) >= subscriptionMaxSources {
-			setText(subscriptionNote, "Можно сохранить не больше 32 подписок")
-			return
-		}
-		for _, existing := range state.Subscriptions {
-			if existing.URL == source.URL {
-				showSubscriptionList(existing.ID)
-				setText(subscriptionNote, "Такая подписка уже есть. Используйте «Обновить».")
+		if updated.URL == original.URL {
+			next, err := saveSubscriptionName(state, original, updated)
+			if err != nil {
+				setText(subscriptionNote, err.Error())
 				return
 			}
+			if updated.Name != original.Name {
+				if err := saveState(next); err != nil {
+					setText(subscriptionNote, "Не удалось сохранить название. Подписка не изменена.")
+					return
+				}
+				state = next
+			}
+			resetSubscriptionForm(updated.ID)
+			setText(subscriptionNote, "Название сохранено. Ссылка, серверы и текущий сеанс не менялись.")
+			return
 		}
-	} else if !ok {
+		startSubscriptionRequest(subscriptionEditing, []Subscription{updated}, original, direct)
 		return
 	}
+	source, err := newSubscription(textOf(subscriptionName), textOf(subscriptionLink))
+	if err != nil {
+		setText(subscriptionNote, err.Error())
+		return
+	}
+	if len(state.Subscriptions) >= subscriptionMaxSources {
+		setText(subscriptionNote, "Можно сохранить не больше 32 подписок")
+		return
+	}
+	for _, existing := range state.Subscriptions {
+		if existing.URL == source.URL {
+			showSubscriptionList(existing.ID)
+			setText(subscriptionNote, "Такая подписка уже есть. Используйте «Обновить».")
+			return
+		}
+	}
+	startSubscriptionRequest(subscriptionAdding, []Subscription{source}, Subscription{}, direct)
+}
+
+func startSubscriptionAll(direct bool) {
+	if locked || busy || subscriptionEditor != nil || subscriptionPreview != nil || subscriptionActiveRequest != nil || len(state.Subscriptions) == 0 {
+		return
+	}
+	startSubscriptionRequest(subscriptionAll, append([]Subscription(nil), state.Subscriptions...), Subscription{}, direct)
+}
+
+func startSubscriptionRequest(action subscriptionAction, sources []Subscription, original Subscription, direct bool) {
 	port := 0
 	if !direct {
 		var err error
 		port, err = subscriptionPort(state, active, hasJournal())
 		if err != nil {
 			detail := err.Error()
-			if !adding {
+			if action == subscriptionAll {
+				detail += ". Доступно «Все напрямую»."
+			} else if action == subscriptionUpdate {
 				detail += ". Доступно «Обновить напрямую»."
 			}
 			setText(subscriptionNote, detail)
 			return
 		}
 	}
-	h, generation := subscriptionWindow, subscriptionWindowGeneration
-	ctx, cancel := context.WithTimeout(context.Background(), subscriptionTimeout)
-	request := &subscriptionRequest{source: source, adding: adding, viaProxy: port > 0, result: make(chan subscriptionResult, 1), cancel: cancel}
-	subscriptionActiveRequest = request
-	subscriptionButtonState()
-	if port == 0 {
-		setText(subscriptionNote, "Загрузка напрямую по HTTPS…")
-	} else {
-		setText(subscriptionNote, "Загрузка через выбранный прокси…")
+	ctx, cancel := context.WithCancel(context.Background())
+	subscriptionRequestSerial++
+	req := &subscriptionRequest{
+		action: action, sources: sources, original: original, route: port, direct: direct, core: active,
+		ctx: ctx, result: make(chan subscriptionResult, 1), cancel: cancel, serial: subscriptionRequestSerial,
 	}
+	subscriptionActiveRequest = req
+	subscriptionButtonState()
+	launchNextSubscription(req)
+}
+
+func launchNextSubscription(req *subscriptionRequest) {
+	if req.action == subscriptionAll {
+		for req.index < len(req.sources) && !subscriptionSnapshotExists(req.sources[req.index]) {
+			req.index++
+			req.failed++
+		}
+		if req.index >= len(req.sources) {
+			finishSubscriptionBatch(req, "")
+			return
+		}
+	}
+	if !subscriptionRouteUnchanged(req) {
+		stopSubscriptionRouteChanged(req)
+		return
+	}
+	route := "по HTTPS напрямую"
+	if req.route != 0 {
+		route = "через выбранный прокси"
+	}
+	if req.action == subscriptionAll {
+		setText(subscriptionNote, fmt.Sprintf("Подписка %d из %d. Загрузка %s…", req.index+1, len(req.sources), route))
+	} else {
+		setText(subscriptionNote, "Загрузка "+route+"…")
+	}
+	h, generation := subscriptionWindow, subscriptionWindowGeneration
+	source, fetch := req.sources[req.index], fetchSubscriptionForDialog
 	go func() {
+		ctx, cancel := context.WithTimeout(req.ctx, subscriptionTimeout)
 		defer cancel()
-		feed, err := fetchSubscription(ctx, source.URL, port)
-		request.result <- subscriptionResult{feed: feed, err: err}
-		call("PostMessageW", h, wmSubscriptionResult, generation, 0)
+		feed, err := fetch(ctx, source.URL, req.route)
+		req.result <- subscriptionResult{feed: feed, err: err}
+		call("PostMessageW", h, wmSubscriptionResult, generation, req.serial)
 	}()
 }
 
@@ -193,69 +386,204 @@ func refreshAfterSubscriptionState(next State) {
 	refreshWithServerRow(row)
 }
 
-func finishSubscription(generation uintptr) {
-	if generation != subscriptionWindowGeneration || subscriptionActiveRequest == nil {
+func resetSubscriptionForm(selection string) {
+	subscriptionPreview, subscriptionEditor = nil, nil
+	setText(subscriptionName, "")
+	setText(subscriptionLink, "")
+	showSubscriptionList(selection)
+	setSubscriptionFormMode()
+}
+
+func subscriptionResultText(changes subscriptionChanges) string {
+	s := changes.summary()
+	if changes.retained > 0 {
+		s += fmt.Sprintf(" Из прежних записей сохранено: %d.", changes.retained)
+	}
+	return s
+}
+
+func saveRefreshedSubscription(action subscriptionAction, source Subscription, feed subscriptionFeed) (subscriptionChanges, string, error) {
+	before := cloneState()
+	next, retained, err := applySubscriptionFeed(before, source, feed, time.Now())
+	if err != nil {
+		return subscriptionChanges{}, "", err
+	}
+	if err = saveState(next); err != nil {
+		return subscriptionChanges{}, "", fmt.Errorf("Не удалось сохранить подписку")
+	}
+	changes := compareSubscription(before, next, source.ID, feed, retained)
+	oldPort, newPort, portChanged := selectedSubscriptionPortChange(before, next, source.ID)
+	refreshAfterSubscriptionState(next)
+	detail := ""
+	if portChanged {
+		detail = fmt.Sprintf(" Порт выбранного сервера: %d → %d.", oldPort, newPort)
+		if active != nil {
+			detail += " Новые параметры вступят в силу при следующем подключении."
+		}
+	} else if active != nil && action != subscriptionAll {
+		detail = " Текущий сеанс не менялся."
+	}
+	return changes, detail, nil
+}
+
+func finishSubscriptionBatch(req *subscriptionRequest, reason string) {
+	req.cancel()
+	subscriptionActiveRequest = nil
+	subscriptionButtonState()
+	text := fmt.Sprintf("Подписок обновлено: %d; с ошибкой: %d; не обработано: %d.", req.saved, req.failed, len(req.sources)-req.index)
+	if req.saved > 0 {
+		text += " " + subscriptionResultText(req.changes)
+	}
+	if reason != "" {
+		text += " " + reason
+	}
+	setText(subscriptionNote, text)
+	log(fmt.Sprintf("Обновление подписок: успешно %d, с ошибкой %d.", req.saved, req.failed))
+}
+
+func stopSubscriptionRouteChanged(req *subscriptionRequest) {
+	const hint = "Остановлено: первоначальный маршрут изменился. Автоматического перехода напрямую не было."
+	if req.action == subscriptionAll {
+		finishSubscriptionBatch(req, hint)
 		return
 	}
+	req.cancel()
+	subscriptionActiveRequest = nil
+	subscriptionButtonState()
+	setText(subscriptionNote, hint+" Прежние серверы не изменены.")
+}
+
+func showSubscriptionPreview(req *subscriptionRequest, feed subscriptionFeed) {
+	pending := &subscriptionPreviewState{
+		source: req.sources[0], original: req.original, editing: req.action == subscriptionEditing, feed: feed,
+	}
+	subscriptionPreview = pending
+	send(subscriptionList, 0x184, 0, 0)
+	for _, row := range subscriptionPreviewRows(state, pending.source, feed) {
+		send(subscriptionList, 0x180, 0, uintptr(unsafe.Pointer(utf(row))))
+	}
+	setSubscriptionFormMode()
+	setText(subscriptionNote, fmt.Sprintf("Поддержано серверов: %d. Пропущено: %d (тип: %d, дубли: %d). До «Сохранить» ничего не записывается.",
+		len(feed.profiles), feed.unsupported+feed.duplicates, feed.unsupported, feed.duplicates))
+	call("SetFocus", subscriptionList)
+}
+
+func commitSubscriptionPreview() {
+	pending := subscriptionPreview
+	if pending == nil || locked || busy || subscriptionActiveRequest != nil {
+		return
+	}
+	if pending.editing && !subscriptionSnapshotExists(pending.original) {
+		setText(subscriptionNote, "Подписка изменилась. Отмените просмотр и выберите её снова.")
+		return
+	}
+	action := subscriptionAdding
+	if pending.editing {
+		action = subscriptionEditing
+	}
+	changes, detail, err := saveRefreshedSubscription(action, pending.source, pending.feed)
+	if err != nil {
+		setText(subscriptionNote, err.Error()+". Прежние серверы не изменены.")
+		return
+	}
+	resetSubscriptionForm(pending.source.ID)
+	setText(subscriptionNote, subscriptionResultText(changes)+detail)
+	log("Подписка сохранена после предварительного просмотра.")
+}
+
+func finishSubscription(generation, serial uintptr) {
 	req := subscriptionActiveRequest
+	if generation != subscriptionWindowGeneration || req == nil || serial != req.serial {
+		return
+	}
 	var result subscriptionResult
 	select {
 	case result = <-req.result:
 	default:
 		return
 	}
+	if locked || busy || !subscriptionRouteUnchanged(req) {
+		stopSubscriptionRouteChanged(req)
+		return
+	}
+	source := req.sources[req.index]
+	if req.action == subscriptionAll {
+		if result.err != nil || !subscriptionSnapshotExists(source) {
+			req.failed++
+		} else {
+			changes, _, err := saveRefreshedSubscription(req.action, source, result.feed)
+			if err != nil {
+				req.failed++
+			} else {
+				req.saved++
+				req.changes.add(changes)
+				selection, ok := selectedSubscription()
+				if ok {
+					showSubscriptionList(selection.ID)
+				} else {
+					showSubscriptionList("")
+				}
+			}
+		}
+		req.index++
+		launchNextSubscription(req)
+		return
+	}
+
+	req.cancel()
 	subscriptionActiveRequest = nil
 	subscriptionButtonState()
 	if result.err != nil {
 		detail := result.err.Error() + ". Прежние серверы не изменены."
-		if req.viaProxy && !req.adding {
+		if req.route > 0 && req.action == subscriptionUpdate {
 			detail += " Можно обновить напрямую."
 		}
 		setText(subscriptionNote, detail)
 		return
 	}
-	if locked || busy {
-		setText(subscriptionNote, "Другая операция ещё выполняется. Данные не сохранены; повторите позже.")
+	if req.action == subscriptionEditing || req.action == subscriptionAdding {
+		showSubscriptionPreview(req, result.feed)
 		return
 	}
-	next, retained, err := applySubscriptionFeed(cloneState(), req.source, result.feed, time.Now())
+	if !subscriptionSnapshotExists(source) {
+		setText(subscriptionNote, "Подписка изменилась. Повторите обновление.")
+		return
+	}
+	changes, detail, err := saveRefreshedSubscription(req.action, source, result.feed)
 	if err != nil {
-		setText(subscriptionNote, err.Error())
+		setText(subscriptionNote, err.Error()+". Прежние серверы не изменены.")
 		return
 	}
-	if err = saveState(next); err != nil {
-		setText(subscriptionNote, "Не удалось сохранить подписку. Прежние серверы не изменены.")
-		return
-	}
-	oldPort, newPort, portChanged := selectedSubscriptionPortChange(state, next, req.source.ID)
-	refreshAfterSubscriptionState(next)
-	if req.adding {
-		setText(subscriptionName, "")
-		setText(subscriptionLink, "")
-	}
-	showSubscriptionList(req.source.ID)
-	resultText := fmt.Sprintf("Сохранено серверов: %d.", len(result.feed.profiles))
-	if result.feed.unsupported > 0 {
-		resultText += fmt.Sprintf(" Пропущено: %d (неподдерживаемый тип).", result.feed.unsupported)
-	}
-	if retained > 0 && result.feed.unsupported > 0 {
-		resultText += fmt.Sprintf(" Прежних записей сохранено: %d.", retained)
-	} else if retained > 0 {
-		resultText += " Выбранный сервер исчез из списка и пока сохранён."
-	} else if portChanged {
-		resultText += fmt.Sprintf(" Порт выбранного сервера: %d → %d.", oldPort, newPort)
-		if active != nil {
-			resultText += " Вступит в силу при следующем подключении."
+	showSubscriptionList(source.ID)
+	setText(subscriptionNote, subscriptionResultText(changes)+detail)
+	log("Подписка обновлена.")
+}
+
+func cancelSubscriptionInteraction() {
+	req := subscriptionActiveRequest
+	if req != nil {
+		if req.action == subscriptionAll {
+			finishSubscriptionBatch(req, "Оставшиеся запросы отменены.")
+			return
 		}
-	} else if active != nil {
-		resultText += " Текущий сеанс не менялся. Новые параметры применятся при следующем подключении."
+		req.cancel()
+		subscriptionActiveRequest = nil
+		subscriptionButtonState()
+		setText(subscriptionNote, "Запрос отменён. Прежние серверы не изменены.")
+		return
 	}
-	setText(subscriptionNote, resultText)
-	log(fmt.Sprintf("Список серверов из подписки обновлён: %d", len(result.feed.profiles)))
+	if subscriptionEditor != nil || subscriptionPreview != nil {
+		selection := ""
+		if subscriptionEditor != nil {
+			selection = subscriptionEditor.ID
+		}
+		resetSubscriptionForm(selection)
+		setText(subscriptionNote, "Отменено. Ничего не изменилось.")
+	}
 }
 
 func deleteSelectedSubscription(h uintptr) {
-	if locked || busy || subscriptionActiveRequest != nil {
+	if locked || busy || subscriptionEditor != nil || subscriptionPreview != nil || subscriptionActiveRequest != nil {
 		return
 	}
 	src, ok := selectedSubscription()
@@ -279,7 +607,7 @@ func deleteSelectedSubscription(h uintptr) {
 func subscriptionWnd(h, m, w, l uintptr) uintptr {
 	switch m {
 	case wmSubscriptionResult:
-		finishSubscription(w)
+		finishSubscription(w, l)
 		return 0
 	case 0x133, 0x134, 0x138:
 		return controlColors(int(m), w, l)
@@ -292,7 +620,11 @@ func subscriptionWnd(h, m, w, l uintptr) uintptr {
 			subscriptionButtonState()
 		case idSubscriptionAdd:
 			if w>>16 == 0 {
-				startSubscription(true, false)
+				if subscriptionPreview != nil {
+					commitSubscriptionPreview()
+				} else {
+					startSubscription(true, false)
+				}
 			}
 		case idSubscriptionUpdate:
 			if w>>16 == 0 {
@@ -301,6 +633,18 @@ func subscriptionWnd(h, m, w, l uintptr) uintptr {
 		case idSubscriptionDirect:
 			if w>>16 == 0 {
 				startSubscription(false, true)
+			}
+		case idSubscriptionEdit:
+			if w>>16 == 0 {
+				beginSubscriptionEdit()
+			}
+		case idSubscriptionAll, idSubscriptionAllDirect:
+			if w>>16 == 0 {
+				startSubscriptionAll(int(w&0xffff) == idSubscriptionAllDirect)
+			}
+		case idSubscriptionCancel:
+			if w>>16 == 0 {
+				cancelSubscriptionInteraction()
 			}
 		case idSubscriptionDelete:
 			if w>>16 == 0 {
@@ -320,6 +664,7 @@ func subscriptionWnd(h, m, w, l uintptr) uintptr {
 			subscriptionActiveRequest.cancel()
 			subscriptionActiveRequest = nil
 		}
+		subscriptionEditor, subscriptionPreview = nil, nil
 		subscriptionWindow = 0
 		return 0
 	}
@@ -341,7 +686,7 @@ func createSubscriptionsWindow() bool {
 	const ex = 0x10001
 	var owner, frame windowRect
 	call("GetWindowRect", win, uintptr(unsafe.Pointer(&owner)))
-	frame.right, frame.bottom = int32(scaleMain(680)), int32(scaleMain(475))
+	frame.right, frame.bottom = int32(scaleMain(700)), int32(scaleMain(525))
 	call("AdjustWindowRectEx", uintptr(unsafe.Pointer(&frame)), style, 0, ex)
 	ww, hh := int(frame.right-frame.left), int(frame.bottom-frame.top)
 	x, y := (int(owner.left+owner.right)-ww)/2, (int(owner.top+owner.bottom)-hh)/2
@@ -357,20 +702,24 @@ func createSubscriptionsWindow() bool {
 		styleNativeControl(h, kind)
 		return h
 	}
-	add("STATIC", "Сохранённые подписки", 0, 0, 18, 14, 644, 24, 0)
-	subscriptionList = add("LISTBOX", "", 0x211141, 0x200, 18, 43, 644, 159, idSubscriptionList)
-	subscriptionUpdateButton = add("BUTTON", "Обновить", 0x1000b, 0, 18, 216, 122, 34, idSubscriptionUpdate)
-	subscriptionDeleteButton = add("BUTTON", "Удалить", 0x1000b, 0, 150, 216, 108, 34, idSubscriptionDelete)
-	subscriptionDirectButton = add("BUTTON", "Обновить напрямую", 0x1000b, 0, 270, 216, 205, 34, idSubscriptionDirect)
-	add("STATIC", "Название", 0, 0, 18, 269, 290, 24, 0)
-	subscriptionName = add("EDIT", "", 0x10080, 0x200, 18, 295, 280, 32, 0)
+	subscriptionHeader = add("STATIC", "Сохранённые подписки", 0, 0, 18, 14, 664, 24, 0)
+	subscriptionList = add("LISTBOX", "", 0x211141, 0x200, 18, 43, 664, 170, idSubscriptionList)
+	subscriptionUpdateButton = add("BUTTON", "Обновить", 0x1000b, 0, 18, 225, 126, 34, idSubscriptionUpdate)
+	subscriptionEditButton = add("BUTTON", "Изменить…", 0x1000b, 0, 156, 225, 126, 34, idSubscriptionEdit)
+	subscriptionDeleteButton = add("BUTTON", "Удалить", 0x1000b, 0, 294, 225, 104, 34, idSubscriptionDelete)
+	subscriptionDirectButton = add("BUTTON", "Обновить напрямую", 0x1000b, 0, 410, 225, 220, 34, idSubscriptionDirect)
+	subscriptionAllButton = add("BUTTON", "Обновить все", 0x1000b, 0, 18, 269, 166, 34, idSubscriptionAll)
+	subscriptionAllDirectButton = add("BUTTON", "Все напрямую", 0x1000b, 0, 196, 269, 190, 34, idSubscriptionAllDirect)
+	subscriptionNameLabel = add("STATIC", "Название", 0, 0, 18, 315, 290, 24, 0)
+	subscriptionName = add("EDIT", "", 0x10080, 0x200, 18, 341, 280, 32, 0)
 	send(subscriptionName, 0xc5, 80, 0)
-	add("STATIC", "HTTPS-ссылка на подписку", 0, 0, 315, 269, 347, 24, 0)
-	subscriptionLink = add("EDIT", "", 0x100A0, 0x200, 315, 295, 347, 32, 0)
+	subscriptionURLLabel = add("STATIC", "HTTPS-ссылка на подписку", 0, 0, 315, 315, 367, 24, 0)
+	subscriptionLink = add("EDIT", "", 0x100A0, 0x200, 315, 341, 367, 32, 0)
 	send(subscriptionLink, 0xc5, 4096, 0)
-	subscriptionNote = add("STATIC", "Ссылка скрыта и хранится вместе с защищёнными профилями.", 0, 0, 18, 348, 644, 54, 0)
-	subscriptionAddButton = add("BUTTON", "Добавить подписку", 0x1000b, 0, 18, 418, 190, 36, idSubscriptionAdd)
-	add("BUTTON", "Закрыть", 0x1000b, 0, 549, 418, 113, 36, idSubscriptionDone)
+	subscriptionNote = add("STATIC", "Ссылка скрыта и хранится вместе с защищёнными профилями.", 0, 0, 18, 384, 664, 76, 0)
+	subscriptionAddButton = add("BUTTON", "Проверить и добавить…", 0x1000b, 0, 18, 472, 252, 36, idSubscriptionAdd)
+	subscriptionCancelButton = add("BUTTON", "Отменить", 0x1000b, 0, 431, 472, 116, 36, idSubscriptionCancel)
+	add("BUTTON", "Закрыть", 0x1000b, 0, 559, 472, 123, 36, idSubscriptionDone)
 	sourceID := subscriptionForProfile(state, globalServer(state))
 	if row := sel(idProfiles); controls[idProfiles] != 0 && row >= 0 && row < len(state.Profiles) {
 		if highlighted := subscriptionForProfile(state, state.Profiles[row].ID); highlighted != "" {
@@ -378,6 +727,7 @@ func createSubscriptionsWindow() bool {
 		}
 	}
 	showSubscriptionList(sourceID)
+	setSubscriptionFormMode()
 	return true
 }
 

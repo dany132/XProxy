@@ -8,6 +8,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -61,5 +62,24 @@ func TestVerifyCoreArchiveRejectsTraversalAndMissingAssets(t *testing.T) {
 		if e = unpackVerifiedXray(b.Bytes(), t.TempDir()); e == nil {
 			t.Errorf("unexpected success for %q", name)
 		}
+	}
+}
+
+func TestComponentGeoFileStateDistinguishesSeparatePreparedFiles(t *testing.T) {
+	dir := t.TempDir()
+	if got := componentGeoFileState(dir, "geosite.dat", 1024); got != "Не подготовлен" {
+		t.Fatal(got)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "geosite.dat"), []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := componentGeoFileState(dir, "geosite.dat", 1024); !strings.Contains(got, "отдельная версия не определена") {
+		t.Fatal(got)
+	}
+	if got := componentGeoFileState(dir, "geoip.dat", 1024); got != "Не подготовлен" {
+		t.Fatal(got)
+	}
+	if got := componentGeoFileState(dir, "geosite.dat", 2); got != "Не удалось подтвердить файл" {
+		t.Fatal(got)
 	}
 }

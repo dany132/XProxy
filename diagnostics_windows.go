@@ -29,10 +29,39 @@ var appDiagnostics = diagLog{
 func diagStoragePath() string { return filepath.Join(localDir(), "diagnostics.json") }
 
 func recordDiagnostic(kind diagKind, code diagCode, protocol diagTransport, incident [8]byte) {
-	recordRoutedDiagnostic(kind, code, protocol, diagRouteUnknown, incident)
+	recordSessionDiagnostic(kind, code, protocol, diagRouteUnknown, [8]byte{}, incident)
 }
-func recordRoutedDiagnostic(kind diagKind, code diagCode, protocol diagTransport, route diagRoute, incident [8]byte) {
-	appDiagnostics.recordRouted(kind, code, protocol, route, incident, time.Now())
+
+func recordSessionDiagnostic(kind diagKind, code diagCode, protocol diagTransport, route diagRoute, session, incident [8]byte) {
+	appDiagnostics.recordScoped(kind, code, protocol, route, diagScope{session: session, incident: incident, version: appVersion}, time.Now())
+}
+
+func (r *coreRun) recordDiagnostic(kind diagKind, code diagCode, protocol diagTransport, route diagRoute) {
+	if r == nil || r.diagnosticSession == ([8]byte{}) {
+		return
+	}
+	recordSessionDiagnostic(kind, code, protocol, route, r.diagnosticSession, r.diagnosticID)
+}
+
+func (r *coreRun) diagnosticStarted() {
+	if r == nil || r.diagnosticSession == ([8]byte{}) || !r.diagnosticLive.CompareAndSwap(false, true) {
+		return
+	}
+	r.recordDiagnostic(diagSessionStarted, diagUnknown, diagNoTransport, diagRouteUnknown)
+	if r.updateFallback != "" {
+		r.recordDiagnostic(diagCoreFallback, diagUnknown, diagNoTransport, diagRouteUnknown)
+	}
+}
+
+func (r *coreRun) diagnosticStopped() {
+	if r == nil || !r.diagnosticLive.CompareAndSwap(true, false) {
+		return
+	}
+	if r.alive() {
+		r.recordDiagnostic(diagSessionStopUnknown, diagUnknown, diagNoTransport, diagRouteUnknown)
+		return
+	}
+	r.recordDiagnostic(diagSessionStopped, diagUnknown, diagNoTransport, diagRouteUnknown)
 }
 
 func diagWindowsVersion() string {
@@ -61,6 +90,9 @@ const (
 var diagnosticWindow, diagPeriodSelect, diagComponentSelect, diagPreview uintptr
 var diagClassRegistered bool
 var diagCurrent []diagEvent
+var diagSnapshotAt time.Time
+var diagSnapshotPeriod time.Duration
+var diagSnapshotComponent string
 var diagComponents = []string{"", "XProxy", "Xray", "ProxiFyre", "Windows Packet Filter"}
 var diagPeriods = []time.Duration{24 * time.Hour, 7 * 24 * time.Hour, diagMaxAge}
 
@@ -73,9 +105,11 @@ func refreshDiagPreview() {
 	if cmp < 0 || int(cmp) >= len(diagComponents) {
 		cmp = 0
 	}
-	events, failed := appDiagnostics.snapshot(time.Now(), diagPeriods[period], diagComponents[cmp])
+	diagSnapshotAt, diagSnapshotPeriod, diagSnapshotComponent = time.Now(), diagPeriods[period], diagComponents[cmp]
+	events, failed := appDiagnostics.snapshot(diagSnapshotAt, diagSnapshotPeriod, diagSnapshotComponent)
 	diagCurrent = events
 	var out strings.Builder
+	fmt.Fprintf(&out, "Снимок обновлён %s.\r\n\r\n", diagSnapshotAt.Format("02.01 15:04:05 -07:00"))
 	if failed {
 		out.WriteString("Не удалось прочитать или сохранить часть истории. Показаны доступные записи.\r\n\r\n")
 	}
@@ -91,7 +125,17 @@ func refreshDiagPreview() {
 		if row.Protocol != "" {
 			protocol = " · " + row.Protocol
 		}
-		fmt.Fprintf(&out, "%s · %s%s · %s", row.Last.Format("02.01 15:04:05 -07:00"), row.Component, protocol, row.Description)
+		fmt.Fprintf(&out, "%s · %s%s · %s [этап %s; код %s]", row.Last.Format("02.01 15:04:05 -07:00"), row.Component, protocol, row.Description, row.Stage, row.Code)
+		if row.Session != "unknown" {
+			fmt.Fprintf(&out, " [сеанс %s]", row.Session)
+		} else {
+			out.WriteString(" [сеанс не определён]")
+		}
+		if row.Version != "unknown" {
+			fmt.Fprintf(&out, " [XProxy %s]", row.Version)
+		} else {
+			out.WriteString(" [версия XProxy не определена]")
+		}
 		if row.Count > 1 {
 			fmt.Fprintf(&out, " (×%d)", row.Count)
 		}
@@ -146,6 +190,12 @@ func saveDiagnosticReport(h uintptr) {
 		Generated: time.Now(), XProxy: appVersion, Windows: diagWindowsVersion(), Architecture: runtime.GOARCH,
 		BundledXray: version, BundledProxiFyre: embeddedFilterVersion, InstalledProxiFyre: diagInstalledFilterVersion(),
 	}
+	if !diagSnapshotAt.IsZero() {
+		snapshot := diagSnapshotAt
+		info.SnapshotAt = &snapshot
+		info.PeriodHours = int(diagSnapshotPeriod.Hours())
+		info.ComponentFilter = diagSnapshotComponent
+	}
 	b, err := buildDiagZIP(info, diagCurrent)
 	if err == nil {
 		err = atomicWrite(syscall.UTF16ToString(f), b)
@@ -190,6 +240,7 @@ func diagWnd(h, m, w, l uintptr) uintptr {
 	case 2:
 		diagnosticWindow = 0
 		diagCurrent = nil
+		diagSnapshotAt, diagSnapshotPeriod, diagSnapshotComponent = time.Time{}, 0, ""
 		return 0
 	}
 	return call("DefWindowProcW", h, m, w, l)

@@ -16,8 +16,9 @@ const programPathWatchInterval = 60 * time.Second
 const programPathWatchBatch = 16
 
 type programPathWatchProbe struct {
-	anchor  string
-	applied string
+	anchor   string
+	applied  string
+	identity programPackageIdentity
 }
 
 type programPathWatchObservation struct {
@@ -61,9 +62,9 @@ func newProgramPathWatch(r *coreRun, rules []Rule, applied programRulePaths, now
 	added := make(map[string]bool, len(applied))
 	for _, rule := range rules {
 		key := activityKey(rule.Path)
-		if path := applied.lookup(rule.Path).path; path != "" && !added[key] {
+		if got := applied.lookup(rule.Path); got.path != "" && !added[key] {
 			added[key] = true
-			probes = append(probes, programPathWatchProbe{rule.Path, path})
+			probes = append(probes, programPathWatchProbe{anchor: rule.Path, applied: got.path, identity: got.identity})
 		}
 	}
 	if len(probes) == 0 {
@@ -139,6 +140,9 @@ func programWatchLocalPath(path string) (exists, missing bool) {
 
 func localProgramPathWatchResolver() programRuleResolver {
 	r := windowsProgramRuleResolver()
+	// Keep the background watcher at the same fixed-local-path boundary.
+	// This diagnosis of user-selected paths belongs to interactive resolution.
+	r.unresolved = nil
 	regular, scoped, directories := r.regular, r.scopedFile, r.dirNames
 	r.regular = func(path string) bool { exists, _ := programWatchLocalPath(path); return exists && regular(path) }
 	r.scopedFile = func(root, path string) bool {
@@ -184,7 +188,9 @@ func pollProgramPathWatch(now time.Time, run *coreRun, allowed bool) {
 		for _, p := range batch {
 			var next programPathWatchObservation
 			if exists, missing := programWatchLocalPath(p.anchor); exists || missing {
-				next = detectProgramPathChange(p, resolver.resolve, func(path string) bool {
+				next = detectProgramPathChange(p, func(path string) rulePathResult {
+					return resolver.resolveWithIdentity(path, p.identity)
+				}, func(path string) bool {
 					_, absent := programWatchLocalPath(path)
 					return absent
 				})

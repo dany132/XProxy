@@ -175,6 +175,9 @@ func importSettingsFile(path string, s State) taskResult {
 	}
 	next, skipped, err := mergeBackup(s, imported)
 	if err == nil {
+		// Identity claims are never imported from a portable file.
+		// Confirm any package rules against this PC before saving them.
+		next, _ = windowsProgramRuleResolver().withConfirmedPackageIdentities(next)
 		err = saveState(next)
 	}
 	if err != nil {

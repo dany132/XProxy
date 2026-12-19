@@ -43,6 +43,16 @@ func restoreJournalBackground(h uintptr) {
 	invalidateJournalBackground(h)
 }
 
+func repaintJournalAfterShow(h uintptr) {
+	restoreJournalBackground(h)
+	if h != 0 {
+		// Paint this child now, not only its parent's background on the
+		// next message. This does not rebuild or move the native text.
+		const invalidateEraseNow = 0x0001 | 0x0004 | 0x0100 // RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW
+		call("RedrawWindow", h, 0, 0, invalidateEraseNow)
+	}
+}
+
 func eraseJournalClient(h, dc uintptr) bool {
 	var client windowRect
 	if dc == 0 || call("GetClientRect", h, uintptr(unsafe.Pointer(&client))) == 0 {

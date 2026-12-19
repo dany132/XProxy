@@ -54,3 +54,36 @@ func TestManualSOCKS5AcceptsBareIPv6AndPreservesDomainURLImport(t *testing.T) {
 		t.Fatalf("domain was not preserved in the saved outbound: %+v", server)
 	}
 }
+
+func TestEditSavedSOCKS5KeepsIDAndLegacyDomain(t *testing.T) {
+	old, err := parseProfile("socks5://u:p%3A%23@proxy.example.test:1080#Old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := socksFormValues(old)
+	if err != nil || c == nil || c.User != "u" || c.Pass != "p:#" {
+		t.Fatal("credentials unavailable")
+	}
+	replacement, err := manualSOCKS5WithLegacyHost("New", old.Host, "8080", false, "", "", old.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := State{Profiles: []Profile{old}, SelectedProfileID: old.ID, Rules: []Rule{{Path: "test.exe", ProfileID: old.ID}}}
+	if err := updateSavedSOCKS5(&s, old, replacement); err != nil {
+		t.Fatal(err)
+	}
+	got := s.Profiles[0]
+	if got.ID != old.ID || got.Host != old.Host || got.Port != 8080 || got.Name != "New" || s.SelectedProfileID != old.ID || s.Rules[0].ProfileID != old.ID {
+		t.Fatal("edit changed linkage or endpoint unexpectedly")
+	}
+	if c, err := socksFormValues(got); err != nil || c != nil {
+		t.Fatal("disabled authorization was retained")
+	}
+	if _, err := manualSOCKS5WithLegacyHost("", "other.example.test", "1080", false, "", "", old.Host); err == nil {
+		t.Fatal("edit accepted a new domain")
+	}
+	old.SubscriptionID = "subscription"
+	if _, err := socksFormValues(old); err == nil {
+		t.Fatal("subscription profile became manually editable")
+	}
+}

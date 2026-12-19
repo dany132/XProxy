@@ -251,7 +251,11 @@ func settingsMenuItems() []menuItem {
 	if startupCopyPending {
 		update.flags |= 3
 	}
-	items = append(items, sep, update, sep, item(idDiagnostics, "Диагностика…"), route, item(idHelp, "Справка"))
+	items = append(items, sep)
+	if pendingStartupUpdateNotice.done && (appUpdateAvailable != nil || componentAvailable) {
+		items = append(items, menuItem{id: idStartupUpdatesSummary, label: "Доступны обновления", flags: 3})
+	}
+	items = append(items, update, sep, item(idDiagnostics, "Диагностика…"), route, item(idHelp, "Справка"))
 	if !trayReady {
 		items = append(items, sep, item(idTrayExit, "Выход"))
 	}

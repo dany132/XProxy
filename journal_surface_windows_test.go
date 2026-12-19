@@ -10,10 +10,10 @@ import (
 )
 
 func TestJournalErasePaintsEntireClientAfterLifecycleChanges(t *testing.T) {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
 	for _, scale := range []int{1000, 1500, 2000} {
 		t.Run(fmt.Sprint(scale), func(t *testing.T) {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
 			old := journalTable
 			h, cleanup := nativeJournalFixture(t, scale)
 			defer func() { cleanup(); journalTable = old }()
@@ -60,14 +60,17 @@ func TestJournalErasePaintsEntireClientAfterLifecycleChanges(t *testing.T) {
 					t.Errorf("%s: visible native text = %v, want %v", stage, rowInk, wantText)
 				}
 			}
-			check("empty on opening", false)
+			check("empty on opening", true)
+			if textOf(h) != "Пока нет событий" || len(journalTable.entries) != 0 {
+				t.Fatal("empty viewport should show only a hint, not a recorded row")
+			}
 			journalLine("Готово к настройке.", false)
 			check("one live row plus empty area", true)
 			show := textOf(h)
 			send(h, 0xb1, 0, 7) // EM_SETSEL; repaint must preserve selection.
 			call("ShowWindow", h, 0)
 			call("ShowWindow", h, 5) // Parent stays hidden; emulate child redisplay.
-			restoreJournalBackground(h)
+			repaintJournalAfterShow(h)
 			check("reopened", true)
 			var start, end uint32
 			send(h, 0xb0, uintptr(unsafe.Pointer(&start)), uintptr(unsafe.Pointer(&end)))
@@ -81,7 +84,10 @@ func TestJournalErasePaintsEntireClientAfterLifecycleChanges(t *testing.T) {
 				check(fmt.Sprintf("after native theme message %#x", m), true)
 			}
 			setJournalErrorsOnly(true)
-			check("zero visible rows after filter", false)
+			check("zero visible rows after filter", true)
+			if textOf(h) != "Пока нет ошибок" || len(journalTable.entries) != 1 {
+				t.Fatal("empty error filter should show only a hint and keep original history")
+			}
 			setJournalErrorsOnly(false)
 			check("restored history", true)
 		})

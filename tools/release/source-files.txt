@@ -64,6 +64,7 @@ preferences_windows.go
 prerequisites_offline_windows.go
 prerequisites_online_windows.go
 process_picker_windows.go
+process_picker_windows_test.go
 program_identity_windows.go
 program_identity_windows_test.go
 program_package_host_windows_test.go

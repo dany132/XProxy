@@ -211,3 +211,27 @@ func TestRejectFilterExclusionCollisions(t *testing.T) {
 		t.Fatal("path matching guard unexpectedly changed")
 	}
 }
+
+func TestServerForNewProgramRuleKeepsGlobalSelection(t *testing.T) {
+	profiles := []Profile{{ID: "saved"}, {ID: "highlighted"}}
+	cases := []struct {
+		name        string
+		state       State
+		highlighted int
+		want        string
+	}{
+		{"existing global overrides highlight", State{Profiles: profiles, SelectedProfileID: "saved"}, 1, "saved"},
+		{"existing global needs no highlight", State{Profiles: profiles, SelectedProfileID: "saved"}, -1, "saved"},
+		{"legacy rule determines global server", State{Profiles: profiles, Rules: []Rule{{ProfileID: "saved"}}}, 1, "saved"},
+		{"first rule can use highlight", State{Profiles: profiles}, 1, "highlighted"},
+		{"no usable profile", State{Profiles: profiles}, 2, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, ok := serverForNewProgramRule(tc.state, tc.highlighted)
+			if ok != (tc.want != "") || p.ID != tc.want {
+				t.Fatalf("got %q, %t; want %q", p.ID, ok, tc.want)
+			}
+		})
+	}
+}

@@ -176,16 +176,7 @@ func TestModernWindowRendering(t *testing.T) {
 			}
 			checkDashboardPanelAlignment(t, win)
 			checkDashboardFooter(t, win)
-			checkSplitActionCaptions(t, win)
-			before := dashboardPanels
-			for _, extreme := range []int{1, 9999} {
-				dashboardPanels.Servers = extreme
-				layoutDashboardWindow(win, true)
-				checkDashboardFooter(t, win)
-				checkSplitActionCaptions(t, win)
-			}
-			dashboardPanels = before
-			layoutDashboardWindow(win, true)
+			checkDashboardActionCaptions(t, win)
 			rLog := controlClientRect(win, controls[idLog])
 			if got := rLog.bottom - rLog.top; got < int32(scaleMain(journalViewportH)) {
 				t.Errorf("journal too small: %d", got)
@@ -450,7 +441,7 @@ func newDashboardCaptionFixture(t *testing.T, name string, legacy bool) uintptr 
 	t.Helper()
 	instance, class := moduleHandle(), utf(name)
 	procedure := syscall.NewCallback(func(h, m, w, l uintptr) uintptr {
-		if m == 0x7f && !legacy {
+		if (m == 0x01 || m == 0x7f) && !legacy {
 			return wnd(h, m, w, l)
 		}
 		return call("DefWindowProcW", h, m, w, l)
@@ -506,13 +497,18 @@ func checkDashboardCaptionContract(t *testing.T, h uintptr) {
 		}
 	}
 	menu := call("GetSystemMenu", h, 0)
-	for _, cmd := range []uintptr{0xf020, 0xf030, 0xf060} { // SC_MINIMIZE, SC_MAXIMIZE, SC_CLOSE
-		if menu == 0 || uint32(call("GetMenuState", menu, cmd, 0)) == 0xffffffff {
-			t.Fatalf("missing system command %x", cmd)
+	for _, cmd := range []uintptr{0xf010, 0xf020, 0xf060} { // SC_MOVE, SC_MINIMIZE, SC_CLOSE
+		if state := uint32(call("GetMenuState", menu, cmd, 0)); menu == 0 || state == 0xffffffff || state&3 != 0 {
+			t.Fatalf("missing native system command %x", cmd)
 		}
 	}
-	if style := call("GetWindowLongPtrW", h, ^uintptr(15)); style&0x00cf0000 != 0x00cf0000 {
-		t.Fatalf("missing native caption, resize frame or window controls: %#x", style)
+	for _, cmd := range []uintptr{0xf000, 0xf030} { // SC_SIZE, SC_MAXIMIZE
+		if state := uint32(call("GetMenuState", menu, cmd, 0)); state != 0xffffffff && state&3 == 0 {
+			t.Fatalf("native system command %x must not be enabled", cmd)
+		}
+	}
+	if style := call("GetWindowLongPtrW", h, ^uintptr(15)); style&0x00cf0000 != 0x00ca0000 {
+		t.Fatalf("window should retain the native caption, move/minimize and close, not resizing/maximization: %#x", style)
 	}
 }
 

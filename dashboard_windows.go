@@ -59,7 +59,7 @@ func dashboardUsesFooterFont(id int) bool {
 }
 
 func dashboardExtra() (left, right, pane, journal int) {
-	return dashboardPanelDeltas(mainLayoutWidth, mainLayoutHeight, dashboardPanels)
+	return dashboardPanelDeltas(mainLayoutWidth, mainLayoutHeight)
 }
 
 func dashboardPosition(e mainLayoutItem) windowRect {
@@ -177,7 +177,6 @@ func drawDashboard(dc uintptr, client windowRect) {
 	jp.right += dx
 	round(jp, panelColor, outlineColor)
 	drawJournalTableHeader(dc)
-	drawDashboardGrips(dc)
 }
 
 func updateDashboardTabs(sites, focus bool) {

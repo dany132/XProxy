@@ -166,7 +166,22 @@ func applyConnectedSiteRules(current *coreRun, previous, next State, op siteRule
 // If anything fails, stop and clean up the tentative attempt before trying
 // the previous routes. A manual stop or exit always takes precedence.
 func applyConnectedRouteRules(current *coreRun, previous, next State, op siteRuleApplyOps, labels ruleChangeLabels) taskResult {
+	var incident [8]byte
+	if current != nil && current.diagnosticSession != ([8]byte{}) {
+		incident = newDiagIncident()
+	}
+	record := func(kind diagKind, code diagCode, r *coreRun) {
+		if incident == ([8]byte{}) {
+			return
+		}
+		var session [8]byte
+		if r != nil {
+			session = r.diagnosticSession
+		}
+		recordSessionDiagnostic(kind, code, diagNoTransport, diagRouteUnknown, session, incident)
+	}
 	cancelled := func(stopped bool) taskResult {
+		record(diagRouteCancelled, diagCancelled, current)
 		return taskResult{stopped: stopped, msg: labels.cancelled}
 	}
 	if op.cancelled() {
@@ -177,16 +192,21 @@ func applyConnectedRouteRules(current *coreRun, previous, next State, op siteRul
 		return cancelled(false)
 	}
 	if checkErr != nil {
+		record(diagRouteApplyFailed, diagUnknown, current)
 		return taskResult{err: fmt.Errorf("%s: %w", labels.unchanged, checkErr)}
 	}
 	if r := op.stop(current); r.err != nil || !r.stopped {
 		if r.err == nil {
 			r.err = errors.New("прежний сеанс не остановился")
 		}
+		record(diagRouteRollbackFailed, diagUnknown, current)
 		return taskResult{siteRecoveryNeeded: true, err: fmt.Errorf("%s. Восстановление прежнего сеанса завершилось ошибкой: %w. Нажмите «Отключить».", labels.unchanged, r.err)}
 	}
 
 	rollback := func(attempt taskResult, cause error) taskResult {
+		if !op.cancelled() {
+			record(diagRouteApplyFailed, diagUnknown, attempt.run)
+		}
 		if attempt.run != nil || op.pending() {
 			if r := op.stop(attempt.run); r.err != nil || !r.stopped {
 				if r.err == nil {
@@ -195,6 +215,7 @@ func applyConnectedRouteRules(current *coreRun, previous, next State, op siteRul
 				if attempt.run != nil {
 					attempt.run.updateResumeFailed = true
 				}
+				record(diagRouteRollbackFailed, diagUnknown, attempt.run)
 				return taskResult{stopped: true, run: attempt.run,
 					err: fmt.Errorf("Изменения не сохранены: %v. Не удалось завершить восстановление: %w. Нажмите «Отключить».", cause, r.err)}
 			}
@@ -215,14 +236,18 @@ func applyConnectedRouteRules(current *coreRun, previous, next State, op siteRul
 			if r.run != nil {
 				r.run.updateResumeFailed = true
 			}
+			record(diagRouteCancelled, diagCancelled, current)
+			record(diagRouteRollbackFailed, diagUnknown, r.run)
 			return taskResult{stopped: true, run: r.run, err: fmt.Errorf("Изменения не сохранены. Не удалось завершить отключение: %w", cleanup.err)}
 		}
 		if err := op.readyError(r); err != nil {
 			if r.run != nil {
 				r.run.updateResumeFailed = true
 			}
+			record(diagRouteRollbackFailed, diagUnknown, r.run)
 			r.err = fmt.Errorf("Изменения не сохранены: %v. Прежние правила остались в настройках, но подключение не восстановилось: %w", cause, err)
 		} else {
+			record(diagRouteRollbackSucceeded, diagUnknown, r.run)
 			r.err = fmt.Errorf("Изменения не сохранены: %w. Прежний сеанс восстановлен локально; доступность сервера отдельно не проверялась.", cause)
 		}
 		return r
@@ -235,6 +260,7 @@ func applyConnectedRouteRules(current *coreRun, previous, next State, op siteRul
 		if err := op.persist(next); err != nil {
 			return rollback(taskResult{}, fmt.Errorf("не удалось сохранить настройки: %w", err))
 		}
+		record(diagRouteApplied, diagUnknown, current)
 		return taskResult{stopped: true, newState: &next, msg: labels.disconnected}
 	}
 	r := op.start(next)
@@ -258,6 +284,7 @@ func applyConnectedRouteRules(current *coreRun, previous, next State, op siteRul
 	r.stopped = true
 	r.newState = &next
 	r.msg = labels.committed
+	record(diagRouteApplied, diagUnknown, r.run)
 	if r.run.updateFallback != "" {
 		r.msg += " Новый Xray не запустился; используется встроенное ядро."
 	}
@@ -333,7 +360,7 @@ func preflightProgramRuleCandidate(ctx context.Context, s State, probe func(cont
 	}
 	s = withGlobalServer(s, id)
 	var err error
-	s, err = resolveProgramRules(s.Rules, windowsProgramRuleResolver()).effectiveState(s)
+	s, err = resolveStateProgramRules(s, windowsProgramRuleResolver()).effectiveState(s)
 	if err != nil {
 		return err
 	}

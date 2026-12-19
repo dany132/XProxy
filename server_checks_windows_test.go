@@ -3,8 +3,12 @@
 package main
 
 import (
+	"context"
+	"fmt"
+	"net"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -104,5 +108,28 @@ func TestServerMetricCellsClipAndRepaint(t *testing.T) {
 	}
 	if a, c := serverMetricText("В очереди"); !strings.Contains(a, "ожидание") || c != mutedText {
 		t.Fatalf("waiting text=%q color=%x", a, c)
+	}
+}
+
+func TestManualProbeDiagnosticUsesTypedCausesWithoutDestination(t *testing.T) {
+	for _, tt := range []struct {
+		check int
+		err   error
+		kind  diagKind
+		code  diagCode
+	}{
+		{idTCP, nil, diagManualTCPOK, diagUnknown},
+		{idTest, nil, diagManualHTTPSOK, diagUnknown},
+		{idTCP, &net.DNSError{Err: "no such host", Name: "synthetic-private.example"}, diagManualTCPFailed, diagDNS},
+		{idTCP, fmt.Errorf("private endpoint: %w", syscall.Errno(10061)), diagManualTCPFailed, diagRefused},
+		{idTest, probeDiagnosticError{"private endpoint", diagCoreNotReady}, diagManualHTTPSFailed, diagCoreNotReady},
+		{idTest, context.DeadlineExceeded, diagManualHTTPSFailed, diagTimeout},
+		{idTest, context.Canceled, diagManualHTTPSFailed, diagCancelled},
+		{idTest, fmt.Errorf("synthetic-private-timeout.example"), diagManualHTTPSFailed, diagUnknown},
+		{idSpeed, nil, 0, diagUnknown},
+	} {
+		if kind, code := manualProbeDiagnostic(tt.check, tt.err); kind != tt.kind || code != tt.code {
+			t.Errorf("%d: kind=%d code=%d; want %d/%d", tt.check, kind, code, tt.kind, tt.code)
+		}
 	}
 }

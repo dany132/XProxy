@@ -82,9 +82,9 @@ func controlColors(message int, dc, control uintptr) uintptr {
 	}
 	if control != 0 && (control == controls[idProfiles] || control == controls[idRules] || control == controls[idSiteRuleList]) {
 		if mainListBrush == 0 {
-			mainListBrush, _, _ = gdi.NewProc("CreateSolidBrush").Call(dashboardListColor)
+			mainListBrush, _, _ = gdi.NewProc("CreateSolidBrush").Call(mainListBaseFill)
 		}
-		brush, color = mainListBrush, dashboardListColor
+		brush, color = mainListBrush, mainListBaseFill
 	}
 	if control != 0 && mainMutedLabels[control] {
 		fg = secondaryText

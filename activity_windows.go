@@ -153,25 +153,38 @@ func outboundFailureText(code diagCode) string {
 
 func connectionFailureCode(line string) diagCode {
 	s := strings.ToLower(line)
+	// Recognize wording from the error chain, not naked numbers that can
+	// also be request IDs, port numbers, versions or parts of names.
 	for _, condition := range []struct {
 		indicator string
 		reason    diagCode
 	}{
-		{"10061", diagRefused},
-		{"actively refused", diagRefused},
-		{"connection refused", diagRefused},
-		{"server rejects request: 5", diagServerRefused},
-		{"10060", diagTimeout},
-		{"timeout", diagTimeout},
-		{"deadline exceeded", diagTimeout},
-		{"10054", diagReset},
-		{"connection reset", diagReset},
+		{"context canceled", diagCancelled},
 		{"no such host", diagDNS},
 		{"failed to resolve", diagDNS},
-		{"authentication", diagAuth},
-		{"certificate", diagTLS},
-		{"handshake", diagHandshake},
-		{"unreachable", diagUnreachable},
+		{"actively refused", diagRefused},
+		{"connection refused", diagRefused},
+		{"wsaeconnrefused", diagRefused},
+		{"server rejects request: 5", diagServerRefused},
+		{"context deadline exceeded", diagTimeout},
+		{"i/o timeout", diagTimeout},
+		{"timed out", diagTimeout},
+		{"wsaetimedout", diagTimeout},
+		{"connection reset", diagReset},
+		{"forcibly closed by the remote host", diagReset},
+		{"wsaeconnreset", diagReset},
+		{"authentication failed", diagAuth},
+		{"authentication rejected", diagAuth},
+		{"failed to authenticate", diagAuth},
+		{"x509:", diagTLS},
+		{"bad certificate", diagTLS},
+		{"certificate verify failed", diagTLS},
+		{"failed to verify certificate", diagTLS},
+		{"handshake failed", diagHandshake},
+		{"failed to handshake", diagHandshake},
+		{"unreachable network", diagUnreachable},
+		{"network is unreachable", diagUnreachable},
+		{"host is unreachable", diagUnreachable},
 	} {
 		if strings.Contains(s, condition.indicator) {
 			return condition.reason
@@ -197,7 +210,7 @@ func newFilterTail(path string) *filterTail {
 	return t
 }
 
-func (t *filterTail) poll(incident [8]byte) {
+func (t *filterTail) poll(r *coreRun) {
 	f, err := os.Open(t.path)
 	if err != nil {
 		return
@@ -234,7 +247,11 @@ func (t *filterTail) poll(incident [8]byte) {
 		if code != diagUnknown {
 			what = outboundFailureText(code)
 		}
-		recordDiagnostic(diagFilterLog, code, diagNoTransport, incident)
+		kind := diagFilterLog
+		if parts[1] == "ERROR" || parts[1] == "FATAL" {
+			kind = diagFilterError
+		}
+		r.recordDiagnostic(kind, code, diagNoTransport, diagRouteUnknown)
 		if what != t.lastReason || time.Since(t.lastReport) >= 5*time.Second {
 			journalLine("Сетевой фильтр · "+what, true)
 			t.lastReason, t.lastReport = what, time.Now()
@@ -248,11 +265,11 @@ func pollActivity(r *coreRun) {
 	}
 	if !busy && !r.alive() && !r.exitReported {
 		r.exitReported = true
-		recordDiagnostic(diagXrayExit, diagUnknown, diagNoTransport, r.diagnosticID)
+		r.recordDiagnostic(diagXrayExit, diagUnknown, diagNoTransport, diagRouteUnknown)
 		journalLine("Xray остановился. Отключите фильтр перед повторным запуском.", true)
 	}
 	if r.filterLog != nil {
-		r.filterLog.poll(r.diagnosticID)
+		r.filterLog.poll(r)
 	}
 	if r.activity == nil {
 		return

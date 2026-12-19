@@ -236,7 +236,7 @@ func watchFilter() {
 				kind = diagDriverHealth
 			}
 		}
-		recordDiagnostic(kind, diagUnknown, diagNoTransport, active.diagnosticID)
+		active.recordDiagnostic(kind, diagUnknown, diagNoTransport, diagRouteUnknown)
 		journalLine(problem+". Нажмите «Отключить», затем «Подключить».", true)
 	}
 	componentWarning = problem

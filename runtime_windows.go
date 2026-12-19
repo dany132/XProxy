@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -472,6 +473,8 @@ type coreRun struct {
 	filterLog                *filterTail
 	exitReported             bool
 	diagnosticID             [8]byte
+	diagnosticSession        [8]byte
+	diagnosticLive           atomic.Bool
 	updateFallback           string
 	updateResumeFailed       bool // A partial start needs manual cleanup, not a connected badge.
 }
@@ -492,6 +495,7 @@ func (r *coreRun) stop() {
 		}
 	}
 	_ = os.RemoveAll(r.dir)
+	r.diagnosticStopped()
 }
 func (r *coreRun) alive() bool {
 	if r == nil {
@@ -626,6 +630,11 @@ func startCoreBinary(s State, ids []string, incident [8]byte, binary string) (*c
 		return nil, nil, e
 	}
 	r := &coreRun{dir: dir, ports: ports, diagnosticID: incident}
+	if incident != ([8]byte{}) {
+		// Different core attempts (including a fallback binary) never share
+		// one session identifier, even inside one connection incident.
+		r.diagnosticSession = newDiagIncident()
+	}
 	if s.Sites.Enabled {
 		r.sitePort = s.Sites.Port
 		r.siteAuto = s.Sites.AutoBrowser
@@ -668,7 +677,7 @@ func startCoreBinary(s State, ids []string, incident [8]byte, binary string) (*c
 		r.activity = newActivityWriter(activity)
 		if incident != ([8]byte{}) {
 			r.activity.diagnostic = func(code diagCode, protocol diagTransport, route diagRoute) {
-				recordRoutedDiagnostic(diagXrayOutbound, code, protocol, route, incident)
+				r.recordDiagnostic(diagXrayOutbound, code, protocol, route)
 			}
 		}
 		r.cmd.Stdout, r.cmd.Stderr = r.activity, r.activity
@@ -716,13 +725,21 @@ func socksReady(port int) bool {
 	return e == nil && b == [2]byte{5, 0}
 }
 func pingResponse(client *http.Client, target string) (int, bool) {
+	n, err := pingResponseWithCause(client, target)
+	return n, err == nil
+}
+
+func pingResponseWithCause(client *http.Client, target string) (int, error) {
 	start := time.Now()
 	res, err := client.Get(target)
 	if err != nil {
-		return 0, false
+		return 0, err
 	}
 	defer res.Body.Close()
-	return int(time.Since(start).Milliseconds()), res.StatusCode == http.StatusNoContent
+	if res.StatusCode != http.StatusNoContent {
+		return 0, probeDiagnosticError{"Тестовый сервер вернул неожиданный HTTP-статус", diagProbeUnexpectedStatus}
+	}
+	return int(time.Since(start).Milliseconds()), nil
 }
 
 func webDelay(p int, scheme string) (string, string, error) {
@@ -730,19 +747,27 @@ func webDelay(p int, scheme string) (string, string, error) {
 		return "", "", fmt.Errorf("неподдерживаемая проверка")
 	}
 	var ms []int
+	var failure diagCode
 	label := strings.ToUpper(scheme)
 	for i := 0; i < 3; i++ {
 		u, _ := url.Parse(fmt.Sprintf("socks5h://127.0.0.1:%d", p))
 		t := &http.Transport{Proxy: http.ProxyURL(u), DisableKeepAlives: true, TLSHandshakeTimeout: 5 * time.Second}
 		c := &http.Client{Transport: t, Timeout: 7 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-		n, ok := pingResponse(c, scheme+"://"+serverProbeHostPath)
-		if ok {
+		n, err := pingResponseWithCause(c, scheme+"://"+serverProbeHostPath)
+		if err == nil {
 			ms = append(ms, n)
+		} else if code := classifyProbeError(err); i == 0 || code != failure {
+			if i == 0 {
+				failure = code
+			} else {
+				// Different causes do not establish one common failure stage.
+				failure = diagUnknown
+			}
 		}
 		t.CloseIdleConnections()
 	}
 	if len(ms) == 0 {
-		return "", "", fmt.Errorf("ни один из трёх запросов не вернул HTTP 204")
+		return "", "", probeDiagnosticError{"ни один из трёх запросов не вернул HTTP 204", failure}
 	}
 	sort.Ints(ms)
 	median := ms[len(ms)/2]
@@ -832,7 +857,7 @@ func tcpDelay(p Profile) (string, string, error) {
 	start := time.Now()
 	c, e := net.DialTimeout("tcp", net.JoinHostPort(p.Host, strconv.Itoa(p.Port)), 5*time.Second)
 	if e != nil {
-		return "", "", fmt.Errorf("TCP-подключение к серверу не удалось")
+		return "", "", probeDiagnosticError{"TCP-подключение к серверу не удалось", classifyProbeError(e)}
 	}
 	c.Close()
 	short := fmt.Sprintf("%d мс", time.Since(start).Milliseconds())

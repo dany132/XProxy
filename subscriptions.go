@@ -44,16 +44,72 @@ func subscriptionURL(input string) (*url.URL, error) {
 	return u, nil
 }
 
-func newSubscription(name, input string) (Subscription, error) {
+func normalizeSubscriptionName(name string) (string, error) {
 	name = strings.TrimSpace(name)
 	if name == "" || len([]rune(name)) > 80 || strings.ContainsFunc(name, unicode.IsControl) {
-		return Subscription{}, fmt.Errorf("Введите название подписки, до 80 символов")
+		return "", fmt.Errorf("Введите название подписки, до 80 символов")
+	}
+	return name, nil
+}
+
+func newSubscription(name, input string) (Subscription, error) {
+	name, err := normalizeSubscriptionName(name)
+	if err != nil {
+		return Subscription{}, err
 	}
 	u, err := subscriptionURL(input)
 	if err != nil {
 		return Subscription{}, err
 	}
 	return Subscription{ID: id(), Name: name, URL: u.String()}, nil
+}
+
+// An empty replacement leaves the stored URL untouched. The caller must not
+// prefill the URL control, and must validate a changed URL before saving it.
+func editSubscriptionSource(s State, original Subscription, name, replacement string) (Subscription, error) {
+	name, err := normalizeSubscriptionName(name)
+	if err != nil {
+		return Subscription{}, err
+	}
+	updated := original
+	updated.Name = name
+	if strings.TrimSpace(replacement) != "" {
+		u, err := subscriptionURL(replacement)
+		if err != nil {
+			return Subscription{}, err
+		}
+		updated.URL = u.String()
+	}
+	present := false
+	for _, stored := range s.Subscriptions {
+		if stored.ID == original.ID {
+			present = stored == original
+		} else if stored.URL == updated.URL {
+			return Subscription{}, fmt.Errorf("Такая ссылка на подписку уже сохранена")
+		}
+	}
+	if !present || original.ID == "" {
+		return Subscription{}, fmt.Errorf("Подписка изменилась. Выберите её ещё раз")
+	}
+	return updated, nil
+}
+
+func saveSubscriptionName(s State, original, updated Subscription) (State, error) {
+	if original.ID == updated.ID && original.ID != "" && original.URL == updated.URL {
+		for i, stored := range s.Subscriptions {
+			if stored == original {
+				name, err := normalizeSubscriptionName(updated.Name)
+				if err != nil {
+					return s, err
+				}
+				next := s
+				next.Subscriptions = append([]Subscription(nil), s.Subscriptions...)
+				next.Subscriptions[i].Name = name
+				return next, nil
+			}
+		}
+	}
+	return s, fmt.Errorf("Подписка изменилась. Выберите её ещё раз")
 }
 
 func subscriptionHTTPSPort(u *url.URL) string {
@@ -81,6 +137,7 @@ func subscriptionTransport(port int) *http.Transport {
 type subscriptionFeed struct {
 	profiles    []Profile
 	unsupported int
+	duplicates  int
 }
 
 func fetchSubscription(ctx context.Context, rawURL string, port int) (subscriptionFeed, error) {
@@ -201,6 +258,7 @@ func parseSubscriptionFeed(b []byte) (subscriptionFeed, error) {
 		}
 		fingerprint := subscriptionFingerprint(p)
 		if seen[fingerprint] {
+			feed.duplicates++
 			continue
 		}
 		seen[fingerprint] = true
@@ -413,6 +471,90 @@ func applySubscriptionFeed(s State, source Subscription, feed subscriptionFeed, 
 		next.Subscriptions = append(next.Subscriptions, source)
 	}
 	return next, retained, nil
+}
+
+type subscriptionChanges struct {
+	added, updated, disappeared, unchanged, unsupported, duplicates, retained int
+}
+
+func (c *subscriptionChanges) add(next subscriptionChanges) {
+	c.added += next.added
+	c.updated += next.updated
+	c.disappeared += next.disappeared
+	c.unchanged += next.unchanged
+	c.unsupported += next.unsupported
+	c.duplicates += next.duplicates
+	c.retained += next.retained
+}
+
+func (c subscriptionChanges) summary() string {
+	return fmt.Sprintf("Добавлено: %d; обновлено: %d; без изменений: %d. Исчезло из подписки: %d. Пропущено: %d (тип: %d, дубли: %d).",
+		c.added, c.updated, c.unchanged, c.disappeared, c.unsupported+c.duplicates, c.unsupported, c.duplicates)
+}
+
+// Count actual ID-based differences, not every fetched profile as "updated".
+// Stale records kept locally do not hide a disappearance from the source.
+func compareSubscription(before, after State, sourceID string, feed subscriptionFeed, retained int) subscriptionChanges {
+	c := subscriptionChanges{unsupported: feed.unsupported, duplicates: feed.duplicates, retained: retained}
+	prior := make(map[string]Profile)
+	current := make(map[string]bool)
+	for _, p := range before.Profiles {
+		if p.SubscriptionID == sourceID {
+			prior[p.ID] = p
+		}
+	}
+	for _, p := range after.Profiles {
+		if p.SubscriptionID != sourceID || p.SubscriptionStale {
+			continue
+		}
+		current[p.ID] = true
+		old, ok := prior[p.ID]
+		switch {
+		case !ok:
+			c.added++
+		case old.SubscriptionStale || old.Name != p.Name || old.Host != p.Host || old.Port != p.Port ||
+			old.Kind != p.Kind || subscriptionFingerprint(old) != subscriptionFingerprint(p):
+			c.updated++
+		default:
+			c.unchanged++
+		}
+	}
+	for id, p := range prior {
+		if !p.SubscriptionStale && !current[id] {
+			c.disappeared++
+		}
+	}
+	return c
+}
+
+func subscriptionDisplayPrivacy(sources []Subscription, profiles []Profile) inventoryPrivacy {
+	safe := inventoryPrivacy{secrets: map[string]bool{}}
+	for _, sub := range sources {
+		safe.rememberURL(sub.URL)
+	}
+	for _, p := range profiles {
+		safe.rememberOutbound(p.Outbound, false, 0)
+	}
+	return safe
+}
+
+// Feed-supplied labels may themselves contain credentials. Show only a fixed
+// projection, with the same conservative masking as the inventory export.
+func subscriptionPreviewRows(s State, source Subscription, feed subscriptionFeed) []string {
+	safe := subscriptionDisplayPrivacy(s.Subscriptions, s.Profiles)
+	safe.rememberURL(source.URL)
+	for _, p := range feed.profiles {
+		safe.rememberOutbound(p.Outbound, false, 0)
+	}
+	rows := make([]string, 0, len(feed.profiles))
+	for _, p := range feed.profiles {
+		endpoint := inventoryHidden
+		if host := safe.text(p.Host); inventoryAddress(host) {
+			endpoint = net.JoinHostPort(host, strconv.Itoa(p.Port))
+		}
+		rows = append(rows, fmt.Sprintf("%s · %s · %s", safe.text(p.Name), inventoryServerType(p), endpoint))
+	}
+	return rows
 }
 
 func removeSubscription(s State, sourceID string) State {

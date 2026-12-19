@@ -118,3 +118,44 @@ func TestSettingsOwnerDrawnMenuHasNativeSeparators(t *testing.T) {
 		}
 	}
 }
+
+func TestSettingsMenuStartupUpdateSummaryIsCompactAndSeparate(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	t.Setenv("ProgramFiles", t.TempDir())
+	prevNotice, prevApp, prevComponents := pendingStartupUpdateNotice, appUpdateAvailable, componentAvailable
+	defer func() {
+		pendingStartupUpdateNotice, appUpdateAvailable, componentAvailable = prevNotice, prevApp, prevComponents
+	}()
+	pendingStartupUpdateNotice = startupUpdateNotice{}
+	appUpdateAvailable = &appRelease{appReleaseManifest: appReleaseManifest{Version: "0.7.13"}}
+	componentAvailable = true
+	for _, row := range settingsMenuItems() {
+		if row.id == idStartupUpdatesSummary {
+			t.Fatal("joined indicator shown before startup result settlement")
+		}
+	}
+	pendingStartupUpdateNotice.recordApp("0.7.13")
+	pendingStartupUpdateNotice.recordComponents("26.12.2", "")
+	pendingStartupUpdateNotice.take(false)
+	items := settingsMenuItems()
+	if len(items) < 3 || items[0].id != idAutoStart || items[1].id != idStartupTray || items[2].id != idAutoConnect {
+		t.Fatal("the informational row reordered the startup controls")
+	}
+	var summary, app, components int
+	for _, row := range items {
+		switch row.id {
+		case idStartupUpdatesSummary:
+			summary++
+			if row.label != "Доступны обновления" || row.flags != 3 {
+				t.Fatalf("summary must be noninteractive: %+v", row)
+			}
+		case idAppUpdate:
+			app++
+		case idComponentUpdates:
+			components++
+		}
+	}
+	if summary != 1 || app != 1 || components != 1 {
+		t.Fatalf("wanted one summary and separate actions, got %d,%d,%d", summary, app, components)
+	}
+}

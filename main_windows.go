@@ -269,7 +269,7 @@ func refresh() {
 func refreshWithServerRow(i int) {
 	keep := previousVisibleRulePath()
 	if active == nil || !active.alive() {
-		displayedRulePaths = resolveProgramRules(state.Rules, windowsProgramRuleResolver())
+		displayedRulePaths = resolveStateProgramRules(state, windowsProgramRuleResolver())
 	}
 	if i < 0 && len(state.Profiles) > 0 {
 		i = 0
@@ -429,6 +429,7 @@ func browse() string {
 }
 func stopCurrentSession(r *coreRun, closeApp bool) taskResult {
 	if e := recoverSession(); e != nil {
+		r.recordDiagnostic(diagRecoveryFailed, diagUnknown, diagNoTransport, diagRouteUnknown)
 		return taskResult{err: e, siteRecoveryNeeded: r != nil}
 	}
 	if r != nil {
@@ -496,6 +497,7 @@ func selectRule(path string) {
 }
 
 func applyRuleState(next State, msg, path string) {
+	next, _ = windowsProgramRuleResolver().withConfirmedPackageIdentities(next)
 	if active == nil {
 		if !hasJournal() && save(next) {
 			selectRule(path)
@@ -565,8 +567,9 @@ func handle(id int) {
 		if active != nil && active.sitePort != 0 && len(state.Rules) == 0 {
 			return
 		}
-		profile, ok := chosen()
+		profile, ok := serverForNewProgramRule(state, sel(idProfiles))
 		if !ok {
+			message("Сначала выберите сервер.", 0x30)
 			return
 		}
 		pick := browse
@@ -590,7 +593,7 @@ func handle(id int) {
 		s := cloneState()
 		found := false
 
-		resolved := resolveProgramRules(s.Rules, windowsProgramRuleResolver())
+		resolved := resolveStateProgramRules(s, windowsProgramRuleResolver())
 		selected := selectedRuleIndex()
 		for i, r := range s.Rules {
 			if strings.EqualFold(r.Path, path) || strings.EqualFold(resolved.lookup(r.Path).path, path) {
@@ -599,14 +602,22 @@ func handle(id int) {
 				break
 			}
 		}
-		// A manually selected EXE can repair the selected missing rule. Don't
-		// replace a now-resolvable rule when adding another application.
-		if !found && selected >= 0 {
+		// A rule without a confirmed executable can be repaired in place,
+		// but selecting another running program is not consent to overwrite it.
+		if !found && selected >= 0 && selected < len(s.Rules) {
 			r := s.Rules[selected]
-			known := resolved.lookup(r.Path)
-			if r.ProfileID == profile.ID && known.path == "" && strings.EqualFold(filepath.Base(r.Path), filepath.Base(path)) {
-				s.Rules[selected] = Rule{path, profile.ID}
-				found = true
+			if r.ProfileID == profile.ID && resolved.lookup(r.Path).path == "" {
+				choice := message("У выбранного правила не подтверждён путь:\n"+r.Path+
+					"\n\nНовый EXE:\n"+path+"\n\n«Да» — заменить путь правила. «Нет» — добавить отдельное правило.", 0x23)
+				switch choice {
+				case 6: // IDYES
+					s.Rules[selected] = Rule{path, profile.ID}
+					found = true
+				case 7: // IDNO
+					// Keep the existing rule and create a separate entry below.
+				default:
+					return
+				}
 			}
 		}
 		if !found {
@@ -646,7 +657,7 @@ func handle(id int) {
 	case idSettings:
 		settingsMenu()
 	case idHelp:
-		message("Добавьте ссылки, выберите сервер и добавьте EXE из файла или запущенных программ. Поиск по списку: Ctrl+F; закрыть и сбросить: Esc. Чтобы поменять сервер для всего списка, выберите его и нажмите «Выбрать». При добавлении или удалении программы XProxy сам переподключает фильтр.\n\nПункты TCP-пинг, HTTPS-пинг и «Скорость загрузки» в меню «Проверки» проверяют все серверы по очереди. «Проверить всё» запускает все проверки. Замер загрузки использует до 100 МБ на сервер. Журнал показывает адреса запросов и ошибки соединения. Импорт и экспорт переносят подключения и программы одним файлом .xproxy без пароля. Файл содержит ключи доступа: не делитесь им и импортируйте только доверенные файлы.\n\nПри первом подключении XProxy подготовит Xray и сетевой фильтр. Нужные пакеты, которых нет в сборке, скачиваются с сайтов издателей с проверкой SHA-256. Для этой загрузки нужен интернет.\n\nSOCKS5: socks5://user:password@host:1080#Name\n\nПеред подключением закройте другие программы перехвата трафика. DNS и ICMP могут идти напрямую. Kill Switch отсутствует.\n\nЕсли правила сайтов работают в Edge, но не в Chrome, проверьте расширения, которые задают собственный прокси (например, SmartProxy). Они могут переопределять параметры Windows.", 0x40)
+		message("Добавьте ссылки, выберите сервер и добавьте EXE из файла или запущенных программ. Поиск по списку: Ctrl+F; закрыть и сбросить: Esc. Чтобы поменять сервер для всего списка, выберите его и нажмите «Выбрать». При добавлении или удалении программы XProxy сам переподключает фильтр.\n\nПункты TCP-пинг, HTTPS-пинг и «Скорость загрузки» в меню «Проверки» проверяют все серверы по очереди. «Проверить всё» запускает все проверки. Замер загрузки использует до 100 МБ на сервер. Журнал показывает адреса запросов и ошибки соединения. Экспорт сохраняет перечень серверов, программ и правил сайтов в JSON без учётных данных. Этот список не заменяет резервную копию. Импорт прежних файлов .xproxy доступен отдельно; открывайте только доверенные файлы.\n\nПри первом подключении XProxy подготовит Xray и сетевой фильтр. Нужные пакеты, которых нет в сборке, скачиваются с сайтов издателей с проверкой SHA-256. Для этой загрузки нужен интернет.\n\nSOCKS5: socks5://user:password@host:1080#Name\n\nПеред подключением закройте другие программы перехвата трафика. DNS и ICMP могут идти напрямую. Kill Switch отсутствует.\n\nЕсли правила сайтов работают в Edge, но не в Chrome, проверьте расширения, которые задают собственный прокси (например, SmartProxy). Они могут переопределять параметры Windows.", 0x40)
 	case idStart:
 		if len(state.Rules) == 0 && state.Sites.Enabled {
 			s := cloneState()
@@ -709,12 +720,12 @@ func startConnectionsCoreMode(s State, installed, existingOnly bool, filter *app
 		}
 		return taskResult{run: r, msg: msg}
 	}
-	resolved := resolveProgramRules(s.Rules, windowsProgramRuleResolver())
+	resolved := resolveStateProgramRules(s, windowsProgramRuleResolver())
 	defer func() { result.programPaths = resolved }()
 	var err error
 	s, err = resolved.effectiveState(s)
 	if err != nil {
-		failure(diagRuleMissing)
+		failure(programRuleDiagnosticKind(err))
 		return taskResult{err: err}
 	}
 	ids := ruleProfileIDs(s.Rules)
@@ -786,18 +797,14 @@ func startConnectionsCoreMode(s State, installed, existingOnly bool, filter *app
 }
 
 func wnd(h, m, w, l uintptr) uintptr {
-	if handleDashboardSplit(h, m, w, l) {
-		if m == 0x20 {
-			return 1
-		} // handled WM_SETCURSOR
-		return 0
-	}
 	if m == taskbarCreated && taskbarCreated != 0 {
 		trayReady = false
 		retryTray()
 		return 0
 	}
 	switch m {
+	case 0x01: // WM_CREATE
+		removeMainSizingCommands(h)
 	case 0x7f: // WM_GETICON: shell icons without a native caption icon slot.
 		switch w {
 		case 0, 2: // ICON_SMALL, ICON_SMALL2
@@ -853,14 +860,34 @@ func wnd(h, m, w, l uintptr) uintptr {
 		}
 		return 1
 	case 0x24: // WM_GETMINMAXINFO
-		applyMainMinimum(h, l)
+		applyMainFixedTrack(h, l)
 		return 0
+	case 0x112: // WM_SYSCOMMAND: block Size/Maximize, keep Move/Minimize/Close.
+		if cmd := w & 0xfff0; cmd == 0xf000 || cmd == 0xf030 {
+			return 0
+		}
+	case 0xa3: // WM_NCLBUTTONDBLCLK: clicking the caption twice must not zoom.
+		if w == 2 { // HTCAPTION
+			return 0
+		}
+	case 0x02e0: // WM_DPICHANGED, if the system supplies one for this window.
+		if l != 0 {
+			refitFixedMainWindow(h, (*windowRect)(unsafe.Pointer(l)), int(w&0xffff))
+		}
+		return 0
+	case 0x7e: // WM_DISPLAYCHANGE
+		refitFixedMainWindow(h, nil, 0)
+	case 0x1a: // WM_SETTINGCHANGE
+		if w == 0x2f { // SPI_SETWORKAREA
+			refitFixedMainWindow(h, nil, 0)
+		}
 	case 0x231: // WM_ENTERSIZEMOVE
 		placementMoving = true
 		call("KillTimer", h, placementTimerID)
 		return 0
 	case 0x232: // WM_EXITSIZEMOVE
 		placementMoving = false
+		refitFixedMainWindow(h, nil, 0)
 		observeMainPlacement(h)
 		flushMainPlacement(h)
 		return 0
@@ -868,6 +895,12 @@ func wnd(h, m, w, l uintptr) uintptr {
 		observeMainPlacement(h)
 		return 0
 	case 0x05: // WM_SIZE
+		if w == 2 && placementReady && call("IsZoomed", h) != 0 {
+			// Also reject a direct ShowWindow(SW_MAXIMIZE) request.
+			call("ShowWindow", h, 9) // SW_RESTORE
+			refitFixedMainWindow(h, nil, 0)
+			return 0
+		}
 		if w == 1 {
 			flushMainPlacement(h)
 			if win != 0 && trayReady {
@@ -1003,8 +1036,6 @@ func wnd(h, m, w, l uintptr) uintptr {
 		} // The journal remains if Windows prevents restoration.
 		return 0
 	case 0x10:
-		endDashboardSplit(h, true)
-		_ = flushDashboardPanels()
 		observeMainPlacement(h)
 		flushMainPlacement(h)
 		retryTray()
@@ -1016,8 +1047,6 @@ func wnd(h, m, w, l uintptr) uintptr {
 		return 0
 	case 2:
 		activeRouteProbe.bind(routeProbeKey{})
-		endDashboardSplit(h, true)
-		_ = flushDashboardPanels()
 		flushMainPlacement(h)
 		if trayReady {
 			trayCommand(2)
@@ -1078,7 +1107,6 @@ func main() {
 		message("Не удалось зарегистрировать окно", 0x10)
 		return
 	}
-	initDashboardPanels()
 	x, y, width, height := mainWindowBounds()
 	win = call("CreateWindowExW", mainWindowExStyle, uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(utf(mainWindowTitle()))), mainWindowStyle, uintptr(x), uintptr(y), uintptr(width), uintptr(height), 0, 0, instance, 0)
 	if win == 0 {
@@ -1097,6 +1125,16 @@ func main() {
 	if e != nil {
 		locked = true
 		message("Не удалось открыть сохранённые профили. Файл не перезаписывается.\n"+e.Error(), 0x10)
+	} else if !locked && updateReady == 0 {
+		// Best-effort migration on a normal launch, never while an older
+		// release's update handoff is checking the saved state snapshot.
+		if next, changed := windowsProgramRuleResolver().withConfirmedPackageIdentities(state); changed {
+			if err := saveState(next); err == nil {
+				state = next
+			} else {
+				log("Не удалось сохранить подтверждённые идентификаторы приложений Windows. Прежние правила сохранены.")
+			}
+		}
 	}
 	state = withGlobalServer(state, globalServer(state))
 	refresh()
@@ -1109,8 +1147,7 @@ func main() {
 		}
 	}
 	prepareTray()
-	startComponentUpdateCheck(false)
-	startAppUpdateCheck(false)
+	startStartupUpdateChecks()
 	if updateReady == 0 || locked {
 		go queryStartupStatus()
 	}

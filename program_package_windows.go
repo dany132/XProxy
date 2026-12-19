@@ -16,26 +16,41 @@ var (
 	rulePackagePathByFullName     = kernel.NewProc("GetPackagePathByFullName")
 )
 
-// registeredRulePackages asks Windows for the current user's registered
-// versions. It does not enumerate WindowsApps or guess from a directory name.
-func registeredRulePackages(oldFullName string) []registeredAppPackage {
-	if rulePackageFamilyFromFullName.Find() != nil || rulePackagesByFamily.Find() != nil || rulePackagePathByFullName.Find() != nil {
-		return nil
+func rulePackageFamily(fullName string) string {
+	if rulePackageFamilyFromFullName.Find() != nil {
+		return ""
 	}
-	old, err := syscall.UTF16PtrFromString(oldFullName)
+	name, err := syscall.UTF16PtrFromString(fullName)
 	if err != nil {
-		return nil
+		return ""
 	}
 	family := make([]uint16, 512)
 	size := uint32(len(family))
 	if rc, _, _ := rulePackageFamilyFromFullName.Call(
-		uintptr(unsafe.Pointer(old)), uintptr(unsafe.Pointer(&size)), uintptr(unsafe.Pointer(&family[0]))); rc != 0 || size == 0 {
+		uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&size)), uintptr(unsafe.Pointer(&family[0]))); rc != 0 || size == 0 || int(size) > len(family) {
+		return ""
+	}
+	return syscall.UTF16ToString(family[:size])
+}
+
+// registeredRulePackages asks Windows for the current user's registered
+// versions. It does not enumerate WindowsApps or guess from a directory name.
+func registeredRulePackages(oldFullName string) []registeredAppPackage {
+	return registeredRulePackageFamily(rulePackageFamily(oldFullName))
+}
+
+func registeredRulePackageFamily(familyName string) []registeredAppPackage {
+	if familyName == "" || rulePackagesByFamily.Find() != nil || rulePackagePathByFullName.Find() != nil {
+		return nil
+	}
+	family, err := syscall.UTF16PtrFromString(familyName)
+	if err != nil {
 		return nil
 	}
 	for i := 0; i < 2; i++ { // bounded retry if registration changes concurrently
 		var count, bufferLen uint32
 		rc, _, _ := rulePackagesByFamily.Call(
-			uintptr(unsafe.Pointer(&family[0])), uintptr(unsafe.Pointer(&count)), 0,
+			uintptr(unsafe.Pointer(family)), uintptr(unsafe.Pointer(&count)), 0,
 			uintptr(unsafe.Pointer(&bufferLen)), 0)
 		if rc != appModelInsufficientBuffer || count == 0 || count > 64 || bufferLen == 0 || bufferLen > 32768 {
 			return nil
@@ -43,7 +58,7 @@ func registeredRulePackages(oldFullName string) []registeredAppPackage {
 		names := make([]*uint16, count)
 		buffer := make([]uint16, bufferLen)
 		rc, _, _ = rulePackagesByFamily.Call(
-			uintptr(unsafe.Pointer(&family[0])), uintptr(unsafe.Pointer(&count)), uintptr(unsafe.Pointer(&names[0])),
+			uintptr(unsafe.Pointer(family)), uintptr(unsafe.Pointer(&count)), uintptr(unsafe.Pointer(&names[0])),
 			uintptr(unsafe.Pointer(&bufferLen)), uintptr(unsafe.Pointer(&buffer[0])))
 		if rc == appModelInsufficientBuffer {
 			continue

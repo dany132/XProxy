@@ -36,7 +36,7 @@ func TestProgramColumnsHideServerAndPreserveCompletePath(t *testing.T) {
 	}
 }
 
-func TestResizableMainWindowControls(t *testing.T) {
+func TestFixedMainWindowControls(t *testing.T) {
 	t.Setenv("ProgramFiles", t.TempDir())
 	t.Setenv("LOCALAPPDATA", t.TempDir())
 	runtime.LockOSThread()
@@ -56,7 +56,7 @@ func TestResizableMainWindowControls(t *testing.T) {
 	}
 	defer call("UnregisterClassW", uintptr(unsafe.Pointer(class)), instance)
 	x, y, w, h := mainWindowBounds()
-	win = call("CreateWindowExW", 0, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(utf("Test XProxy"))), mainWindowStyle, uintptr(x), uintptr(y), uintptr(w), uintptr(h), 0, 0, instance, 0)
+	win = call("CreateWindowExW", mainWindowExStyle, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(utf("Test XProxy"))), mainWindowStyle, uintptr(x), uintptr(y), uintptr(w), uintptr(h), 0, 0, instance, 0)
 	if win == 0 {
 		t.Fatal("cannot create isolated GUI smoke window")
 	}
@@ -70,14 +70,30 @@ func TestResizableMainWindowControls(t *testing.T) {
 	}()
 	makeUI()
 	style := call("GetWindowLongPtrW", win, ^uintptr(15)) // GWL_STYLE = -16
-	const styleResizable = 0x00040000 | 0x00010000 | 0x00020000
-	if style&styleResizable != styleResizable {
-		t.Errorf("normal window must support resize, maximize and minimize; style=%#x", style)
+	const forbiddenStyles = 0x00040000 | 0x00010000       // WS_THICKFRAME | WS_MAXIMIZEBOX
+	const nativeControls = 0x00c00000 | 0x00080000 | 0x00020000
+	if style&forbiddenStyles != 0 || style&nativeControls != nativeControls {
+		t.Fatalf("main window is not fixed or lost native controls; style=%#x", style)
 	}
 	var minMax windowMinMax
 	send(win, 0x24, 0, uintptr(unsafe.Pointer(&minMax)))
-	if minMax.minTrack.X < int32(w) || minMax.minTrack.Y < int32(h) {
-		t.Errorf("minimum window must not be smaller than its initial bounds: %+v, initial=%dx%d", minMax, w, h)
+	if minMax.minTrack != (point{int32(w), int32(h)}) || minMax.maxTrack != minMax.minTrack {
+		t.Errorf("track limits do not fix the initial window size: %+v, initial=%dx%d", minMax, w, h)
+	}
+	var before, after windowRect
+	call("GetWindowRect", win, uintptr(unsafe.Pointer(&before)))
+	const systemCommand = 0x112
+	send(win, systemCommand, 0xf000, 0) // SC_SIZE
+	send(win, systemCommand, 0xf030, 0) // SC_MAXIMIZE
+	send(win, 0xa3, 2, 0)               // double click on the native caption
+	call("GetWindowRect", win, uintptr(unsafe.Pointer(&after)))
+	if after != before || call("IsZoomed", win) != 0 {
+		t.Fatalf("manual sizing changed the main window: %v -> %v", before, after)
+	}
+	for _, p := range []point{{before.left + 1, before.top + 1}, {before.right - 2, before.bottom - 2}} {
+		if hit := send(win, 0x84, 0, panelMouseParam(int(p.X), int(p.Y))); hit >= 10 && hit <= 17 {
+			t.Fatalf("fixed frame still offers a sizing handle at %v (hit %d)", p, hit)
+		}
 	}
 	var client windowRect
 	call("GetClientRect", win, uintptr(unsafe.Pointer(&client)))
@@ -149,6 +165,6 @@ func TestResizableMainWindowControls(t *testing.T) {
 			t.Errorf("control %d lost vertical scroll", id)
 		}
 	}
-	checkInteractiveDashboardSplits(t, win)
-	checkExpandedProgramWindow(t, win, mainUIScale)
+	checkFixedDashboardGutters(t, win)
+	checkFixedProgramWindow(t, win)
 }

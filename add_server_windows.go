@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -11,12 +12,16 @@ import (
 
 var addWindow, addInput, dnsMode uintptr
 var editingDNS, editingSOCKS, openSOCKSAfter, openSubscriptionsAfter bool
+var socksEditing *Profile
+var socksReveal uintptr
 var socksName, socksHost, socksPort, socksAuth, socksUser, socksPass uintptr
 
 const idDNSMode = 227
 const idSOCKSForm = 230
 const idSOCKSAuth = 231
 const idSOCKSCheck = 232
+const idSOCKSEdit = 233
+const idSOCKSReveal = 234
 const wmSOCKSResult = 0x8055
 
 var socksStatus, socksCheck, socksGeneration uintptr
@@ -28,10 +33,18 @@ type socksCheckResult struct {
 
 var socksResults = make(chan socksCheckResult, 8)
 
+func readSOCKSForm() (Profile, error) {
+	legacy := ""
+	if socksEditing != nil {
+		legacy = socksEditing.Host
+	}
+	return manualSOCKS5WithLegacyHost(textOf(socksName), textOf(socksHost), textOf(socksPort), send(socksAuth, 0xf0, 0, 0) == 1, textOf(socksUser), textOf(socksPass), legacy)
+}
+
 func startSOCKSCheck() {
 	auth := send(socksAuth, 0xf0, 0, 0) == 1
 	user, pass := textOf(socksUser), textOf(socksPass)
-	p, err := manualSOCKS5(textOf(socksName), textOf(socksHost), textOf(socksPort), auth, user, pass)
+	p, err := readSOCKSForm()
 	if err != nil {
 		setSOCKSStatus(err.Error())
 		return
@@ -131,19 +144,32 @@ func addProfileLinks(input string) error {
 }
 
 func saveManualSOCKS() error {
-	p, err := manualSOCKS5(textOf(socksName), textOf(socksHost), textOf(socksPort), send(socksAuth, 0xf0, 0, 0) == 1, textOf(socksUser), textOf(socksPass))
+	p, err := readSOCKSForm()
 	if err != nil {
 		return err
 	}
 	next := cloneState()
-	next.Profiles = append(next.Profiles, p)
+	if socksEditing != nil {
+		if active != nil || busy || locked {
+			return fmt.Errorf("Отключите XProxy перед редактированием сервера")
+		}
+		if err := updateSavedSOCKS5(&next, *socksEditing, p); err != nil {
+			return err
+		}
+	} else {
+		next.Profiles = append(next.Profiles, p)
+	}
 	if err := saveState(next); err != nil {
 		return fmt.Errorf("Не удалось сохранить сервер")
 	}
 	state = next
 	refresh()
 	status()
-	log("Добавлен сервер SOCKS5")
+	if socksEditing == nil {
+		log("Добавлен сервер SOCKS5")
+	} else {
+		log("Настройки сервера SOCKS5 сохранены")
+	}
 	return nil
 }
 
@@ -151,6 +177,22 @@ func updateSOCKSAuth() {
 	enabled := send(socksAuth, 0xf0, 0, 0)
 	call("EnableWindow", socksUser, enabled)
 	call("EnableWindow", socksPass, enabled)
+	call("EnableWindow", socksReveal, enabled)
+	if enabled == 0 {
+		setSOCKSPasswordVisible(false)
+	}
+}
+
+func setSOCKSPasswordVisible(visible bool) {
+	mask := uintptr('*')
+	if visible {
+		mask = 0
+	}
+	send(socksPass, 0xcc, mask, 0) // EM_SETPASSWORDCHAR
+	call("InvalidateRect", socksPass, 0, 1)
+	if !visible {
+		send(socksReveal, 0xf1, 0, 0)
+	}
 }
 
 func addServerWnd(h, m, w, l uintptr) uintptr {
@@ -174,6 +216,24 @@ func addServerWnd(h, m, w, l uintptr) uintptr {
 		case idSOCKSForm:
 			openSOCKSAfter = true
 			call("DestroyWindow", h)
+		case idSOCKSEdit:
+			p, ok := chosen()
+			if !ok {
+				return 0
+			}
+			if active != nil || busy || locked {
+				message("Отключите XProxy перед редактированием сервера.", 0x30)
+				return 0
+			}
+			if _, err := socksFormValues(p); err != nil {
+				message(err.Error()+".", 0x30)
+				return 0
+			}
+			socksEditing = &p
+			openSOCKSAfter = true
+			call("DestroyWindow", h)
+		case idSOCKSReveal:
+			setSOCKSPasswordVisible(send(socksReveal, 0xf0, 0, 0) == 1)
 		case idSOCKSCheck:
 			startSOCKSCheck()
 		case idSOCKSAuth:
@@ -210,6 +270,8 @@ func addServerWnd(h, m, w, l uintptr) uintptr {
 }
 
 func openAddServer() {
+	socksEditing = nil
+	defer func() { socksEditing = nil }()
 	openSOCKSAfter = false
 	openSubscriptionsAfter = false
 	openEditorMode(false, false)
@@ -289,15 +351,32 @@ func openEditorMode(dns, socks bool) {
 		socksPort = field("Порт", 98, 0x2000, 5)
 		socksAuth = add("BUTTON", "С авторизацией (логин и пароль)", 0x10003, 0, 22, 139, 600, 28, idSOCKSAuth)
 		socksUser = field("Логин", 182, 0, 255)
-		socksPass = field("Пароль", 222, 0x20, 255)
+		add("STATIC", "Пароль", 0, 0, 22, 227, 226, 23, 0)
+		socksPass = add("EDIT", "", 0x100a0, 0x200, 254, 222, 258, 30, 0)
+		send(socksPass, 0xc5, 255, 0)
+		socksReveal = add("BUTTON", "Показать", 0x10003, 0, 520, 223, 125, 29, idSOCKSReveal)
+		action := "Добавить"
+		if p := socksEditing; p != nil {
+			action = "Сохранить"
+			set := func(h uintptr, value string) { call("SetWindowTextW", h, uintptr(unsafe.Pointer(utf(value)))) }
+			set(socksName, p.Name)
+			set(socksHost, p.Host)
+			set(socksPort, strconv.Itoa(p.Port))
+			if credential, _ := socksFormValues(*p); credential != nil {
+				send(socksAuth, 0xf1, 1, 0)
+				set(socksUser, credential.User)
+				set(socksPass, credential.Pass)
+			}
+		}
 		updateSOCKSAuth()
 		addInput = socksHost
 		socksStatus = add("STATIC", "", 0, 0, 22, 261, 624, 24, 0)
 		socksCheck = add("BUTTON", "Проверить", 0x1000b, 0, 22, 294, 135, 36, idSOCKSCheck)
-		add("BUTTON", "Добавить", 0x1000b, 0, 526, 294, 119, 36, idAdd)
+		add("BUTTON", action, 0x1000b, 0, 526, 294, 119, 36, idAdd)
 	} else {
-		add("BUTTON", "Настроить SOCKS5…", 0x1000b, 0, 22, 206, 182, 36, idSOCKSForm)
-		add("BUTTON", "Подписки…", 0x1000b, 0, 215, 206, 135, 36, idSubscriptionsDialog)
+		add("BUTTON", "Настроить SOCKS5…", 0x1000b, 0, 22, 206, 153, 36, idSOCKSForm)
+		add("BUTTON", "Подписки…", 0x1000b, 0, 181, 206, 105, 36, idSubscriptionsDialog)
+		add("BUTTON", "Изменить…", 0x1000b, 0, 292, 206, 106, 36, idSOCKSEdit)
 		add("STATIC", "Вставьте VLESS, SOCKS5, Trojan или HTTP-ссылки, по одной на строку.", 0, 0, 22, 18, 620, 25, 0)
 		addInput = add("EDIT", "", 0x211044, 0x200, 22, 51, 623, 138, idLink)
 		add("BUTTON", "Добавить", 0x1000b, 0, 526, 206, 119, 36, idAdd)

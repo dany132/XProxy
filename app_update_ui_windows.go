@@ -18,6 +18,7 @@ const (
 	appUpdateMessageResult = iota
 	appUpdateMessageProgress
 	appUpdateMessageVerify
+	appUpdateMessageStartupNoticeTimeout
 )
 
 type appUpdateResult struct {
@@ -25,6 +26,7 @@ type appUpdateResult struct {
 	err         error
 	stage, mode string
 	download    bool
+	startup     bool
 }
 
 type appUpdatePrepared struct {
@@ -111,6 +113,9 @@ func startAppUpdateCheck(manual bool) {
 	if err != nil {
 		if manual {
 			message(err.Error()+".", 0x40)
+		} else {
+			pendingStartupUpdateNotice.recordApp("")
+			finishStartupUpdateNotice(false)
 		}
 		return
 	}
@@ -129,7 +134,7 @@ func startAppUpdateCheck(manual bool) {
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 		r, err := checkAppRelease(ctx, appUpdateClient(), trust, appVersion)
-		postAppUpdate(w, appUpdateResult{release: r, err: err})
+		postAppUpdate(w, appUpdateResult{release: r, err: err, startup: !manual})
 	}()
 }
 
@@ -146,6 +151,10 @@ func appUpdateNotify(version string) {
 }
 
 func showAppUpdateResult(h, kind, value uintptr) {
+	if kind == appUpdateMessageStartupNoticeTimeout {
+		finishStartupUpdateNotice(true)
+		return
+	}
 	if kind != appUpdateMessageResult {
 		if kind == appUpdateMessageProgress || kind == appUpdateMessageVerify {
 			showAppUpdateDownloadProgress(kind, value)
@@ -166,7 +175,15 @@ func showAppUpdateResult(h, kind, value uintptr) {
 	manual := appUpdateManual
 	appUpdateManual = false
 	appUpdateAvailable = r.release
-	if r.release != nil && r.release.Version != appUpdateNotifiedVersion {
+	if r.startup {
+		version := ""
+		if r.err == nil && r.release != nil {
+			version = r.release.Version
+			appUpdateNotifiedVersion = version
+		}
+		pendingStartupUpdateNotice.recordApp(version)
+		finishStartupUpdateNotice(false)
+	} else if r.release != nil && r.release.Version != appUpdateNotifiedVersion {
 		appUpdateNotifiedVersion = r.release.Version
 		appUpdateNotify(r.release.Version)
 	}

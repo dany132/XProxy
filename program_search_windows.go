@@ -73,8 +73,15 @@ func rebuildProgramList(keep string, defaultFirst bool) {
 			r.Path = resolution.path
 		}
 		name, path := programRowText(r, exists)
-		if resolution.ambiguous {
+		switch {
+		case resolution.ambiguous:
 			name = filepath.Base(savedPath) + " · выберите версию"
+		case resolution.accessDenied:
+			name = filepath.Base(savedPath) + " · доступ запрещён"
+		case resolution.unconfirmed:
+			name = filepath.Base(savedPath) + " · не проверен"
+		case resolution.waiting:
+			name = filepath.Base(savedPath) + " · ожидает запуска"
 		}
 		if strings.EqualFold(savedPath, keep) || strings.EqualFold(path, keep) {
 			selected = view

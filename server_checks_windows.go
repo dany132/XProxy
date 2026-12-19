@@ -3,7 +3,13 @@
 package main
 
 import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
+	"net"
+	"syscall"
 )
 
 const wmProbe = 0x8002
@@ -76,6 +82,68 @@ func selectedServerProbeSteps(check int) []serverProbeStep {
 	return nil
 }
 
+type probeDiagnosticError struct {
+	message string
+	code    diagCode
+}
+
+func (e probeDiagnosticError) Error() string { return e.message }
+
+func classifyProbeError(err error) diagCode {
+	var classified probeDiagnosticError
+	var dns *net.DNSError
+	var certificate *tls.CertificateVerificationError
+	var unknownCA x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	var invalidCert x509.CertificateInvalidError
+	var recordHeader tls.RecordHeaderError
+	var timeout net.Error
+	switch {
+	case err == nil:
+		return diagUnknown
+	case errors.As(err, &classified):
+		return classified.code
+	case errors.Is(err, context.Canceled):
+		return diagCancelled
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, syscall.Errno(10060)),
+		errors.As(err, &timeout) && timeout.Timeout():
+		return diagTimeout
+	case errors.As(err, &dns):
+		return diagDNS
+	case errors.As(err, &certificate), errors.As(err, &unknownCA),
+		errors.As(err, &hostname), errors.As(err, &invalidCert):
+		return diagTLS
+	case errors.As(err, &recordHeader):
+		return diagHandshake
+	case errors.Is(err, syscall.Errno(10061)):
+		return diagRefused
+	case errors.Is(err, syscall.Errno(10054)):
+		return diagReset
+	case errors.Is(err, syscall.Errno(10051)), errors.Is(err, syscall.Errno(10065)):
+		return diagUnreachable
+	default:
+		// In particular, do not classify by text that can contain a user URL.
+		return diagUnknown
+	}
+}
+
+func manualProbeDiagnostic(check int, err error) (diagKind, diagCode) {
+	switch check {
+	case idTCP:
+		if err == nil {
+			return diagManualTCPOK, diagUnknown
+		}
+		return diagManualTCPFailed, classifyProbeError(err)
+	case idTest:
+		if err == nil {
+			return diagManualHTTPSOK, diagUnknown
+		}
+		return diagManualHTTPSFailed, classifyProbeError(err)
+	default:
+		return 0, diagUnknown
+	}
+}
+
 func probeServers(check int) {
 	s := cloneState()
 	pending := selectedServerProbeSteps(check)
@@ -91,11 +159,19 @@ func probeServers(check int) {
 		label = "Общая проверка"
 	}
 	task(func() taskResult {
+		attempt := newDiagIncident()
 		passed := 0
 		for _, p := range s.Profiles {
 			for _, c := range pending {
 				postProbe(probeUpdate{id: p.ID, column: c.column, value: "…"})
 				value, details, err := probeServer(p, running, c.id)
+				if kind, code := manualProbeDiagnostic(c.id, err); kind != 0 {
+					var session [8]byte
+					if c.id == idTest && running != nil && running.alive() && running.ports[p.ID] != 0 {
+						session = running.diagnosticSession
+					}
+					recordSessionDiagnostic(kind, code, diagTCP, diagRouteUnknown, session, attempt)
+				}
 				if err != nil {
 					value, details = "Ошибка", c.label+": "+err.Error()
 				} else {
@@ -123,6 +199,9 @@ func probeServer(p Profile, active *coreRun, check int) (string, string, error) 
 	if port == 0 {
 		temporary, _, err := startCore(State{Profiles: []Profile{p}}, []string{p.ID})
 		if err != nil {
+			if check == idTest {
+				return "", "", probeDiagnosticError{err.Error(), diagCoreNotReady}
+			}
 			return "", "", err
 		}
 		defer temporary.stop()

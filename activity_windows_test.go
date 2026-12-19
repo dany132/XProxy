@@ -284,3 +284,22 @@ func TestSiteOnlyDiagnosticsOverRealLocalXray(t *testing.T) {
 	appDiagnostics.flush()
 	t.Fatal("no confidently attributed site direct/proxied TCP failures from local Xray fixture")
 }
+
+func TestActivityFailureClassificationAvoidsIDsAndNames(t *testing.T) {
+	for _, tt := range []struct {
+		input string
+		code  diagCode
+	}{
+		{"[10061] failed outbound to authentication-timeout-certificate.example:10054", diagUnknown},
+		{"failed outbound > failed to resolve synthetic.invalid", diagDNS},
+		{"failed outbound > i/o timeout", diagTimeout},
+		{"failed outbound > connection reset by peer", diagReset},
+		{"failed outbound > authentication failed", diagAuth},
+		{"failed outbound > tls: failed to verify certificate", diagTLS},
+		{"failed outbound > context canceled", diagCancelled},
+	} {
+		if got := connectionFailureCode(tt.input); got != tt.code {
+			t.Errorf("%q: code %d, want %d", tt.input, got, tt.code)
+		}
+	}
+}

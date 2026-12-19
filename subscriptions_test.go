@@ -408,3 +408,114 @@ func TestSubscriptionUnnamedIPv6PortChange(t *testing.T) {
 		t.Fatal("address-derived name should not prevent a port-only refresh")
 	}
 }
+
+func TestSubscriptionEditNameOrHTTPSURL(t *testing.T) {
+	source, err := newSubscription("Saved", "https://example.test/old?token=OLD_TEST_TOKEN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source.UpdatedAt = time.Now()
+	other, err := newSubscription("Another", "https://example.test/other?token=OTHER_TEST_TOKEN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := State{Subscriptions: []Subscription{source, other}}
+	renamed, err := editSubscriptionSource(s, source, " New name ", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := saveSubscriptionName(s, source, renamed)
+	if err != nil || len(next.Subscriptions) != 2 || next.Subscriptions[0].ID != source.ID ||
+		next.Subscriptions[0].URL != source.URL || !next.Subscriptions[0].UpdatedAt.Equal(source.UpdatedAt) ||
+		next.Subscriptions[0].Name != "New name" || s.Subscriptions[0] != source {
+		t.Fatal("rename altered the source identity, timestamp, or stored URL", err)
+	}
+	for _, invalid := range []string{"http://example.test/feed", "https://u:PRIVATE@example.test/feed", other.URL} {
+		if _, err := editSubscriptionSource(s, source, "Name", invalid); err == nil || strings.Contains(err.Error(), "TEST_TOKEN") || strings.Contains(err.Error(), "PRIVATE") {
+			t.Fatal("accepted invalid or duplicate edit, or exposed a credential")
+		}
+	}
+	replaced, err := editSubscriptionSource(s, source, "Edited", "https://example.test/new?token=NEW_TEST_TOKEN")
+	if err != nil || replaced.ID != source.ID || replaced.URL == source.URL || !replaced.UpdatedAt.Equal(source.UpdatedAt) {
+		t.Fatal("a validated URL replacement lost the source identity", err)
+	}
+	if _, err := saveSubscriptionName(s, source, replaced); err == nil {
+		t.Fatal("URL changes must require a checked feed, not the name-only commit path")
+	}
+	if _, err := editSubscriptionSource(next, source, "Conflict", ""); err == nil {
+		t.Fatal("stale edit overwrote a newer source")
+	}
+}
+
+func TestSubscriptionPreviewMasksCopiedSecrets(t *testing.T) {
+	source, err := newSubscription("Demo", "https://example.test/feed?token=HIDDEN_SOURCE_TOKEN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := newSubscription("Another", "https://other.invalid/feed?token=PREVIOUS_SOURCE_TOKEN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	feed, err := parseSubscriptionFeed([]byte(
+		"socks5://example.test:1001#Office\n" +
+			"socks5://demo:PROFILE_CREDENTIAL@example.test:1002#PROFILE_CREDENTIAL\n" +
+			"socks5://example.test:1003#HIDDEN_SOURCE_TOKEN\n" +
+			"socks5://example.test:1004#PREVIOUS_SOURCE_TOKEN"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := subscriptionPreviewRows(State{Subscriptions: []Subscription{other}}, source, feed)
+	if len(rows) != 4 || !strings.Contains(rows[0], "Office") || !strings.Contains(rows[0], "SOCKS5") ||
+		!strings.Contains(rows[0], "example.test:1001") {
+		t.Fatal("preview dropped ordinary display data")
+	}
+	for _, row := range rows[1:] {
+		if !strings.Contains(row, inventoryHidden) || strings.Contains(row, "TOKEN") || strings.Contains(row, "CREDENTIAL") {
+			t.Fatal("preview exposed a copied credential")
+		}
+	}
+}
+
+func TestSubscriptionChangesCountOnlyRealDifferences(t *testing.T) {
+	source, err := newSubscription("Demo", "https://example.test/feed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := parseSubscriptionFeed([]byte(
+		"socks5://example.test:1001#Stable\n" +
+			"socks5://example.test:1002#Move\n" +
+			"socks5://example.test:1003#Disappeared"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _, err := applySubscriptionFeed(State{}, source, old, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	before.SelectedProfileID = before.Profiles[2].ID
+	fresh, err := parseSubscriptionFeed([]byte(
+		"socks5://example.test:1001#Stable\n" +
+			"socks5://example.test:2002#Move\n" +
+			"socks5://example.test:3003#New\n" +
+			"socks5://example.test:3003#Duplicate\n" +
+			"socks4://example.test:3004"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, retained, err := applySubscriptionFeed(before, source, fresh, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := compareSubscription(before, next, source.ID, fresh, retained)
+	want := subscriptionChanges{added: 1, updated: 1, disappeared: 1, unchanged: 1, unsupported: 1, duplicates: 1, retained: 1}
+	if got != want || globalServer(next) != globalServer(before) {
+		t.Fatalf("incorrect refresh counts or selected server: got %+v, want %+v", got, want)
+	}
+	again, moreRetained, err := applySubscriptionFeed(next, source, fresh, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := compareSubscription(next, again, source.ID, fresh, moreRetained); got.disappeared != 0 || got.updated != 0 || got.added != 0 || got.unchanged != 3 {
+		t.Fatalf("the same stale record must not be reported as disappeared twice: %+v", got)
+	}
+}

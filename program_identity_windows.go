@@ -3,8 +3,10 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -16,8 +18,39 @@ import (
 // exact full paths sent to the filter; neither a bare EXE name nor a wildcard
 // belongs in the filter config.
 type rulePathResult struct {
-	path      string
-	ambiguous bool
+	path         string
+	ambiguous    bool
+	waiting      bool
+	identity     programPackageIdentity
+	accessDenied bool
+	unconfirmed  bool
+}
+
+type programRulePathError struct {
+	kind diagKind
+	text string
+}
+
+func (e programRulePathError) Error() string { return e.text }
+
+func programRuleDiagnosticKind(err error) diagKind {
+	var pathError programRulePathError
+	if errors.As(err, &pathError) {
+		return pathError.kind
+	}
+	return diagRuleRejected
+}
+
+func inspectUnresolvedProgramPath(path string) rulePathResult {
+	_, err := os.Stat(path)
+	switch {
+	case errors.Is(err, os.ErrPermission):
+		return rulePathResult{accessDenied: true}
+	case errors.Is(err, os.ErrNotExist):
+		return rulePathResult{}
+	default:
+		return rulePathResult{unconfirmed: true}
+	}
 }
 
 type programRulePaths map[string]rulePathResult
@@ -32,20 +65,39 @@ type registeredAppPackage struct {
 }
 
 type programRuleResolver struct {
-	regular    func(string) bool
-	packages   func(oldFullName string) []registeredAppPackage
-	dirNames   func(string) []string
-	scopedFile func(root, path string) bool
-	running    func(string) bool
+	regular            func(string) bool
+	packages           func(oldFullName string) []registeredAppPackage
+	familyOf           func(fullName string) string
+	registeredByFamily func(family string) []registeredAppPackage
+	dirNames           func(string) []string
+	scopedFile         func(root, path string) bool
+	running            func(string) bool
+	unresolved         func(string) rulePathResult
 }
 
 func windowsProgramRuleResolver() programRuleResolver {
 	// Only take a process snapshot when an ordinary older EXE and a safe
 	// newer candidate coexist. Reuse it for all rules in this refresh.
 	var running map[string]bool
+	packageFamilies := make(map[string][]registeredAppPackage)
+	registeredByFamily := func(family string) []registeredAppPackage {
+		if family == "" {
+			return nil
+		}
+		key := strings.ToLower(family)
+		if known, ok := packageFamilies[key]; ok {
+			return known
+		}
+		known := registeredRulePackageFamily(family)
+		packageFamilies[key] = known
+		return known
+	}
 	return programRuleResolver{
-		regular: installedRulePath, packages: registeredRulePackages,
-		dirNames: boundedVersionDirs, scopedFile: scopedVersionFile,
+		regular:  installedRulePath,
+		packages: func(fullName string) []registeredAppPackage { return registeredByFamily(rulePackageFamily(fullName)) },
+		familyOf: rulePackageFamily, registeredByFamily: registeredByFamily,
+		unresolved: inspectUnresolvedProgramPath,
+		dirNames:   boundedVersionDirs, scopedFile: scopedVersionFile,
 		running: func(path string) bool {
 			if running == nil {
 				running = make(map[string]bool)
@@ -62,14 +114,94 @@ func windowsProgramRuleResolver() programRuleResolver {
 }
 
 func resolveProgramRules(rules []Rule, resolver programRuleResolver) programRulePaths {
-	paths := make(programRulePaths, len(rules))
-	for _, rule := range rules {
+	return resolveStateProgramRules(State{Rules: rules}, resolver)
+}
+
+func resolveStateProgramRules(s State, resolver programRuleResolver) programRulePaths {
+	paths := make(programRulePaths, len(s.Rules))
+	for _, rule := range s.Rules {
 		key := activityKey(rule.Path)
 		if _, ok := paths[key]; !ok {
-			paths[key] = resolver.resolve(rule.Path)
+			paths[key] = resolver.resolveWithIdentity(rule.Path, s.ProgramPackages[key])
 		}
 	}
 	return paths
+}
+
+func (original rulePackagePath) matchesIdentity(known programPackageIdentity) bool {
+	// Bind machine-local metadata back to the exact saved rule, so it
+	// cannot expand that rule to another family or an EXE elsewhere.
+	return known.Family != "" && strings.EqualFold(known.Family, original.identity[0]+"_"+original.identity[4]) &&
+		strings.EqualFold(known.RelativeExe, original.relative)
+}
+
+func (r programRuleResolver) confirmRulePackage(path string, original rulePackagePath) programPackageIdentity {
+	if r.familyOf == nil || r.registeredByFamily == nil || r.scopedFile == nil {
+		return programPackageIdentity{}
+	}
+	known := programPackageIdentity{Family: r.familyOf(original.fullName), RelativeExe: original.relative}
+	if !original.matchesIdentity(known) {
+		return programPackageIdentity{}
+	}
+	// A lookalike path alone is not evidence that the original file
+	// belonged to this package. Require the exact registered version
+	// and install directory and an existing, canonical relative EXE.
+	for _, p := range r.registeredByFamily(known.Family) {
+		if strings.EqualFold(original.fullName, p.name) && strings.EqualFold(filepath.Join(original.root, original.fullName), p.path) &&
+			r.scopedFile(p.path, path) && r.regular(path) {
+			return known
+		}
+	}
+	return programPackageIdentity{}
+}
+
+func (r programRuleResolver) withConfirmedPackageIdentities(s State) (State, bool) {
+	var next map[string]programPackageIdentity
+	for _, rule := range s.Rules {
+		if !validExe(rule.Path) || strings.EqualFold(rule.Path, ownExe) || !strings.EqualFold(filepath.Clean(rule.Path), rule.Path) {
+			continue
+		}
+		original, ok := versionedPackagePath(rule.Path)
+		if !ok {
+			continue
+		}
+		key := activityKey(rule.Path)
+		if _, ok := next[key]; ok {
+			continue
+		}
+		known := s.ProgramPackages[key]
+		if !original.matchesIdentity(known) {
+			known = r.confirmRulePackage(rule.Path, original)
+		}
+		if known.Family != "" {
+			if next == nil {
+				next = make(map[string]programPackageIdentity)
+			}
+			next[key] = known
+		}
+	}
+	changed := !maps.Equal(s.ProgramPackages, next)
+	s.ProgramPackages = next
+	return s, changed
+}
+
+func (r programRuleResolver) resolveWithIdentity(path string, known programPackageIdentity) rulePathResult {
+	if known.Family == "" || !validExe(path) || strings.EqualFold(path, ownExe) || !strings.EqualFold(filepath.Clean(path), path) {
+		return r.resolve(path)
+	}
+	original, ok := versionedPackagePath(path)
+	if !ok || !original.matchesIdentity(known) {
+		return r.resolve(path)
+	}
+	// Unlike a legacy rule, a confirmed package stays pending if
+	// registration is temporarily gone; never pick an unregistered copy.
+	resolved := rulePathResult{}
+	if r.registeredByFamily != nil {
+		resolved, _ = r.resolvePackageCandidates(original, r.registeredByFamily(known.Family), true)
+	}
+	resolved.identity = known
+	resolved.waiting = resolved.path == "" && !resolved.ambiguous
+	return resolved
 }
 
 func (p programRulePaths) effectiveState(s State) (State, error) {
@@ -81,10 +213,19 @@ func (p programRulePaths) effectiveState(s State) (State, error) {
 		}
 		found := p.lookup(rule.Path)
 		if found.path == "" {
-			if found.ambiguous {
-				return s, fmt.Errorf("Для %s найдено несколько подходящих версий. Выберите нужный EXE в правиле", filepath.Base(rule.Path))
+			name := filepath.Base(rule.Path)
+			switch {
+			case found.ambiguous:
+				return s, programRulePathError{diagRuleAmbiguous, fmt.Sprintf("Для %s найдено несколько подходящих версий. Выберите нужный EXE в правиле", name)}
+			case found.accessDenied:
+				return s, programRulePathError{diagRuleAccessDenied, fmt.Sprintf("Windows отказала в доступе к %s. Проверьте доступ к файлу в этом правиле", name)}
+			case found.unconfirmed:
+				return s, programRulePathError{diagRuleRejected, fmt.Sprintf("Не удалось проверить файл %s. Правило не применено", name)}
+			case found.waiting:
+				return s, programRulePathError{diagRuleMissing, fmt.Sprintf("%s ожидает запуска: текущая версия пакета Windows или её EXE не подтверждены. Правило сохранено", name)}
+			default:
+				return s, programRulePathError{diagRuleMissing, fmt.Sprintf("Файл %s не найден. Выберите его правило и укажите EXE на этом компьютере", name)}
 			}
-			return s, fmt.Errorf("Файл %s не найден. Выберите его правило и укажите EXE на этом компьютере", filepath.Base(rule.Path))
 		}
 		if err := validateProgramRuleExecutable(found.path, ownExe); err != nil {
 			return s, err
@@ -104,6 +245,13 @@ func (p programRulePaths) effectiveState(s State) (State, error) {
 	return s, nil
 }
 
+func (r programRuleResolver) unresolvedPath(path string) rulePathResult {
+	if r.unresolved == nil {
+		return rulePathResult{}
+	}
+	return r.unresolved(path)
+}
+
 func (r programRuleResolver) resolve(path string) rulePathResult {
 	if !validExe(path) || strings.EqualFold(path, ownExe) {
 		return rulePathResult{}
@@ -120,7 +268,7 @@ func (r programRuleResolver) resolve(path string) rulePathResult {
 		if r.regular(path) {
 			return rulePathResult{path: path}
 		}
-		return rulePathResult{}
+		return r.unresolvedPath(path)
 	}
 	// In an ordinary versioned installation, keep an existing exact rule
 	// unless only one safe newer candidate is actually running and the saved
@@ -131,7 +279,14 @@ func (r programRuleResolver) resolve(path string) rulePathResult {
 		}
 		return rulePathResult{path: path}
 	}
-	return r.resolveVersionSibling(path, false)
+	unresolved := r.unresolvedPath(path)
+	if unresolved.accessDenied {
+		return unresolved
+	}
+	if next := r.resolveVersionSibling(path, false); next.path != "" || next.ambiguous {
+		return next
+	}
+	return unresolved
 }
 
 type numericVersion [4]uint32
@@ -205,12 +360,19 @@ func versionedPackagePath(path string) (rulePackagePath, bool) {
 }
 
 func (r programRuleResolver) resolvePackage(original rulePackagePath) (rulePathResult, bool) {
+	if r.packages == nil {
+		return rulePathResult{}, false
+	}
+	return r.resolvePackageCandidates(original, r.packages(original.fullName), false)
+}
+
+func (r programRuleResolver) resolvePackageCandidates(original rulePackagePath, candidates []registeredAppPackage, confirmed bool) (rulePathResult, bool) {
 	var (
 		best        registeredAppPackage
 		bestVersion numericVersion
 		ambiguous   bool
 	)
-	for _, p := range r.packages(original.fullName) {
+	for _, p := range candidates {
 		parts, version, ok := packageIdentity(p.name)
 		if !ok {
 			continue
@@ -218,12 +380,13 @@ func (r programRuleResolver) resolvePackage(original rulePackagePath) (rulePathR
 		for _, i := range []int{0, 2, 3, 4} {
 			ok = ok && strings.EqualFold(original.identity[i], parts[i])
 		}
-		if !ok || p.path != "" && !strings.EqualFold(filepath.Join(original.root, p.name), p.path) {
+		if !ok || !confirmed && p.path != "" && !strings.EqualFold(filepath.Join(original.root, p.name), p.path) {
 			continue
 		}
 		if best.name == "" || version.cmp(bestVersion) > 0 {
 			best, bestVersion, ambiguous = p, version, false
-		} else if version.cmp(bestVersion) == 0 && !strings.EqualFold(best.name, p.name) {
+		} else if version.cmp(bestVersion) == 0 &&
+			(!strings.EqualFold(best.name, p.name) || confirmed && !strings.EqualFold(best.path, p.path)) {
 			ambiguous = true
 		}
 	}
@@ -235,12 +398,18 @@ func (r programRuleResolver) resolvePackage(original rulePackagePath) (rulePathR
 	}
 	// Once Windows identifies a registered version, do not fall back to
 	// an older on-disk executable if the current version moved its EXE.
-	if best.path == "" {
-		return rulePathResult{}, true
+	if best.path == "" || confirmed && !strings.EqualFold(filepath.Join(original.root, best.name), best.path) {
+		return rulePathResult{unconfirmed: true}, true
 	}
 	path := filepath.Join(best.path, original.relative)
-	if !validExe(path) || strings.EqualFold(path, ownExe) || !r.regular(path) {
-		return rulePathResult{}, true
+	if !validExe(path) || strings.EqualFold(path, ownExe) {
+		return rulePathResult{unconfirmed: true}, true
+	}
+	if !r.regular(path) {
+		return r.unresolvedPath(path), true
+	}
+	if confirmed && (r.scopedFile == nil || !r.scopedFile(best.path, path)) {
+		return rulePathResult{unconfirmed: true}, true
 	}
 	return rulePathResult{path: path}, true
 }
@@ -269,7 +438,7 @@ func (r programRuleResolver) resolveVersionSibling(path string, mustBeRunning bo
 		}
 		if p, v, ok := parseVersionDir(filepath.Base(child)); ok {
 			if oldDir != "" {
-				return rulePathResult{} // multiple possible version levels
+				return rulePathResult{ambiguous: true} // multiple possible version levels
 			}
 			oldDir, prefix, oldVersion = child, p, v
 		}

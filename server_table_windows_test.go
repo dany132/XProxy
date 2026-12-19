@@ -13,10 +13,10 @@ func TestServerTableUsesNativeRowWidthWithAndWithoutScrollbar(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	oldWin, oldControls, oldScale := win, controls, mainUIScale
-	oldWidth, oldHeight, oldRatios := mainLayoutWidth, mainLayoutHeight, dashboardPanels
+	oldWidth, oldHeight := mainLayoutWidth, mainLayoutHeight
 	defer func() {
 		win, controls, mainUIScale = oldWin, oldControls, oldScale
-		mainLayoutWidth, mainLayoutHeight, dashboardPanels = oldWidth, oldHeight, oldRatios
+		mainLayoutWidth, mainLayoutHeight = oldWidth, oldHeight
 	}()
 	win = call("CreateWindowExW", 0, uintptr(unsafe.Pointer(utf("STATIC"))), 0, 0x80000000,
 		0, 0, 1700, 1000, 0, 0, moduleHandle(), 0)
@@ -29,50 +29,47 @@ func TestServerTableUsesNativeRowWidthWithAndWithoutScrollbar(t *testing.T) {
 	for _, scale := range []int{775, 1000, 1250, 1500, 2000} {
 		mainUIScale = scale
 		mainLayoutWidth, mainLayoutHeight = scaleMain(mainClientWidth), scaleMain(mainClientHeight)
-		for _, ratio := range []int{0, 1, dashboardRatioUnit - 1} {
-			dashboardPanels = dashboardRatios{Servers: ratio}
-			r := dashboardPosition(mainLayoutItem{id: idProfiles, x: serverListX, y: serverListY, w: serverListWidth, h: serverListHeight})
-			profiles := call("CreateWindowExW", 0, uintptr(unsafe.Pointer(utf("LISTBOX"))), 0, 0x50210151,
-				uintptr(r.left), uintptr(r.top), uintptr(r.right-r.left), uintptr(r.bottom-r.top), win, idProfiles, moduleHandle(), 0)
-			if profiles == 0 {
-				t.Fatal("cannot create native profile list")
-			}
-			controls[idProfiles] = profiles
-			send(profiles, 0x1a0, 0, uintptr(scaleMain(dashboardServerRowHeight))) // LB_SETITEMHEIGHT
-
-			prevWidth := int32(0)
-			for _, count := range []int{1, 25} {
-				items := make([]string, count)
-				for i := range items {
-					items[i] = fmt.Sprintf("profile %d", i)
-				}
-				fill(idProfiles, items, 0)
-				var row windowRect
-				if send(profiles, 0x198, 0, uintptr(unsafe.Pointer(&row))) == ^uintptr(0) { // LB_GETITEMRECT
-					t.Fatal("cannot measure native list row")
-				}
-				if got := row.bottom - row.top; got != int32(scaleMain(dashboardServerRowHeight)) {
-					t.Fatalf("scale=%d: native row height %d", scale, got)
-				}
-				header := serverTableHeaderRect(profiles)
-				width := header.right - header.left
-				if count > 1 && width >= prevWidth {
-					t.Fatalf("scale=%d: expected native scrollbar to reduce client width %d -> %d", scale, prevWidth, width)
-				}
-				prevWidth = width
-				row.left, row.right = row.left+r.left, row.right+r.left
-				headerCells, rowCells := serverTableCells(header), serverTableCells(row)
-				if headerCells[0].left != int32(scaleMain(serverTitleX)) {
-					t.Fatalf("scale=%d: heading begins at %d, want the title x=%d", scale, headerCells[0].left, scaleMain(serverTitleX))
-				}
-				for i, cell := range headerCells {
-					if cell.right <= cell.left || cell.left != rowCells[i].left || cell.right != rowCells[i].right {
-						t.Fatalf("scale=%d ratio=%d profiles=%d col=%d: header %+v row %+v", scale, ratio, count, i, cell, rowCells[i])
-					}
-				}
-			}
-			call("DestroyWindow", profiles)
+		r := dashboardPosition(mainLayoutItem{id: idProfiles, x: serverListX, y: serverListY, w: serverListWidth, h: serverListHeight})
+		profiles := call("CreateWindowExW", 0, uintptr(unsafe.Pointer(utf("LISTBOX"))), 0, 0x50210151,
+			uintptr(r.left), uintptr(r.top), uintptr(r.right-r.left), uintptr(r.bottom-r.top), win, idProfiles, moduleHandle(), 0)
+		if profiles == 0 {
+			t.Fatal("cannot create native profile list")
 		}
+		controls[idProfiles] = profiles
+		send(profiles, 0x1a0, 0, uintptr(scaleMain(dashboardServerRowHeight))) // LB_SETITEMHEIGHT
+
+		prevWidth := int32(0)
+		for _, count := range []int{1, 25} {
+			items := make([]string, count)
+			for i := range items {
+				items[i] = fmt.Sprintf("profile %d", i)
+			}
+			fill(idProfiles, items, 0)
+			var row windowRect
+			if send(profiles, 0x198, 0, uintptr(unsafe.Pointer(&row))) == ^uintptr(0) { // LB_GETITEMRECT
+				t.Fatal("cannot measure native list row")
+			}
+			if got := row.bottom - row.top; got != int32(scaleMain(dashboardServerRowHeight)) {
+				t.Fatalf("scale=%d: native row height %d", scale, got)
+			}
+			header := serverTableHeaderRect(profiles)
+			width := header.right - header.left
+			if count > 1 && width >= prevWidth {
+				t.Fatalf("scale=%d: expected native scrollbar to reduce client width %d -> %d", scale, prevWidth, width)
+			}
+			prevWidth = width
+			row.left, row.right = row.left+r.left, row.right+r.left
+			headerCells, rowCells := serverTableCells(header), serverTableCells(row)
+			if headerCells[0].left != int32(scaleMain(serverTitleX)) {
+				t.Fatalf("scale=%d: heading begins at %d, want the title x=%d", scale, headerCells[0].left, scaleMain(serverTitleX))
+			}
+			for i, cell := range headerCells {
+				if cell.right <= cell.left || cell.left != rowCells[i].left || cell.right != rowCells[i].right {
+					t.Fatalf("scale=%d profiles=%d col=%d: header %+v row %+v", scale, count, i, cell, rowCells[i])
+				}
+			}
+		}
+		call("DestroyWindow", profiles)
 	}
 }
 

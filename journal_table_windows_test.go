@@ -16,7 +16,7 @@ import (
 func TestJournalStructuredClassification(t *testing.T) {
 	route := "Telegram.exe → example.com:443 · TCP · Маршрут: прокси"
 	a := classifyJournal("18:04:12", route, false)
-	if a.event != "Маршрут: прокси" || a.component != "Xray" || a.details != "Telegram.exe → example.com:443 · TCP" || a.raw != route {
+	if a.event != "Передано прокси" || a.component != "Xray" || a.details != "Telegram.exe → example.com:443 · TCP" || a.raw != route {
 		t.Fatalf("route entry lost factual provenance: %+v", a)
 	}
 	msg := "Ошибка: проверка Xray: причина неизвестна"
@@ -30,6 +30,46 @@ func TestJournalStructuredClassification(t *testing.T) {
 	}
 	if copied := journalFullText([]journalEntry{a, b}); copied != "18:04:12  "+route+"\r\n18:04:13  "+msg {
 		t.Fatalf("copy did not retain the complete original: %q", copied)
+	}
+}
+
+func TestJournalCopyAllRequiresExplicitConfirmation(t *testing.T) {
+	rows := []journalEntry{
+		classifyJournal("18:04:12", "Client.exe → local.example.invalid:443 · TCP · Маршрут: прокси", false),
+		classifyJournal("18:04:13", "Ошибка: тестовая запись", true),
+	}
+	for _, answer := range []uintptr{0, 7, 6} { // Dialog failure, IDNO, IDYES.
+		asks, copies := 0, 0
+		err := copyJournalAfterConfirmation(rows, func(prompt string, flags uintptr) uintptr {
+			asks++
+			if flags != 0x134 {
+				t.Fatalf("expected a Yes/No warning defaulting to No; got %#x", flags)
+			}
+			for _, required := range []string{"строки, скрытые фильтром", "буфер обмена", "синхронизация", "Диагностика"} {
+				if !strings.Contains(prompt, required) {
+					t.Fatalf("copy warning does not mention %q", required)
+				}
+			}
+			return answer
+		}, func(value string) error {
+			copies++
+			if value != journalFullText(rows) {
+				t.Fatal("confirmed copy omitted or changed journal rows")
+			}
+			return nil
+		})
+		wantCopies := 0
+		if answer == 6 {
+			wantCopies = 1
+		}
+		if err != nil || asks != 1 || copies != wantCopies {
+			t.Fatalf("answer=%d asks=%d copies=%d err=%v", answer, asks, copies, err)
+		}
+	}
+	unexpectedAsk := func(string, uintptr) uintptr { t.Fatal("empty journal should not prompt"); return 0 }
+	unexpectedCopy := func(string) error { t.Fatal("empty journal should not copy"); return nil }
+	if err := copyJournalAfterConfirmation(nil, unexpectedAsk, unexpectedCopy); err != nil {
+		t.Fatal(err)
 	}
 }
 

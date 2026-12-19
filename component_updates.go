@@ -91,6 +91,27 @@ func (u componentUpdate) installable() bool {
 	return u.Found && u.Package.Name == xrayWindowsAsset && u.Package.Size > 0 && u.Package.Size <= maxCoreArchiveBytes && ok
 }
 
+// These are display conclusions only. Package installation still goes through
+// the existing download, SHA-256, platform, version and execution checks.
+func componentOfferSummary(repo string, u componentUpdate) string {
+	switch {
+	case u.Issue != "":
+		return "Не удалось проверить (" + u.Issue + ")"
+	case u.Latest == "":
+		return "Официальный выпуск не подтверждён"
+	case u.Current == "":
+		return "Официальный выпуск " + u.Latest + "; сравнение с установленной версией недоступно"
+	case !u.Found:
+		return "Официальный выпуск " + u.Latest + "; новее текущей версии нет"
+	case repo == xrayRepo && u.installable():
+		return "Официальный выпуск " + u.Latest + "; есть Windows x64 ZIP с SHA-256, совместимость проверяется при подготовке"
+	case repo == filterRepo:
+		return "Официальный выпуск " + u.Latest + "; применимость к установленному драйверу не проверена"
+	default:
+		return "Официальный выпуск " + u.Latest + "; подходящий проверяемый пакет не подтверждён"
+	}
+}
+
 func releaseURL(raw, repo, suffix string) bool {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, "github.com") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" || u.RawPath != "" {
@@ -221,4 +242,43 @@ func fetchVerifiedCore(ctx context.Context, c *http.Client, u componentUpdate) (
 		return nil, fmt.Errorf("архив не прошёл проверку размера и SHA-256")
 	}
 	return b, nil
+}
+
+// The two startup workers report independently. Only the window thread owns
+// this one-shot notice; manual checks keep their separate UI and commands.
+type startupUpdateNotice struct {
+	appDone, componentsDone, done          bool
+	appVersion, xrayVersion, filterVersion string
+}
+
+func (n *startupUpdateNotice) recordApp(version string) {
+	if !n.done && !n.appDone {
+		n.appDone = true
+		n.appVersion = version
+	}
+}
+
+func (n *startupUpdateNotice) recordComponents(xray, filter string) {
+	if !n.done && !n.componentsDone {
+		n.componentsDone = true
+		n.xrayVersion, n.filterVersion = xray, filter
+	}
+}
+
+func (n *startupUpdateNotice) take(expired bool) (string, bool) {
+	if n.done || (!expired && (!n.appDone || !n.componentsDone)) {
+		return "", false
+	}
+	n.done = true
+	var items []string
+	if n.appVersion != "" {
+		items = append(items, "XProxy "+n.appVersion)
+	}
+	if n.xrayVersion != "" {
+		items = append(items, "Xray "+n.xrayVersion)
+	}
+	if n.filterVersion != "" {
+		items = append(items, "ProxiFyre "+n.filterVersion)
+	}
+	return strings.Join(items, ", "), true
 }
