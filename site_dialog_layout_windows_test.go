@@ -61,11 +61,39 @@ func TestSiteEditorWindowExpandsAndRestoresWithoutScrollJump(t *testing.T) {
 		t.Fatalf("incorrect track minimum: %v", tracking.minTrack)
 	}
 	initial := d.last
+	if call("GetWindowLongPtrW", siteWindow, ^uintptr(15))&0x00040000 == 0 {
+		t.Fatal("dialog has no resizable frame")
+	}
+	work := currentWorkArea(siteWindow)
+	w, h := initialSiteEditorSize(siteEditorSize{}, d.dpi, d.minW, d.minH, int(work.right-work.left), int(work.bottom-work.top))
+	if initial.Width != w || initial.Height != h {
+		t.Fatalf("first open %v, want %d×%d", initial, w, h)
+	}
+	assertSiteControlGeometry(t, siteWindow)
+	var client windowRect
+	call("GetClientRect", siteWindow, uintptr(unsafe.Pointer(&client)))
+	if grip := d.gripRect(client); grip != (windowRect{}) {
+		for _, id := range []int{idSaveSites, idCancelSites} {
+			r := dashboardChildRect(siteWindow, call("GetDlgItem", siteWindow, uintptr(id)))
+			if r.right > grip.left && r.bottom > grip.top {
+				t.Fatalf("button %d overlaps resize grip: %v / %v", id, r, grip)
+			}
+		}
+		pt := point{grip.left + 1, grip.top + 1}
+		if call("ClientToScreen", siteWindow, uintptr(unsafe.Pointer(&pt))) == 0 {
+			t.Fatal("could not map resize grip to screen")
+		}
+		packed := uintptr(uint16(pt.X)) | uintptr(uint16(pt.Y))<<16
+		if hit := send(siteWindow, 0x84, 0, packed); hit != 17 {
+			t.Fatalf("resize grip hit-test = %d, want HTBOTTOMRIGHT", hit)
+		}
+	}
 	log := make([]string, 80)
 	for i := range log {
 		log[i] = fmt.Sprintf("rule%d.example.com", i)
 	}
 	setText(siteDomains, strings.Join(log, "\r\n"))
+	setSiteList(siteAvailable, log, false)
 	send(siteAvailable, 0x197, 35, 0) // LB_SETTOPINDEX
 	send(siteDomains, 0xb6, 0, 26)    // EM_LINESCROLL
 	availTop, domainsTop := send(siteAvailable, 0x18e, 0, 0), send(siteDomains, 0xce, 0, 0)
@@ -75,7 +103,6 @@ func TestSiteEditorWindowExpandsAndRestoresWithoutScrollJump(t *testing.T) {
 	beforeList, beforeSelected, beforeDomains := dashboardChildRect(siteWindow, siteAvailable), dashboardChildRect(siteWindow, siteSelected), dashboardChildRect(siteWindow, siteDomains)
 	save := call("GetDlgItem", siteWindow, idSaveSites)
 	beforeSave := dashboardChildRect(siteWindow, save)
-	work := currentWorkArea(siteWindow)
 	dx, dy := min(180, int(work.right-work.left)-initial.Width), min(120, int(work.bottom-work.top)-initial.Height)
 	if dx < 60 || dy < 50 {
 		// Very small test desktop may legitimately refuse further enlargement.
@@ -115,7 +142,7 @@ func TestSiteEditorWindowExpandsAndRestoresWithoutScrollJump(t *testing.T) {
 	if !makeSiteRulesWindow() {
 		t.Fatal("reopen after persisting")
 	}
-	w, h := fitSiteEditorSize(latest, siteEditor.dpi, siteEditor.minW, siteEditor.minH, int(work.right-work.left), int(work.bottom-work.top))
+	w, h = fitSiteEditorSize(latest, siteEditor.dpi, siteEditor.minW, siteEditor.minH, int(work.right-work.left), int(work.bottom-work.top))
 	if s := siteEditor.last; s.Width != w || s.Height != h {
 		t.Fatalf("reopened to %v, want %d×%d", s, w, h)
 	}

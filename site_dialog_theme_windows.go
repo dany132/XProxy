@@ -117,6 +117,10 @@ func (p *siteDialogPaint) erased(h, dc uintptr) uintptr {
 		}
 		outlineFill(dc, windowRect{int32(left), int32(y), int32(right), int32(y + max(1, p.px(1)))}, siteGraphiteBorder)
 	}
+	if d := siteEditor; d != nil && p == siteDialogSurface && call("IsZoomed", h) == 0 {
+		call("GetClientRect", h, uintptr(unsafe.Pointer(&r)))
+		d.drawGrip(dc, r)
+	}
 	return 1
 }
 func (p *siteDialogPaint) tint(m int, dc, control uintptr) uintptr {

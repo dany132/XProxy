@@ -135,7 +135,7 @@ func TestModernWindowRendering(t *testing.T) {
 			}
 			frame := mainFrame(systemDPI())
 			w, h := scaleMain(mainClientWidth), scaleMain(mainClientHeight)
-			win = call("CreateWindowExW", 0, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(utf(mainWindowTitle()))), mainWindowStyle, 0, 0, uintptr(w+int(frame.right-frame.left)), uintptr(h+int(frame.bottom-frame.top)), 0, 0, instance, 0)
+			win = call("CreateWindowExW", mainWindowExStyle, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(utf(mainWindowTitle()))), mainWindowStyle, 0, 0, uintptr(w+int(frame.right-frame.left)), uintptr(h+int(frame.bottom-frame.top)), 0, 0, instance, 0)
 			if win == 0 {
 				t.Fatal("cannot create hidden window")
 			}
@@ -395,5 +395,36 @@ func TestDashboardBrandAssets(t *testing.T) {
 	defer call("DestroyWindow", h)
 	if !hideDashboardCaptionIcon(h) {
 		t.Fatal("Windows did not accept caption-only icon suppression")
+	}
+}
+
+func TestDashboardBrandRemainsDuringBusySession(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	oldWin, oldRun, oldBusy, oldConnected := win, active, busy, dashboardConnected
+	oldLocked, oldWarning := locked, componentWarning
+	defer func() {
+		win, active, busy, dashboardConnected = oldWin, oldRun, oldBusy, oldConnected
+		locked, componentWarning = oldLocked, oldWarning
+	}()
+	h := call("CreateWindowExW", mainWindowExStyle, uintptr(unsafe.Pointer(utf("STATIC"))), uintptr(unsafe.Pointer(utf(mainWindowTitle()))), mainWindowStyle, 0, 0, 300, 200, 0, 0, moduleHandle(), 0)
+	if h == 0 {
+		t.Fatal("cannot create hidden dashboard window")
+	}
+	defer call("DestroyWindow", h)
+	win, locked, componentWarning = h, false, ""
+	running := make(chan struct{})
+	active = &coreRun{done: running}
+	for _, runningCheck := range []bool{false, true, false} {
+		busy = runningCheck
+		status()
+		if !dashboardConnected {
+			t.Fatalf("live session's logo disappeared (busy=%v)", busy)
+		}
+	}
+	close(running)
+	status()
+	if dashboardConnected {
+		t.Fatal("stopped session still shows a live-session logo")
 	}
 }

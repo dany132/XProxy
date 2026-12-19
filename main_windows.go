@@ -333,7 +333,8 @@ func status() {
 			s = "Отключаем XProxy…"
 		}
 	}
-	updateDashboardStatus(s, routing && !busy)
+	// Running a server test does not stop the existing route or hide its badge.
+	updateDashboardStatus(s, routing)
 	updateSiteCard()
 	setMainButtonVisible(controls[idStart], active == nil && !hasJournal())
 	setMainButtonVisible(controls[idStop], active != nil || hasJournal())
@@ -1094,14 +1095,15 @@ func main() {
 	}
 	initDashboardPanels()
 	x, y, width, height := mainWindowBounds()
-	win = call("CreateWindowExW", 0, uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(utf(mainWindowTitle()))), mainWindowStyle, uintptr(x), uintptr(y), uintptr(width), uintptr(height), 0, 0, instance, 0)
+	win = call("CreateWindowExW", mainWindowExStyle, uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(utf(mainWindowTitle()))), mainWindowStyle, uintptr(x), uintptr(y), uintptr(width), uintptr(height), 0, 0, instance, 0)
 	if win == 0 {
 		message("Не удалось создать окно", 0x10)
 		return
 	}
 	applyDarkTitle(win)
+	// Keep the large shell icon; setting a separate per-window small icon
+	// would put the icon back into the native caption layout.
 	send(win, 0x80, 1, appIcon)
-	send(win, 0x80, 0, smallAppIcon)
 	hideDashboardCaptionIcon(win)
 	makeUI()
 	placementReady = true

@@ -22,9 +22,6 @@ const (
 	siteFooterTop         = 579
 )
 
-type siteEditorSize struct {
-	Width, Height, DPI int
-}
 type siteEditorChild struct {
 	h               uintptr
 	class           string
@@ -46,9 +43,6 @@ func siteEditorLayoutPath() string {
 	}
 	return filepath.Join(localDir(), "site-editor-layout.json")
 }
-func (s siteEditorSize) valid() bool {
-	return s.Width >= 100 && s.Width <= 32768 && s.Height >= 100 && s.Height <= 32768 && s.DPI >= 48 && s.DPI <= 768
-}
 func readSiteEditorSize(path string) (s siteEditorSize) {
 	if path == "" {
 		return
@@ -64,15 +58,46 @@ func readSiteEditorSize(path string) (s siteEditorSize) {
 	}
 	return s
 }
-func fitSiteEditorSize(s siteEditorSize, dpi, minW, minH, maxW, maxH int) (w, h int) {
-	w, h = minW, minH
-	if s.valid() {
-		w = (s.Width*dpi + s.DPI/2) / s.DPI
-		h = (s.Height*dpi + s.DPI/2) / s.DPI
-	}
-	return min(max(w, minW), max(minW, maxW)), min(max(h, minH), max(minH, maxH))
-}
 func (d *siteEditorLayoutState) px(n int) int { return n * d.scale / 1000 }
+
+// Keep the resize affordance inside the empty bottom-right margin, clear of
+// the footer controls, including when the base layout is scaled down.
+func (d *siteEditorLayoutState) gripRect(client windowRect) windowRect {
+	size := int32(d.px(15))
+	if size < 6 {
+		return windowRect{}
+	}
+	return windowRect{client.right - size, client.bottom - size, client.right, client.bottom}
+}
+
+func siteEditorResizeHit(h, packedPoint uintptr) bool {
+	d := siteEditor
+	if d == nil || !d.ready || h != siteWindow || call("IsZoomed", h) != 0 {
+		return false
+	}
+	pt := point{int32(int16(packedPoint)), int32(int16(packedPoint >> 16))}
+	var client windowRect
+	if call("ScreenToClient", h, uintptr(unsafe.Pointer(&pt))) == 0 ||
+		call("GetClientRect", h, uintptr(unsafe.Pointer(&client))) == 0 {
+		return false
+	}
+	grip := d.gripRect(client)
+	return pt.X >= grip.left && pt.X < grip.right && pt.Y >= grip.top && pt.Y < grip.bottom
+}
+
+func (d *siteEditorLayoutState) drawGrip(dc uintptr, client windowRect) {
+	grip := d.gripRect(client)
+	if grip == (windowRect{}) {
+		return
+	}
+	step, dot := int32(max(2, d.px(3))), int32(max(1, d.px(2)))
+	for row := int32(1); row <= 3; row++ {
+		for col := int32(1); col <= 4-row; col++ {
+			x, y := grip.right-col*step, grip.bottom-row*step
+			outlineFill(dc, windowRect{x, y, x + dot, y + dot}, siteGraphiteMuted)
+		}
+	}
+}
 func (d *siteEditorLayoutState) verticalExtra() (catalog, domains int) {
 	catalog = d.extraH * 2 / 3
 	return catalog, d.extraH - catalog

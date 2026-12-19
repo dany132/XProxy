@@ -86,6 +86,8 @@ site_catalog_windows.go
 site_catalog_windows_test.go
 site_dialog_layout_windows.go
 site_dialog_layout_windows_test.go
+site_dialog_size.go
+site_dialog_size_test.go
 site_dialog_tabs_windows.go
 site_dialog_theme_windows.go
 site_dialog_theme_windows_test.go

@@ -90,7 +90,7 @@ func createSiteDialog(class, title string, registered *bool, proc func(uintptr, 
 	width, height := clientW*scale/1000+fw, clientH*scale/1000+fh
 	if resizable {
 		siteEditor = &siteEditorLayoutState{scale: scale, dpi: dpi, baseW: clientW * scale / 1000, baseH: clientH * scale / 1000, minW: width, minH: height}
-		width, height = fitSiteEditorSize(readSiteEditorSize(siteEditorLayoutPath()), dpi, width, height, w, h)
+		width, height = initialSiteEditorSize(readSiteEditorSize(siteEditorLayoutPath()), dpi, width, height, w, h)
 	}
 	x, y := int(work.left)+(w-width)/2, int(work.top)+(h-height)/2
 	if owner != 0 {
@@ -268,6 +268,10 @@ func siteWnd(h, m, w, l uintptr) uintptr {
 		return 0
 	}
 	switch m {
+	case 0x84: // WM_NCHITTEST
+		if siteEditorResizeHit(h, l) {
+			return 17 // HTBOTTOMRIGHT; let Windows handle the drag.
+		}
 	case 0x14:
 		if siteDialogSurface != nil {
 			return 1
@@ -399,7 +403,7 @@ func makeSiteRulesWindow() bool {
 	chosenSiteGroups = append([]string(nil), state.Sites.Categories...)
 	chosenGeoIPGroups = append([]string(nil), state.Sites.IPGroups...)
 	var scale int
-	siteWindow, siteDialogFont, scale = createSiteDialog("XProxySiteRules", "Правила сайтов", &siteClassRegistered, siteWnd, win, 760, 633)
+	siteWindow, siteDialogFont, scale = createSiteDialog("XProxySiteRules", "Правила сайтов", &siteClassRegistered, siteWnd, win, siteEditorMinWidth, siteEditorMinHeight)
 	if siteWindow == 0 {
 		return false
 	}

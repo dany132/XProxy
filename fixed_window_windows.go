@@ -8,9 +8,12 @@ import (
 )
 
 const (
-	mainWindowStyle  = 0x02CF0000 // WS_CLIPCHILDREN | WS_OVERLAPPEDWINDOW
-	mainClientWidth  = 954
-	mainClientHeight = 809
+	mainWindowStyle = 0x02CF0000 // WS_CLIPCHILDREN | WS_OVERLAPPEDWINDOW
+	// The native iconless frame puts the caption text near the left border.
+	// Keep the app/class icon for the taskbar and tray.
+	mainWindowExStyle = 0x00000001 // WS_EX_DLGMODALFRAME
+	mainClientWidth   = 954
+	mainClientHeight  = 809
 )
 
 var mainUIScale = 1000
@@ -40,11 +43,11 @@ func scaleMain(value int) int { return value * mainUIScale / 1000 }
 
 func mainFrame(dpi int) (frame windowRect) {
 	if fn := user.NewProc("AdjustWindowRectExForDpi"); fn.Find() == nil {
-		if ok, _, _ := fn.Call(uintptr(unsafe.Pointer(&frame)), mainWindowStyle, 0, 0, uintptr(dpi)); ok != 0 {
+		if ok, _, _ := fn.Call(uintptr(unsafe.Pointer(&frame)), mainWindowStyle, 0, mainWindowExStyle, uintptr(dpi)); ok != 0 {
 			return
 		}
 	}
-	call("AdjustWindowRectEx", uintptr(unsafe.Pointer(&frame)), mainWindowStyle, 0, 0)
+	call("AdjustWindowRectEx", uintptr(unsafe.Pointer(&frame)), mainWindowStyle, 0, mainWindowExStyle)
 	return
 }
 
