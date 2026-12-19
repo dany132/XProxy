@@ -137,27 +137,47 @@ func openMenu(x, y int32, items []menuItem) int {
 	return openMenuAligned(x, y, 0, items)
 }
 
-func openMenuAligned(x, y int32, align uintptr, items []menuItem) int {
+const menuSeparatorFlag = 0x800
+
+func makeOwnerDrawnPopup(items []menuItem) (uintptr, map[int]menuItem) {
 	menu := call("CreatePopupMenu")
+	if menu == 0 {
+		return 0, nil
+	}
+	info := menuInfo{mask: 2, brush: panelBrush}
+	info.size = uint32(unsafe.Sizeof(info))
+	call("SetMenuInfo", menu, uintptr(unsafe.Pointer(&info)))
+	drawn := make(map[int]menuItem, len(items))
+	for _, v := range items {
+		var ok uintptr
+		switch {
+		case v.id != 0:
+			row := nativeMenuItem{mask: 0x100 | 0x40 | 0x02 | 0x01, kind: 0x100, state: uint32(v.flags), id: uint32(v.id), text: utf(v.label)}
+			row.size = uint32(unsafe.Sizeof(row))
+			drawn[v.id] = v
+			ok = call("InsertMenuItemW", menu, 0xffffffff, 1, uintptr(unsafe.Pointer(&row)))
+		case v.flags == menuSeparatorFlag:
+			ok = call("AppendMenuW", menu, menuSeparatorFlag, 0, 0)
+		default:
+			continue
+		}
+		if ok == 0 {
+			call("DestroyMenu", menu)
+			return 0, nil
+		}
+	}
+	return menu, drawn
+}
+
+func openMenuAligned(x, y int32, align uintptr, items []menuItem) int {
+	menu, drawn := makeOwnerDrawnPopup(items)
 	if menu == 0 {
 		return 0
 	}
 	defer call("DestroyMenu", menu)
-	info := menuInfo{mask: 2, brush: panelBrush}
-	info.size = uint32(unsafe.Sizeof(info))
-	call("SetMenuInfo", menu, uintptr(unsafe.Pointer(&info)))
-	drawnMenuItems = make(map[int]menuItem, len(items))
-	defer func() {
-		drawnMenuItems = nil
-	}()
-	for _, v := range items {
-		if v.id != 0 {
-			row := nativeMenuItem{mask: 0x100 | 0x40 | 0x02 | 0x01, kind: 0x100, state: uint32(v.flags), id: uint32(v.id), text: utf(v.label)}
-			row.size = uint32(unsafe.Sizeof(row))
-			drawnMenuItems[v.id] = v
-			call("InsertMenuItemW", menu, 0xffffffff, 1, uintptr(unsafe.Pointer(&row)))
-		}
-	}
+	previous := drawnMenuItems
+	drawnMenuItems = drawn
+	defer func() { drawnMenuItems = previous }()
 	call("SetForegroundWindow", win)
 	id := call("TrackPopupMenu", menu, 0x0102|align, uintptr(x), uintptr(y), 0, win, 0)
 	call("PostMessageW", win, 0, 0, 0)
@@ -193,58 +213,55 @@ func drawMenuItem(d *drawItem) {
 	}
 }
 
-func settingsMenu() {
+func settingsMenuItems() []menuItem {
+	unavailable := locked || busy
+	startupCopyPending := pendingUpdateStartupCopy.pending()
 	auto := checked(idAutoStart, "Запускать при входе в Windows", startupOn)
-	if locked || busy || pendingUpdateStartupCopy.pending() {
+	if unavailable || startupCopyPending {
 		auto.flags |= 3
 	}
 	minimized := checked(idStartupTray, "При автозапуске сворачивать в трей", prefs.StartInTray)
+	connect := checked(idAutoConnect, "Подключаться при автозапуске", prefs.AutoConnect)
 	importer := item(idImport, "Импорт настроек…")
-	if active != nil || hasJournal() || locked || busy {
+	if active != nil || hasJournal() || unavailable {
 		importer.flags |= 3
 	}
-	exporter := item(idExport, "Экспорт без шифрования…")
-	if locked || busy {
-		exporter.flags |= 3
-	}
-	var bounds windowRect
-	call("GetWindowRect", controls[idSettings], uintptr(unsafe.Pointer(&bounds)))
+	exporter := item(idExport, "Экспорт…")
 	dns := checked(idDNSSettings, "DNS через прокси…", state.DNS.Enabled)
-	if locked || busy {
-		dns.flags |= 3
-	}
 	route := checked(idCheckRoute, "Проверять маршрут в фоне…", prefs.CheckRoute)
-	if locked || busy {
-		route.flags |= 3
-	}
 	subscriptions := item(idSubscriptionsDialog, "Подписки…")
-	if locked || busy {
-		subscriptions.flags |= 3
-	}
-	items := []menuItem{subscriptions, auto, minimized, checked(idAutoConnect, "Подключаться при автозапуске", prefs.AutoConnect), route, dns, importer, exporter, item(idCheckComponents, "Проверить компоненты"), item(idComponentUpdates, componentUpdateMenuLabel()), appUpdateMenuItem(), item(idDiagnostics, "Диагностика…"), item(idHelp, "Справка")}
-	if pendingUpdateStartupCopy.pending() {
-		for i := range items {
-			if items[i].id == idAppUpdate {
-				items[i].flags |= 3
-				break
-			}
+	sites := checked(idSiteRules, "Правила сайтов (GeoSite)…", state.Sites.Enabled)
+	pkg := item(idPrepareFilterPackage, "Подготовить пакет ProxiFyre…")
+	if unavailable {
+		for _, row := range []*menuItem{&exporter, &dns, &route, &subscriptions, &sites, &pkg} {
+			row.flags |= 3
 		}
+	}
+	sep := menuItem{flags: menuSeparatorFlag}
+	items := []menuItem{
+		auto, minimized, connect, sep,
+		subscriptions, dns, sites, sep,
+		importer, exporter, sep,
+		item(idCheckComponents, "Проверить компоненты"), item(idComponentUpdates, componentUpdateMenuLabel()), pkg,
 	}
 	if _, _, ok := selectedCoreUpdate(); ok {
 		items = append(items, item(idRevertComponentCore, "Вернуть встроенный Xray…"))
 	}
-	sites := checked(idSiteRules, "Правила сайтов (GeoSite)…", state.Sites.Enabled)
-	if locked || busy {
-		sites.flags |= 3
+	update := appUpdateMenuItem()
+	if startupCopyPending {
+		update.flags |= 3
 	}
-	pkg := item(idPrepareFilterPackage, "Подготовить пакет ProxiFyre…")
-	if locked || busy {
-		pkg.flags |= 3
-	}
-	items = append(items, sites, pkg)
+	items = append(items, sep, update, sep, item(idDiagnostics, "Диагностика…"), route, item(idHelp, "Справка"))
 	if !trayReady {
-		items = append(items, item(idTrayExit, "Выход"))
+		items = append(items, sep, item(idTrayExit, "Выход"))
 	}
+	return items
+}
+
+func settingsMenu() {
+	var bounds windowRect
+	call("GetWindowRect", controls[idSettings], uintptr(unsafe.Pointer(&bounds)))
+	items := settingsMenuItems()
 	switch id := openMenuAligned(bounds.right, bounds.bottom+6, 0x08, items); id {
 	case idAutoStart:
 		if pendingUpdateStartupCopy.pending() {

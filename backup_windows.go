@@ -15,20 +15,23 @@ import (
 
 func chooseBackup(saving bool) string {
 	f := make([]uint16, 32768)
-	filter, _ := syscall.UTF16FromString("Настройки XProxy (*.xproxy)")
-	filter = append(filter, []uint16{'*', '.', 'x', 'p', 'r', 'o', 'x', 'y', 0, 0}...)
+	label, pattern, ext := "Настройки XProxy (*.xproxy)", "*.xproxy", "xproxy"
 	name := "GetOpenFileNameW"
-	o := openFile{Owner: win, Filter: &filter[0], File: &f[0], MaxFile: uint32(len(f)), DefExt: utf("xproxy"), Flags: 0x80000 | 0x800 | 0x8}
+	title := "Импорт настроек из доверенного файла"
+	flags := uint32(0x80000 | 0x800 | 0x8 | 0x1000)
 	if saving {
-		initial, _ := syscall.UTF16FromString("XProxy-settings-portable.xproxy")
+		label, pattern, ext = "Список серверов и правил (*.json)", "*.json", "json"
+		initial, _ := syscall.UTF16FromString("XProxy-list.json")
 		copy(f, initial)
 		name = "GetSaveFileNameW"
-		o.Title = utf("Экспорт настроек — ключи в файле можно прочитать, храните его в секрете")
-		o.Flags |= 2
-	} else {
-		o.Title = utf("Импорт настроек из доверенного файла")
-		o.Flags |= 0x1000
+		title = "Экспорт списка без данных доступа"
+		flags = 0x80000 | 0x800 | 0x8 | 2
 	}
+	filter, _ := syscall.UTF16FromString(label)
+	p, _ := syscall.UTF16FromString(pattern)
+	filter = append(filter, p...)
+	filter = append(filter, 0)
+	o := openFile{Owner: win, Title: utf(title), Filter: &filter[0], File: &f[0], MaxFile: uint32(len(f)), DefExt: utf(ext), Flags: flags}
 	o.Size = uint32(unsafe.Sizeof(o))
 	if r, _, _ := comdlg.NewProc(name).Call(uintptr(unsafe.Pointer(&o))); r == 0 {
 		return ""
@@ -137,20 +140,15 @@ func mergeBackup(current, imported State) (State, int, error) {
 	return withGlobalServer(current, chosen), skipped, nil
 }
 
-func exportSettingsFile(path string, s State) error {
-	if !strings.EqualFold(filepath.Ext(path), ".xproxy") {
-		return fmt.Errorf("Для файла настроек используйте расширение .xproxy")
+func exportSettingsFile(path string, s State) (int, error) {
+	if !strings.EqualFold(filepath.Ext(path), ".json") {
+		return 0, fmt.Errorf("Для списка серверов и правил используйте расширение .json")
 	}
-	s.Rules = append([]Rule(nil), s.Rules...)
-	for i := range s.Rules {
-		s.Rules[i].Path = portablePath(s.Rules[i].Path, true)
-	}
-	b, err := encodeBackup(s)
+	b, redacted, err := encodeSettingsInventory(s)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	defer clear(b)
-	return atomicWrite(path, b)
+	return redacted, atomicWrite(path, b)
 }
 
 func importSettingsFile(path string, s State) taskResult {
@@ -197,7 +195,15 @@ func transferSettings(saving bool) {
 	s := cloneState()
 	task(func() taskResult {
 		if saving {
-			return taskResult{msg: "Настройки экспортированы без шифрования. Храните файл в секрете.", err: exportSettingsFile(path, s)}
+			redacted, err := exportSettingsFile(path, s)
+			if err != nil {
+				return taskResult{err: err}
+			}
+			msg := "Список серверов и правил сохранён в JSON. Это не резервная копия."
+			if redacted > 0 {
+				msg += fmt.Sprintf(" Скрыто полей: %d. Проверьте пометки в файле.", redacted)
+			}
+			return taskResult{msg: msg}
 		}
 		return importSettingsFile(path, s)
 	})

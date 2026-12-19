@@ -155,10 +155,9 @@ func makeUI() {
 		return a
 	}
 	dashboardShowSites, dashboardSiteRows = false, nil
-	statusHandle := ctrl("STATIC", "Отключено", 0x4000, 0, 87, 31, 218, 34, idStatus)
+	statusHandle := ctrl("STATIC", dashboardStatusDisconnected, 0x4000, 0, 87, 42, 218, 34, idStatus)
 	send(statusHandle, 0x30, mainFonts[4], 1)
 	mainSurfaceLabels[statusHandle] = true
-	dashboardStatusDetail = surfaceLabel("Нет активного подключения", 87, 68, 222, 20, small, true)
 	dashboardServerCaption = surfaceLabel("ВЫБРАННЫЙ СЕРВЕР", 334, 40, 172, 18, small, true)
 	dashboardServerName = surfaceLabel("Не выбран", 334, 61, 171, 24, mainFonts[5], false)
 	dashboardRouteCaption = surfaceLabel("НАСТРОЕННЫЕ ПРАВИЛА", 539, 40, 175, 18, small, true)
@@ -299,44 +298,16 @@ func hasJournal() bool {
 	_, e := os.Stat(journalPath())
 	return !os.IsNotExist(e) || hasBrowserProxyJournal()
 }
+
+// The badge describes this application's active routing session, not a
+// successful request to a remote test endpoint. Keep health checks separate.
+func dashboardSessionActive() bool {
+	r := active
+	return !locked && r != nil && r.alive() && !r.updateResumeFailed && componentWarning == "" &&
+		(!activeBrowserLease.failed(r) || len(state.Rules) != 0)
+}
 func status() {
-	s := "Нет активного подключения"
-	routing := false
-	if locked {
-		s = "Ошибка чтения профилей — операции заблокированы"
-	} else if active != nil {
-		if active.updateResumeFailed {
-			s = "Сеанс не готов. Нажмите «Отключить»"
-		} else if active.alive() {
-			if componentWarning != "" {
-				s = componentWarning + " · фильтрация прервана"
-			} else if activeBrowserLease.failed(active) {
-				routing = len(state.Rules) != 0
-				s = "Системный прокси Windows не подтверждён"
-			} else if !activeBrowserLease.usable(active) {
-				routing = true
-				s = routeStatusWindowsPending
-			} else {
-				routing = true
-				s = activeRouteProbe.status(time.Now(), selectedRouteProbeKey())
-			}
-		} else {
-			s = "Xray остановился. Нажмите «Отключить»"
-		}
-	} else if hasJournal() {
-		s = "Прежний сеанс требует восстановления"
-	}
-	if busy {
-		s = "Выполняется операция…"
-		if siteApplyCancel != nil {
-			s = siteApplyOperation
-		}
-		if siteApplyStopRequested {
-			s = "Отключаем XProxy…"
-		}
-	}
-	// Running a server test does not stop the existing route or hide its badge.
-	updateDashboardStatus(s, routing)
+	updateDashboardStatus(dashboardSessionActive())
 	updateSiteCard()
 	setMainButtonVisible(controls[idStart], active == nil && !hasJournal())
 	setMainButtonVisible(controls[idStop], active != nil || hasJournal())
@@ -827,6 +798,13 @@ func wnd(h, m, w, l uintptr) uintptr {
 		return 0
 	}
 	switch m {
+	case 0x7f: // WM_GETICON: shell icons without a native caption icon slot.
+		switch w {
+		case 0, 2: // ICON_SMALL, ICON_SMALL2
+			return smallAppIcon
+		case 1: // ICON_BIG
+			return appIcon
+		}
 	case wmAppUpdate:
 		showAppUpdateResult(h, w, l)
 		return 0
@@ -1095,8 +1073,7 @@ func main() {
 	journalBrush, _, _ = gdi.NewProc("CreateSolidBrush").Call(journalBackground)
 	appIcon = call("LoadImageW", instance, 1, 1, 0, 0, 0x40)
 	smallAppIcon = call("LoadImageW", instance, 1, 1, 16, 16, 0)
-	wc := wndClass{Style: 3 | 0x8, WndProc: syscall.NewCallback(wnd), Instance: instance, Cursor: call("LoadCursorW", 0, 32512), Icon: appIcon, SmallIcon: smallAppIcon, Background: windowBrush, ClassName: name}
-	wc.Size = uint32(unsafe.Sizeof(wc))
+	wc := dashboardWindowClass(name, instance, syscall.NewCallback(wnd), windowBrush)
 	if call("RegisterClassExW", uintptr(unsafe.Pointer(&wc))) == 0 {
 		message("Не удалось зарегистрировать окно", 0x10)
 		return
@@ -1109,10 +1086,6 @@ func main() {
 		return
 	}
 	applyDarkTitle(win)
-	// Keep the large shell icon; setting a separate per-window small icon
-	// would put the icon back into the native caption layout.
-	send(win, 0x80, 1, appIcon)
-	hideDashboardCaptionIcon(win)
 	makeUI()
 	placementReady = true
 	firstMainShow = true

@@ -9,7 +9,7 @@ import (
 	"unsafe"
 )
 
-func TestListRowsRenderSelectionAsFill(t *testing.T) {
+func TestMainListRowsKeepUniformGraphiteWithSelectionMarks(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	oldState, oldPrograms, oldSites, oldScale := state, displayedPrograms, dashboardSiteRows, mainUIScale
@@ -17,24 +17,26 @@ func TestListRowsRenderSelectionAsFill(t *testing.T) {
 		state, displayedPrograms, dashboardSiteRows, mainUIScale = oldState, oldPrograms, oldSites, oldScale
 	}()
 	state = State{SelectedProfileID: "saved", Profiles: []Profile{{ID: "saved", Name: "Saved"}, {ID: "other", Name: "Other"}}}
-	displayedPrograms = []programDisplayRow{{name: "Example.exe"}}
+	displayedPrograms = []programDisplayRow{{name: "Example.exe"}, {name: "Other.exe"}}
 	dashboardSiteRows = [][2]string{{"GeoSite", "youtube"}}
 	type sample struct {
 		name      string
 		draw      func(*drawItem)
 		item      uint32
 		flags     uint32
-		fill      uintptr
+		outline   uintptr
 		serverBar bool
 	}
 	samples := []sample{
-		{"program selection", drawProgramRow, 0, dPressed, listSelectionFill, false},
-		{"program caret", drawProgramRow, 0, dFocus, listCaretFill, false},
-		{"site selection without focus cue", drawDashboardSiteRow, 0, dPressed | dFocus | dNoFocus, listSelectionFill, false},
-		{"site caret", drawDashboardSiteRow, 0, dFocus, listCaretFill, false},
-		{"other server selection", drawServerRow, 1, dPressed, listSelectionFill, false},
-		{"saved server while other selected", drawServerRow, 0, 0, activeRowColor, true},
-		{"saved and focused server", drawServerRow, 0, dPressed | dFocus, activeCaretFill, true},
+		{"plain program", drawProgramRow, 0, 0, dashboardListColor, false},
+		{"odd program", drawProgramRow, 1, 0, dashboardListColor, false},
+		{"program selection", drawProgramRow, 0, dPressed, mainListSelectionOutline, false},
+		{"program caret", drawProgramRow, 0, dFocus, mainListCaretOutline, false},
+		{"site selection without focus cue", drawDashboardSiteRow, 0, dPressed | dFocus | dNoFocus, mainListSelectionOutline, false},
+		{"site caret", drawDashboardSiteRow, 0, dFocus, mainListCaretOutline, false},
+		{"other server selection", drawServerRow, 1, dPressed, mainListSelectionOutline, false},
+		{"saved server while other selected", drawServerRow, 0, 0, dashboardListColor, true},
+		{"saved and focused server", drawServerRow, 0, dPressed | dFocus, mainListCaretOutline, true},
 		{"empty list focus", drawProgramRow, ^uint32(0), dFocus, dashboardListColor, false},
 	}
 	read := gdi.NewProc("GetPixel")
@@ -44,11 +46,13 @@ func TestListRowsRenderSelectionAsFill(t *testing.T) {
 		s := makeTestSurface(t, int(sz.right), int(sz.bottom))
 		for _, tc := range samples {
 			drawButtonBuffered(&drawItem{item: tc.item, state: tc.flags, dc: s.dc, rect: sz}, tc.draw)
-			// A white dotted inversion at the edges would violate the row fill.
-			for _, xy := range [][2]int32{{sz.right - 1, 0}, {sz.right - 2, 1}, {sz.right - 2, sz.bottom - 2}, {sz.right / 2, sz.bottom - 1}} {
-				if got, _, _ := read.Call(s.dc, uintptr(xy[0]), uintptr(xy[1])); got != tc.fill {
-					t.Errorf("%d%% %s: pixel %v = %#x, want %#x", scale/10, tc.name, xy, got, tc.fill)
+			for _, xy := range [][2]int32{{sz.right - 1, 0}, {sz.right - 1, sz.bottom / 2}, {sz.right / 2, sz.bottom - 1}, {sz.right * 3 / 4, sz.bottom / 2}} {
+				if got, _, _ := read.Call(s.dc, uintptr(xy[0]), uintptr(xy[1])); got != dashboardListColor {
+					t.Errorf("%d%% %s: pixel %v = %#x, want uniform graphite %#x", scale/10, tc.name, xy, got, dashboardListColor)
 				}
+			}
+			if got, _, _ := read.Call(s.dc, uintptr(sz.right*3/4), uintptr(max(2, scaleMain(2)))); got != tc.outline {
+				t.Errorf("%d%% %s: selection edge = %#x, want %#x", scale/10, tc.name, got, tc.outline)
 			}
 			if tc.serverBar {
 				if got, _, _ := read.Call(s.dc, 0, uintptr(sz.bottom/2)); got != focusColor {

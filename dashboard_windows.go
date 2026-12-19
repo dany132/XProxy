@@ -45,7 +45,7 @@ var mainSurfaceLabels map[uintptr]bool
 var mainSiteBrush, mainListBrush uintptr
 var mainRenderedLogo uintptr
 var mainRuleLabel uintptr
-var dashboardStatusDetail, dashboardServerCaption, dashboardServerName uintptr
+var dashboardServerCaption, dashboardServerName uintptr
 var dashboardRouteCaption, dashboardRouteCounts uintptr
 var programSearchOpen, dashboardShowSites bool
 var dashboardSiteRows [][2]string
@@ -85,8 +85,6 @@ func dashboardPosition(e mainLayoutItem) windowRect {
 			w += dx * 30 / 100
 		default:
 			switch e.hwnd {
-			case dashboardStatusDetail:
-				w += dx * 30 / 100
 			case dashboardServerCaption, dashboardServerName:
 				x += dx * 30 / 100
 				w += dx * 27 / 100
@@ -368,31 +366,14 @@ func updateSiteCard() {
 	rebuildDashboardSiteRules()
 }
 
-func updateDashboardStatus(s string, routing bool) {
-	title, detail := "Отключено", ""
-	verified := s == routeStatusConnected
-	started := verified || s == routeStatusUnverified || s == routeStatusChecking || s == routeStatusProbeFailed || s == routeStatusWindowsPending
-	if routing != dashboardConnected {
-		dashboardConnected = routing
-		r := windowRect{left: int32(scaleMain(36)), top: int32(scaleMain(39)), right: int32(scaleMain(76)), bottom: int32(scaleMain(78))}
-		call("InvalidateRect", win, uintptr(unsafe.Pointer(&r)), 0)
-	}
-	switch {
-	case verified:
-		title, detail = s, "HTTPS-проверка пройдена"
-	case s == routeStatusProbeFailed:
-		title, detail = "Канал не отвечает", s
-	case started:
-		title, detail = "Прокси запущен", s
-	case busy:
-		title, detail = "Подождите", s
-	case s != "Нет активного подключения":
-		title, detail = "Нужна проверка", s
-	default:
-		detail = "Нет активного подключения"
+const dashboardStatusDisconnected = "Не подключено"
+
+func updateDashboardStatus(routing bool) {
+	title := dashboardStatusDisconnected
+	if routing {
+		title = routeStatusConnected
 	}
 	setDashboardText(controls[idStatus], title)
-	setDashboardText(dashboardStatusDetail, detail)
 	name := "Не выбран"
 	for _, p := range state.Profiles {
 		if p.ID == globalServer(state) {

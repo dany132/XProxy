@@ -9,8 +9,8 @@ import (
 
 const (
 	mainWindowStyle = 0x02CF0000 // WS_CLIPCHILDREN | WS_OVERLAPPEDWINDOW
-	// The native iconless frame puts the caption text near the left border.
-	// Keep the app/class icon for the taskbar and tray.
+	// With the iconless main class, this native frame has a compact caption.
+	// Shell icon queries remain separate from non-client layout.
 	mainWindowExStyle = 0x00000001 // WS_EX_DLGMODALFRAME
 	mainClientWidth   = 954
 	mainClientHeight  = 809

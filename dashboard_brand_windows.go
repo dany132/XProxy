@@ -9,7 +9,6 @@ import (
 )
 
 var dashboardBrandIcon uintptr
-var dashboardConnected bool
 
 // loadSystemUIDLL restricts the DLL and its dependencies to System32.
 func loadSystemUIDLL(name string) syscall.Handle {
@@ -25,24 +24,16 @@ func systemUIProc(module syscall.Handle, name string) uintptr {
 	return p
 }
 
-var dashboardSetThemeAttr = systemUIProc(loadSystemUIDLL("uxtheme.dll"), "SetWindowThemeAttribute")
-
-// Keep the app's registered icon for the shell/tray; suppress only the caption copy.
-func hideDashboardCaptionIcon(h uintptr) bool {
-	opt := [2]uint32{2, 2} // WTNCA_NODRAWICON, flag and mask
-	if dashboardSetThemeAttr != 0 {
-		if hr, _, _ := syscall.SyscallN(dashboardSetThemeAttr, h, 1, uintptr(unsafe.Pointer(&opt)), unsafe.Sizeof(opt)); int32(hr) >= 0 {
-			call("SetWindowPos", h, 0, 0, 0, 0, 0, 0x37) // recalculate non-client area, no activation
-			return true
-		}
-	}
-	return false
+// The native caption reserves an icon slot when this class or window has an
+// assigned icon, even if theme painting suppresses the glyph. Keep this
+// particular class iconless and answer shell icon queries in wnd instead.
+func dashboardWindowClass(name *uint16, instance, procedure, background uintptr) wndClass {
+	wc := wndClass{Style: 3 | 0x8, WndProc: procedure, Instance: instance, Cursor: call("LoadCursorW", 0, 32512), Background: background, ClassName: name}
+	wc.Size = uint32(unsafe.Sizeof(wc))
+	return wc
 }
 
 func drawDashboardBrand(dc uintptr, hero windowRect) {
-	if !dashboardConnected {
-		return
-	}
 	if dashboardBrandIcon == 0 {
 		dashboardBrandIcon = call("LoadImageW", moduleHandle(), 1, 1, 64, 64, 0)
 	}

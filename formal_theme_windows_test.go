@@ -63,3 +63,58 @@ func TestFormalThemeUsesNeutralSurfaces(t *testing.T) {
 		}
 	}
 }
+
+func TestSettingsMenuGroupOrderAndExportLabel(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	t.Setenv("ProgramFiles", t.TempDir())
+	previousTray := trayReady
+	trayReady = true
+	defer func() { trayReady = previousTray }()
+	items := settingsMenuItems()
+	want := []int{
+		idAutoStart, idStartupTray, idAutoConnect, 0,
+		idSubscriptionsDialog, idDNSSettings, idSiteRules, 0,
+		idImport, idExport, 0,
+		idCheckComponents, idComponentUpdates, idPrepareFilterPackage, 0,
+		idAppUpdate, 0, idDiagnostics, idCheckRoute, idHelp,
+	}
+	if len(items) != len(want) {
+		t.Fatalf("settings has %d rows, want %d", len(items), len(want))
+	}
+	for i, id := range want {
+		if items[i].id != id || id == 0 && items[i].flags != menuSeparatorFlag {
+			t.Fatalf("row %d: %+v, want command %d", i, items[i], id)
+		}
+		if id == idExport && items[i].label != "Экспорт…" {
+			t.Fatalf("unexpected export label %q", items[i].label)
+		}
+	}
+}
+
+func TestSettingsOwnerDrawnMenuHasNativeSeparators(t *testing.T) {
+	items := []menuItem{checked(idAutoStart, "Запуск", true), {flags: menuSeparatorFlag}, item(idExport, "Экспорт…")}
+	h, drawn := makeOwnerDrawnPopup(items)
+	if h == 0 {
+		t.Fatal("settings popup was not created")
+	}
+	defer call("DestroyMenu", h)
+	if count := call("GetMenuItemCount", h); count != 3 || len(drawn) != 2 {
+		t.Fatalf("rows: %d, drawn commands: %d", count, len(drawn))
+	}
+	for pos, want := range items {
+		row := nativeMenuItem{mask: 0x100 | 0x02 | 0x01}
+		row.size = uint32(unsafe.Sizeof(row))
+		if call("GetMenuItemInfoW", h, uintptr(pos), 1, uintptr(unsafe.Pointer(&row))) == 0 {
+			t.Fatalf("cannot query native menu row %d", pos)
+		}
+		if want.id == 0 {
+			if row.kind&menuSeparatorFlag == 0 {
+				t.Fatal("settings group boundary is not a native separator")
+			}
+			continue
+		}
+		if row.kind&0x100 == 0 || row.id != uint32(want.id) || row.state&8 != uint32(want.flags&8) {
+			t.Fatalf("wrong command at row %d: %+v", pos, row)
+		}
+	}
+}

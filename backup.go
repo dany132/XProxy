@@ -6,7 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 const backupHeader = "XPROXY-BACKUP-2\n"
@@ -16,7 +22,7 @@ const backupMaxEntries = 4096
 
 // Old files cannot be decrypted without the original password. Recognize them
 // without asking for a password or claiming that the file is corrupt.
-var errLegacyBackup = errors.New("Это старый зашифрованный файл .xproxy. Импортируйте его с исходным паролем в предыдущей версии XProxy, затем экспортируйте настройки в новой версии.")
+var errLegacyBackup = errors.New("Это старый зашифрованный файл .xproxy. Откройте его с исходным паролем в версии XProxy, которая поддерживает этот формат.")
 
 var errInvalidBackup = errors.New("Не удалось прочитать файл настроек XProxy: формат не поддерживается или файл повреждён")
 
@@ -259,4 +265,316 @@ func backupKeys(m obj, allowed ...string) bool {
 		}
 	}
 	return true
+}
+
+// This inventory is not an import format or a backup. Its explicit projection
+// prevents source profiles, imported settings, and future State fields from
+// silently becoming part of the readable export.
+type settingsInventory struct {
+	Format         string                 `json:"format"`
+	Version        int                    `json:"version"`
+	GlobalServerID string                 `json:"globalServerId"`
+	Servers        []inventoryServer      `json:"servers"`
+	ProgramRules   []inventoryProgramRule `json:"programRules"`
+	SiteRules      inventorySiteRules     `json:"siteRules"`
+	RedactedFields int                    `json:"redactedFields,omitempty"`
+}
+
+type inventoryServer struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Type    string `json:"type"`
+	Address string `json:"address"`
+	Port    *int   `json:"port"`
+}
+
+type inventoryProgramRule struct {
+	Path     string `json:"path"`
+	ServerID string `json:"serverId"`
+}
+
+type inventorySiteRules struct {
+	Enabled bool     `json:"enabled"`
+	GeoSite []string `json:"geosite"`
+	Domains []string `json:"domains"`
+	GeoIP   []string `json:"geoip"`
+}
+
+const inventoryHidden = "[скрыто]"
+
+var inventoryCredentialText = regexp.MustCompile(
+	`(?i)([a-z][a-z0-9+.-]*://|\b[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|\b(login|user(name)?|pass(word)?|token|key|auth(orization)?|secret|uuid|pbk|sid)\s*[:=]\s*[^\s]+|-----BEGIN [^-]+PRIVATE KEY-----|\bBearer\s+\S+|[^\s:@]+:[^\s@]+@[a-z0-9.-]+:[0-9]+)`,
+)
+var inventoryKeyName = strings.NewReplacer("-", "", "_", "")
+
+type inventoryPrivacy struct {
+	secrets  map[string]bool
+	redacted int
+}
+
+func (r *inventoryPrivacy) remember(s string) {
+	s = strings.TrimSpace(s)
+	if s != "" {
+		r.secrets[s] = true
+	}
+}
+
+// A subscription token can appear in the query, URL userinfo or a path
+// segment. Looking for known values also catches them when copied as labels
+// without the full subscription URL. Literal routing segments aren't tokens.
+func (r *inventoryPrivacy) rememberURL(s string) {
+	r.remember(s)
+	u, err := url.Parse(s)
+	if err != nil {
+		return
+	}
+	if u.User != nil {
+		r.remember(u.User.Username())
+		if p, ok := u.User.Password(); ok {
+			r.remember(p)
+		}
+	}
+	for _, pair := range strings.FieldsFunc(u.RawQuery, func(c rune) bool { return c == '&' || c == ';' }) {
+		key, value, ok := strings.Cut(pair, "=")
+		if !ok {
+			continue
+		}
+		key, _ = url.QueryUnescape(key)
+		if decoded, err := url.QueryUnescape(value); err == nil {
+			value = decoded
+		}
+		switch strings.ToLower(key) {
+		case "format", "client", "type":
+			switch strings.ToLower(value) {
+			case "base64", "text", "plain", "clash", "yaml", "json", "xray", "v2ray", "sing-box", "vless":
+				continue
+			}
+		}
+		r.remember(value)
+	}
+	for _, part := range strings.Split(u.Path, "/") {
+		switch strings.ToLower(part) {
+		case "", "api", "feed", "sub", "subscribe", "subscription", "subscriptions", "export", "config", "download":
+		default:
+			r.remember(part)
+		}
+	}
+	r.remember(u.Fragment)
+}
+
+func (r *inventoryPrivacy) rememberOutbound(value any, sensitive bool, depth int) {
+	if depth > 64 {
+		return
+	}
+	switch v := value.(type) {
+	case obj:
+		for key, child := range v {
+			key = strings.ToLower(inventoryKeyName.Replace(key))
+			secret := sensitive
+			switch key {
+			case "user", "username", "login", "pass", "password", "auth", "authorization", "proxyauthorization", "cookie", "setcookie",
+				"id", "uuid", "token", "accesstoken", "refreshtoken", "secret", "publickey", "privatekey", "apikey", "shortid", "mldsa65verify", "pbk", "sid":
+				secret = true
+			case "encryption":
+				if v, ok := child.(string); ok && v != "none" {
+					r.remember(v)
+				}
+			}
+			r.rememberOutbound(child, secret, depth+1)
+		}
+	case []obj:
+		for _, child := range v {
+			r.rememberOutbound(child, sensitive, depth+1)
+		}
+	case []any:
+		for _, child := range v {
+			r.rememberOutbound(child, sensitive, depth+1)
+		}
+	case []string:
+		for _, child := range v {
+			r.rememberOutbound(child, sensitive, depth+1)
+		}
+	case string:
+		if sensitive {
+			r.remember(v)
+			head, tail, found := strings.Cut(v, " ")
+			if found && (strings.EqualFold(head, "Bearer") || strings.EqualFold(head, "Basic")) {
+				r.remember(tail)
+			}
+		}
+	}
+}
+
+func (r *inventoryPrivacy) hasCredential(s string) bool {
+	if inventoryCredentialText.MatchString(s) {
+		return true
+	}
+	for secret := range r.secrets {
+		if containsInventorySecret(s, secret) {
+			return true
+		}
+	}
+	return false
+}
+
+// A short credential such as "a" should not erase an ordinary label "Paris".
+// Match short credentials as separate tokens; match longer ones even if pasted
+// inline. Every redaction is counted and marked in the result.
+func containsInventorySecret(s, secret string) bool {
+	if utf8.RuneCountInString(secret) >= 8 {
+		return strings.Contains(s, secret)
+	}
+	alphanumeric := func(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }
+	offset := 0
+	for offset < len(s) {
+		i := strings.Index(s[offset:], secret)
+		if i < 0 {
+			return false
+		}
+		i += offset
+		j := i + len(secret)
+		previous, _ := utf8.DecodeLastRuneInString(s[:i])
+		next, _ := utf8.DecodeRuneInString(s[j:])
+		if !alphanumeric(previous) && !alphanumeric(next) {
+			return true
+		}
+		offset = i + 1
+	}
+	return false
+}
+
+func (r *inventoryPrivacy) hide() string {
+	r.redacted++
+	return inventoryHidden
+}
+
+func (r *inventoryPrivacy) text(s string) string {
+	if strings.ContainsFunc(s, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) }) || r.hasCredential(s) {
+		return r.hide()
+	}
+	candidate := s
+	for range 2 {
+		decoded, err := url.PathUnescape(candidate)
+		if err != nil || decoded == candidate {
+			break
+		}
+		if r.hasCredential(decoded) {
+			return r.hide()
+		}
+		candidate = decoded
+	}
+	// QueryEscape may have turned spaces into plus signs.
+	if decoded, err := url.QueryUnescape(s); err == nil && decoded != s && r.hasCredential(decoded) {
+		return r.hide()
+	}
+	return s
+}
+
+func (r *inventoryPrivacy) list(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, v := range in {
+		out = append(out, r.text(v))
+	}
+	return out
+}
+
+func inventoryAddress(s string) bool {
+	if net.ParseIP(s) != nil {
+		return true
+	}
+	s = strings.TrimSuffix(s, ".")
+	if s == "" || len(s) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(s, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, c := range label {
+			if c != '-' && !unicode.IsLetter(c) && !unicode.IsDigit(c) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func inventoryServerType(p Profile) string {
+	switch p.Outbound["protocol"] {
+	case "vless":
+		return "VLESS"
+	case "trojan":
+		return "Trojan"
+	case "socks":
+		return "SOCKS5"
+	case "http":
+		stream, _ := p.Outbound["streamSettings"].(obj)
+		if stream["security"] == "tls" {
+			return "HTTPS"
+		}
+		return "HTTP"
+	default:
+		return "Неизвестный"
+	}
+}
+
+func encodeSettingsInventory(s State) ([]byte, int, error) {
+	if len(s.Profiles) > backupMaxEntries || len(s.Rules) > backupMaxEntries {
+		return nil, 0, fmt.Errorf("Слишком много серверов или правил для одного файла")
+	}
+	r := inventoryPrivacy{secrets: map[string]bool{}}
+	r.remember(s.Sites.Password)
+	for _, sub := range s.Subscriptions {
+		r.remember(sub.ID)
+		r.rememberURL(sub.URL)
+	}
+	for _, p := range s.Profiles {
+		r.remember(p.ID)
+		r.rememberOutbound(p.Outbound, false, 0)
+	}
+
+	out := settingsInventory{
+		Format: "xproxy-inventory", Version: 1,
+		Servers: make([]inventoryServer, 0, len(s.Profiles)), ProgramRules: make([]inventoryProgramRule, 0, len(s.Rules)),
+		SiteRules: inventorySiteRules{
+			Enabled: s.Sites.Enabled,
+			GeoSite: r.list(s.Sites.Categories),
+			Domains: r.list(s.Sites.Domains),
+			GeoIP:   r.list(s.Sites.IPGroups),
+		},
+	}
+	serverIDs := make(map[string]string, len(s.Profiles))
+	for i, p := range s.Profiles {
+		id := "server-" + strconv.Itoa(i+1)
+		if p.ID != "" && serverIDs[p.ID] == "" {
+			serverIDs[p.ID] = id
+		}
+		host := p.Host
+		if inventoryAddress(host) {
+			host = r.text(host)
+		} else {
+			host = r.hide()
+		}
+		var port *int
+		if p.Port >= 1 && p.Port <= 65535 {
+			port = &p.Port
+		} else {
+			r.redacted++
+		}
+		out.Servers = append(out.Servers, inventoryServer{ID: id, Name: r.text(p.Name), Type: inventoryServerType(p), Address: host, Port: port})
+	}
+	out.GlobalServerID = serverIDs[globalServer(s)]
+	for _, rule := range s.Rules {
+		out.ProgramRules = append(out.ProgramRules, inventoryProgramRule{Path: r.text(rule.Path), ServerID: out.GlobalServerID})
+	}
+	out.RedactedFields = r.redacted
+
+	b, err := json.MarshalIndent(out, "", "  ")
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(b) >= backupLimit {
+		return nil, 0, fmt.Errorf("Список серверов и правил слишком велик для одного файла")
+	}
+	return append(b, '\n'), r.redacted, nil
 }

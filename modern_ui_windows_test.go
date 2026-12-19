@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -256,7 +257,7 @@ func renderModernPreview(t *testing.T, dir string, scale, w, h int) error {
 		{name: "Discord.exe", path: `C:\Программы\Discord\Discord.exe`},
 		{name: "Telegram.exe", path: `C:\Программы\Telegram\Telegram.exe`},
 	}
-	updateDashboardStatus(routeStatusConnected, true)
+	updateDashboardStatus(true)
 	setMainButtonVisible(controls[idStart], false)
 	setMainButtonVisible(controls[idStop], true)
 
@@ -354,8 +355,8 @@ func TestServerCheckMenuOrder(t *testing.T) {
 func TestDashboardBrandAssets(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	oldScale, oldConnected := mainUIScale, dashboardConnected
-	defer func() { mainUIScale, dashboardConnected = oldScale, oldConnected }()
+	oldScale := mainUIScale
+	defer func() { mainUIScale = oldScale }()
 	for _, scale := range []int{1000, 1250, 1500, 2000} {
 		mainUIScale = scale
 		s := makeTestSurface(t, 200, 200)
@@ -370,9 +371,7 @@ func TestDashboardBrandAssets(t *testing.T) {
 			t.Errorf("scale %d: generated gear does not show both a tooth and a transparent centre", scale)
 		}
 		hero := windowRect{0, 0, 180, 180}
-		dashboardConnected = false
-		drawDashboardBrand(s.dc, hero)
-		dashboardConnected = true
+		// The paint code has no connection-state gate.
 		drawDashboardBrand(s.dc, hero)
 		found := false
 		for y := scaleMain(25); y < scaleMain(25+34) && !found; y++ {
@@ -384,28 +383,25 @@ func TestDashboardBrandAssets(t *testing.T) {
 			}
 		}
 		if !found {
-			t.Errorf("scale %d: actual brand icon missing from connected card", scale)
+			t.Errorf("scale %d: actual brand icon missing from status card", scale)
 		}
 		s.close()
 	}
-	h := call("CreateWindowExW", 0, uintptr(unsafe.Pointer(utf("STATIC"))), uintptr(unsafe.Pointer(utf("XProxy"))), mainWindowStyle, 0, 0, 300, 200, 0, 0, moduleHandle(), 0)
-	if h == 0 {
-		t.Fatal("cannot create caption test window")
-	}
-	defer call("DestroyWindow", h)
-	if !hideDashboardCaptionIcon(h) {
-		t.Fatal("Windows did not accept caption-only icon suppression")
-	}
+
 }
 
-func TestDashboardBrandRemainsDuringBusySession(t *testing.T) {
+func TestDashboardStatusUsesOnlyLiveSession(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	oldWin, oldRun, oldBusy, oldConnected := win, active, busy, dashboardConnected
-	oldLocked, oldWarning := locked, componentWarning
+	t.Setenv("ProgramFiles", t.TempDir())
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	oldWin, oldRun, oldBusy, oldControls := win, active, busy, controls
+	oldLocked, oldWarning, oldLease, oldState := locked, componentWarning, activeBrowserLease, state
+	oldProbe := activeRouteProbe
 	defer func() {
-		win, active, busy, dashboardConnected = oldWin, oldRun, oldBusy, oldConnected
-		locked, componentWarning = oldLocked, oldWarning
+		win, active, busy, controls = oldWin, oldRun, oldBusy, oldControls
+		locked, componentWarning, activeBrowserLease, state = oldLocked, oldWarning, oldLease, oldState
+		activeRouteProbe = oldProbe
 	}()
 	h := call("CreateWindowExW", mainWindowExStyle, uintptr(unsafe.Pointer(utf("STATIC"))), uintptr(unsafe.Pointer(utf(mainWindowTitle()))), mainWindowStyle, 0, 0, 300, 200, 0, 0, moduleHandle(), 0)
 	if h == 0 {
@@ -413,18 +409,183 @@ func TestDashboardBrandRemainsDuringBusySession(t *testing.T) {
 	}
 	defer call("DestroyWindow", h)
 	win, locked, componentWarning = h, false, ""
-	running := make(chan struct{})
-	active = &coreRun{done: running}
-	for _, runningCheck := range []bool{false, true, false} {
-		busy = runningCheck
+	label := call("CreateWindowExW", 0, uintptr(unsafe.Pointer(utf("STATIC"))), 0, 0x50000000, 0, 0, 200, 36, h, 0, moduleHandle(), 0)
+	if label == 0 {
+		t.Fatal("cannot create the status label")
+	}
+	controls = map[int]uintptr{idStatus: label}
+	state, activeBrowserLease, activeRouteProbe = State{}, browserLeaseMonitor{}, routeProbeController{}
+	running, ended := make(chan struct{}), make(chan struct{})
+	close(ended)
+	r := &coreRun{done: running}
+	for _, tc := range []struct {
+		name    string
+		run     *coreRun
+		busy    bool
+		rules   []Rule
+		warning string
+		want    string
+	}{
+		{name: "disabled", want: dashboardStatusDisconnected},
+		{name: "testing while disabled", busy: true, want: dashboardStatusDisconnected},
+		{name: "active without HTTPS proof", run: r, want: routeStatusConnected},
+		{name: "testing does not hide active session", run: r, busy: true, want: routeStatusConnected},
+		{name: "core stopped", run: &coreRun{done: ended}, want: dashboardStatusDisconnected},
+		{name: "failed recovery", run: &coreRun{done: running, updateResumeFailed: true}, want: dashboardStatusDisconnected},
+		{name: "filter known stopped", run: r, warning: "test", want: dashboardStatusDisconnected},
+		{name: "browser-only route lost", run: &coreRun{done: running, siteAuto: true}, want: dashboardStatusDisconnected},
+		{name: "program routes stay active", run: &coreRun{done: running, siteAuto: true}, rules: []Rule{{Path: "test.exe"}}, want: routeStatusConnected},
+	} {
+		// Win32 SendMessage must stay on the locked thread that owns the
+		// fixture window. A t.Run goroutine would wait on the blocked parent.
+		active, busy, componentWarning, state.Rules = tc.run, tc.busy, tc.warning, tc.rules
 		status()
-		if !dashboardConnected {
-			t.Fatalf("live session's logo disappeared (busy=%v)", busy)
+		if got := textOf(label); got != tc.want {
+			t.Errorf("%s: status = %q; want %q", tc.name, got, tc.want)
 		}
 	}
-	close(running)
-	status()
-	if dashboardConnected {
-		t.Fatal("stopped session still shows a live-session logo")
+}
+
+func newDashboardCaptionFixture(t *testing.T, name string, legacy bool) uintptr {
+	t.Helper()
+	instance, class := moduleHandle(), utf(name)
+	procedure := syscall.NewCallback(func(h, m, w, l uintptr) uintptr {
+		if m == 0x7f && !legacy {
+			return wnd(h, m, w, l)
+		}
+		return call("DefWindowProcW", h, m, w, l)
+	})
+	wc := dashboardWindowClass(class, instance, procedure, 6)
+	if legacy {
+		wc.Icon, wc.SmallIcon = appIcon, smallAppIcon
+	} else if wc.Icon != 0 || wc.SmallIcon != 0 {
+		t.Fatal("registration reserves the old caption icon slot")
+	}
+	if call("RegisterClassExW", uintptr(unsafe.Pointer(&wc))) == 0 {
+		t.Fatal("cannot register native caption fixture")
+	}
+	t.Cleanup(func() { call("UnregisterClassW", uintptr(unsafe.Pointer(class)), instance) })
+	h := call("CreateWindowExW", mainWindowExStyle, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(utf(mainWindowTitle()))), mainWindowStyle, 70, 100, 560, 180, 0, 0, instance, 0)
+	if h == 0 {
+		t.Fatal("cannot create native caption fixture")
+	}
+	t.Cleanup(func() { call("DestroyWindow", h) })
+	applyDarkTitle(h)
+	if legacy {
+		send(h, 0x80, 1, appIcon)
+		theme := systemUIProc(loadSystemUIDLL("uxtheme.dll"), "SetWindowThemeAttribute")
+		if theme == 0 {
+			t.Skip("legacy caption baseline needs uxtheme")
+		}
+		opt := [2]uint32{2, 2}
+		syscall.SyscallN(theme, h, 1, uintptr(unsafe.Pointer(&opt)), unsafe.Sizeof(opt))
+		call("SetWindowPos", h, 0, 0, 0, 0, 0, 0x37)
+	}
+	return h
+}
+
+func dashboardCaptionIconsFixture(t *testing.T) {
+	t.Helper()
+	big, small := appIcon, smallAppIcon
+	t.Cleanup(func() { appIcon, smallAppIcon = big, small })
+	appIcon = call("LoadImageW", moduleHandle(), 1, 1, 0, 0, 0x8040) // LR_DEFAULTSIZE | LR_SHARED
+	smallAppIcon = call("LoadImageW", moduleHandle(), 1, 1, 16, 16, 0x8000)
+	if appIcon == 0 || smallAppIcon == 0 {
+		t.Fatal("XProxy icon resources not loaded")
+	}
+}
+
+func checkDashboardCaptionContract(t *testing.T, h uintptr) {
+	t.Helper()
+	if got := textOf(h); got != mainWindowTitle() {
+		t.Fatalf("native accessibility caption is %q", got)
+	}
+	for i, want := range []uintptr{smallAppIcon, appIcon, smallAppIcon} {
+		if got := send(h, 0x7f, uintptr(i), uintptr(systemDPI())); got != want {
+			t.Fatalf("WM_GETICON %d: unexpected shell icon", i)
+		}
+	}
+	menu := call("GetSystemMenu", h, 0)
+	for _, cmd := range []uintptr{0xf020, 0xf030, 0xf060} { // SC_MINIMIZE, SC_MAXIMIZE, SC_CLOSE
+		if menu == 0 || uint32(call("GetMenuState", menu, cmd, 0)) == 0xffffffff {
+			t.Fatalf("missing system command %x", cmd)
+		}
+	}
+	if style := call("GetWindowLongPtrW", h, ^uintptr(15)); style&0x00cf0000 != 0x00cf0000 {
+		t.Fatalf("missing native caption, resize frame or window controls: %#x", style)
+	}
+}
+
+func TestDashboardCaptionKeepsNativeShellContract(t *testing.T) {
+	runtime.LockOSThread()
+	t.Cleanup(runtime.UnlockOSThread)
+	dashboardCaptionIconsFixture(t)
+	h := newDashboardCaptionFixture(t, "XProxyNativeCompactCaptionContract", false)
+	checkDashboardCaptionContract(t, h)
+}
+
+// Run explicitly on a composited Windows desktop. It paints only two short-
+// lived, non-activating fixture windows; no XProxy session or settings are read.
+func TestDashboardNativeCaptionInset(t *testing.T) {
+	if os.Getenv("XPROXY_TEST_NATIVE_CAPTION") != "1" {
+		t.Skip("requires an opted-in Windows desktop capture")
+	}
+	runtime.LockOSThread()
+	t.Cleanup(runtime.UnlockOSThread)
+	enableMainDPI()
+	dashboardCaptionIconsFixture(t)
+	capture := func(h uintptr, hideTitle bool, bounds windowRect) []uint32 {
+		t.Helper()
+		if hideTitle {
+			setText(h, "")
+		}
+		call("UpdateWindow", h)
+		syscall.NewLazyDLL("dwmapi.dll").NewProc("DwmFlush").Call()
+		time.Sleep(40 * time.Millisecond)
+		w, height := int(bounds.right-bounds.left), int(bounds.bottom-bounds.top)
+		s := makeTestSurface(t, w, height)
+		defer s.close()
+		if call("PrintWindow", h, s.dc, 2) == 0 {
+			t.Skip("composited non-client capture unavailable")
+		}
+		gdi.NewProc("GdiFlush").Call()
+		return append([]uint32(nil), unsafe.Slice((*uint32)(s.bits), w*height)...)
+	}
+	firstTitlePixel := func(h uintptr, dpi int) int {
+		t.Helper()
+		call("ShowWindow", h, 4) // SW_SHOWNOACTIVATE
+		defer call("ShowWindow", h, 0)
+		var bounds windowRect
+		if call("GetWindowRect", h, uintptr(unsafe.Pointer(&bounds))) == 0 {
+			t.Fatal("cannot read caption fixture bounds")
+		}
+		a := capture(h, false, bounds)
+		b := capture(h, true, bounds)
+		setText(h, mainWindowTitle())
+		w, height := int(bounds.right-bounds.left), int(bounds.bottom-bounds.top)
+		for x := 0; x < w/3; x++ {
+			for y := 0; y < min(height, dpi*45/96); y++ {
+				i := y*w + x
+				if (a[i]^b[i])&0xffffff != 0 {
+					return x
+				}
+			}
+		}
+		t.Fatal("no rendered native title text difference captured")
+		return 0
+	}
+	legacy := newDashboardCaptionFixture(t, "XProxyNativeCaptionBaseline", true)
+	compact := newDashboardCaptionFixture(t, "XProxyNativeCompactCaptionPaint", false)
+	checkDashboardCaptionContract(t, compact)
+	dpi := systemDPI()
+	if p := user.NewProc("GetDpiForWindow"); p.Find() == nil {
+		if actual, _, _ := p.Call(compact); actual != 0 {
+			dpi = int(actual)
+		}
+	}
+	oldX, newX := firstTitlePixel(legacy, dpi), firstTitlePixel(compact, dpi)
+	t.Logf("native title first pixel at %d DPI: legacy x=%d, compact x=%d", dpi, oldX, newX)
+	if oldX-newX < 8*dpi/96 {
+		t.Fatalf("caption did not move reliably toward the left border: %d → %d", oldX, newX)
 	}
 }

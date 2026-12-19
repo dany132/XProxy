@@ -39,7 +39,7 @@ func programRowText(rule Rule, exists bool) (string, string) {
 }
 
 func drawProgramRow(d *drawItem) {
-	outlineFill(d.dc, d.rect, listRowFill(d.item, d.state, false))
+	drawUniformMainListRow(d, int(d.item) < len(displayedPrograms))
 	if int(d.item) >= len(displayedPrograms) {
 		return
 	}
@@ -97,7 +97,7 @@ func copyProgramPath(path string) error {
 }
 
 func drawDashboardSiteRow(d *drawItem) {
-	outlineFill(d.dc, d.rect, listRowFill(d.item, d.state, false))
+	drawUniformMainListRow(d, int(d.item) < len(dashboardSiteRows))
 	if int(d.item) >= len(dashboardSiteRows) {
 		return
 	}

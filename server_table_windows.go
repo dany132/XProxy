@@ -141,7 +141,7 @@ func drawServerRow(d *drawItem) {
 	defer restore()
 	active := int(d.item) < len(state.Profiles) && state.Profiles[d.item].ID == globalServer(state)
 	// Always repaint the background, including empty/short metric cells.
-	outlineFill(d.dc, d.rect, listRowFill(d.item, d.state, active))
+	drawUniformMainListRow(d, int(d.item) < len(state.Profiles))
 	if int(d.item) >= len(state.Profiles) {
 		return
 	}

@@ -349,7 +349,9 @@ func TestPortableSettingsFileAcrossWindowsRoots(t *testing.T) {
 	oldPath := filepath.Join(oldRoot, "Example", "Example.exe")
 	s := State{Profiles: []Profile{p}, Rules: []Rule{{Path: oldPath, ProfileID: p.ID}}, SelectedProfileID: p.ID, Subscriptions: []Subscription{sub}}
 	path := filepath.Join(testDir, "XProxy-settings-portable.xproxy")
-	if err := exportSettingsFile(path, s); err != nil {
+	// Write a fixture in the old credential-bearing format to exercise the
+	// existing importer independently of the new inventory export command.
+	if err := writeLegacySettingsFixture(path, s); err != nil {
 		t.Fatal(err)
 	}
 	exported, err := os.ReadFile(path)
@@ -496,5 +498,40 @@ func TestSavingSitesEnablesAutomaticRoutingWithoutPrompt(t *testing.T) {
 		if active != nil || hasBrowserProxyJournal() {
 			t.Fatal("saving rules while disconnected changed the network session")
 		}
+	}
+}
+
+func writeLegacySettingsFixture(path string, s State) error {
+	if !strings.EqualFold(filepath.Ext(path), ".xproxy") {
+		return fmt.Errorf("Для файла настроек используйте расширение .xproxy")
+	}
+	s.Rules = append([]Rule(nil), s.Rules...)
+	for i := range s.Rules {
+		s.Rules[i].Path = portablePath(s.Rules[i].Path, true)
+	}
+	b, err := encodeBackup(s)
+	if err != nil {
+		return err
+	}
+	defer clear(b)
+	return atomicWrite(path, b)
+}
+
+func TestSettingsInventoryFileUsesSafeJSONExport(t *testing.T) {
+	p, err := parseProfile("socks5://synthetic-user:synthetic-test-secret@example.test:1080#Demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := State{Profiles: []Profile{p}, SelectedProfileID: p.ID}
+	path := filepath.Join(t.TempDir(), "XProxy-list.json")
+	if redacted, err := exportSettingsFile(path, s); err != nil || redacted != 0 {
+		t.Fatalf("inventory export: %d %v", redacted, err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || !bytes.Contains(raw, []byte("xproxy-inventory")) || bytes.Contains(raw, []byte("synthetic-test-secret")) {
+		t.Fatal("the Windows export entry point did not write the safe JSON inventory", err)
+	}
+	if _, err := exportSettingsFile(filepath.Join(t.TempDir(), "old.xproxy"), s); err == nil {
+		t.Fatal("the Windows export entry point accepted a legacy backup extension")
 	}
 }
