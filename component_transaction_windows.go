@@ -23,19 +23,40 @@ var componentInstallOverviewStatus string
 func componentInstallAllowed() bool {
 	return !locked && !busy && !exitRequested && !componentCheckPending &&
 		appUpdateDownloadCancel == nil && appUpdateStopping == nil && !pendingUpdateStartupCopy.pending() &&
-		!browserProxyShuttingDown.Load() && !filterComponentUpdatePending() &&
+		!browserProxyShuttingDown.Load() && !anyFilterComponentUpdatePending() &&
 		(active != nil && active.alive() && !active.updateResumeFailed || active == nil && !hasJournal())
+}
+
+func anyFilterComponentUpdatePending() bool {
+	return filterComponentUpdatePending() || externalFilterComponentUpdatePending()
+}
+
+func recoverPendingFilterComponentUpdates() error {
+	managed, external := filterComponentUpdatePending(), externalFilterComponentUpdatePending()
+	switch {
+	case managed && external:
+		return errors.New("обнаружены два незавершённых обновления ProxiFyre; автоматическое восстановление остановлено")
+	case external:
+		return recoverExternalFilterComponentUpdate()
+	case managed:
+		return recoverFilterComponentUpdate()
+	default:
+		return nil
+	}
 }
 
 // The only entry point is the Components window. Its warning is already
 // visible next to this explicit action; never start from launch/check alone.
 func startComponentInstall(plan componentInstallPlan) {
-	if componentOverviewWindow == 0 || componentOverviewWarnedRun != active ||
-		!componentInstallAllowed() || !plan.available() {
+	owner, current := componentOverviewWindow, active
+	if owner == 0 || call("IsWindowVisible", owner) == 0 || componentOverviewWarnedRun != current ||
+		!componentInstallAllowed() || !plan.available() || plan != componentOverviewRenderedPlan ||
+		componentPlanForOverview(componentOverviewResult, componentOverviewHasFilterSession()) != plan {
+		renderComponentOverview()
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	current, saved := active, cloneState()
+	saved := cloneState()
 	gate := &componentPreparationGate{}
 	target := win
 	componentInstallInProgress = true
@@ -131,9 +152,11 @@ func runComponentInstall(ctx context.Context, current *coreRun, saved State, gat
 	}
 	// Use precisely the versions and digest the user saw. The stagers
 	// independently recheck source, installed version and package bytes.
-	xray, filter := plan.xray, plan.filter
+	xray, filter, externalFilter := plan.xray, plan.filter, plan.externalFilter
+	filterSession := current != nil && baseline.filter != nil && len(saved.Rules) != 0
 	if !plan.available() || xray.Found && !verifiedComponentCoreOffer(xray) ||
-		filter.Found && (!validFilterZipMetadata(filter) || current == nil || baseline.filter == nil || len(saved.Rules) == 0) {
+		filter.Found && (!validFilterZipMetadata(filter) || !filterSession || externalFilter.Found) ||
+		externalFilter.Found && (!externalFilterOffer(externalFilter) || !filterSession || !externalFilterBundleEligible()) {
 		return taskResult{err: errors.New("предложение или сеанс изменились; повторите проверку компонентов")}
 	}
 
@@ -190,11 +213,33 @@ func runComponentInstall(ctx context.Context, current *coreRun, saved State, gat
 			rollback: candidate.rollback, commit: candidate.commit, discard: candidate.discard,
 		})
 	}
+	if externalFilter.Found {
+		candidate, err := stageExternalFilterComponentUpdate(ctx, externalFilter)
+		if cancelled() {
+			if candidate != nil {
+				candidate.discard()
+			}
+			return taskResult{msg: "Обновление компонентов отменено."}
+		}
+		if err != nil {
+			return taskResult{err: fmt.Errorf("установщик ProxiFyre не подготовлен; подключение не менялось: %w", err)}
+		}
+		if candidate == nil {
+			return taskResult{err: errors.New("установщик ProxiFyre не подготовлен; подключение не менялось")}
+		}
+		steps = append(steps, componentUpdateStep{
+			name:     "ProxiFyre " + externalFilter.Latest + " (установщик издателя)",
+			activate: candidate.activate, rollback: candidate.rollback, commit: candidate.commit, discard: candidate.discard,
+		})
+	}
 	hooks := componentTransactionHooks{
 		cancelled: cancelled,
 		preflight: func() error {
-			if filterComponentUpdatePending() {
+			if anyFilterComponentUpdatePending() {
 				return errors.New("сначала восстановите незавершённое обновление ProxiFyre")
+			}
+			if externalFilter.Found && !externalFilterBundleEligible() {
+				return errors.New("отдельная установка ProxiFyre изменилась во время подготовки")
 			}
 			if current == nil {
 				if hasJournal() {

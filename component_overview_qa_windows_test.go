@@ -102,10 +102,10 @@ func TestComponentOverviewControlStatesDoNotAccidentallyInstall(t *testing.T) {
 		wantCheck, wantAction bool
 		wantLabel             string
 	}{
-		{name: "open before result", permitted: true, wantCheck: true, wantLabel: "Обновить компоненты"},
-		{name: "checking suppresses stale verified plan", checking: true, permitted: true, plan: available, wantLabel: "Обновить компоненты"},
-		{name: "verified result enables action only", permitted: true, plan: available, wantCheck: true, wantAction: true, wantLabel: "Обновить компоненты"},
-		{name: "local safety gate suppresses checked offer", plan: available, wantCheck: true, wantLabel: "Обновить компоненты"},
+		{name: "open before result", permitted: true, wantCheck: true, wantLabel: "Обновить всё"},
+		{name: "checking suppresses stale verified plan", checking: true, permitted: true, plan: available, wantLabel: "Обновить всё"},
+		{name: "verified result enables action only", permitted: true, plan: available, wantCheck: true, wantAction: true, wantLabel: "Обновить всё"},
+		{name: "local safety gate suppresses checked offer", plan: available, wantCheck: true, wantLabel: "Обновить всё"},
 		{name: "preparation only allows cancellation", installing: true, phase: componentPhasePreparing, wantAction: true, wantLabel: "Отменить подготовку"},
 		{name: "switch does not allow download or cancel", installing: true, phase: componentPhaseSwitching},
 		{name: "cancelled waits for cleanup", installing: true, phase: componentPhaseCancelled},
@@ -217,5 +217,32 @@ func TestComponentOverviewNativeWindowKeepsOneActionAndOneHandle(t *testing.T) {
 	assert("done with no stale install offer", true, false)
 	if !strings.Contains(textOf(componentOverviewStatus), "Компоненты обновлены") {
 		t.Fatal("completion does not stay visible in the same dialog")
+	}
+}
+
+func TestComponentOverviewExternalBurnRequiresVerifiedOfferAndFilterLease(t *testing.T) {
+	offer := componentUpdate{
+		Current: "2.10.1", Latest: "2.11.0", Found: true,
+		Package: componentAsset{
+			Name: "ProxiFyre-2.11.0-win-x64-setup.exe", Size: 2985256, State: "uploaded",
+			Digest: "sha256:4ffa415134d8ff3983b2cfa594bf7c2460751a97f19cdf7b7d4b7d7f401e5d7e",
+			URL:    "https://github.com/wiresock/ProxiFyre/releases/download/v2.11.0/ProxiFyre-2.11.0-win-x64-setup.exe",
+		},
+	}
+	r := &componentCheckResult{filter: offer, filterExternal: true}
+	if plan := componentPlanForOverview(r, true); !plan.available() || plan.filter.Found || plan.externalFilter != offer {
+		t.Fatalf("the exact official bundle was not offered through the external backend: %+v", plan)
+	}
+	if plan := componentPlanForOverview(r, false); plan.available() {
+		t.Fatal("external upgrade was offered without an active XProxy program lease")
+	}
+	r.filterOwned = true
+	if plan := componentPlanForOverview(r, true); plan.available() {
+		t.Fatal("ambiguous installation ownership allowed an external update")
+	}
+	r.filterOwned = false
+	r.filter.Package.Digest = "sha256:" + strings.Repeat("0", 64)
+	if plan := componentPlanForOverview(r, true); plan.available() {
+		t.Fatal("unapproved external installer digest was offered")
 	}
 }

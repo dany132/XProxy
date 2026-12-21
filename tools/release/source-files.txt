@@ -43,6 +43,9 @@ dns_test.go
 filter_component_update.go
 filter_component_update_test.go
 filter_component_update_windows.go
+filter_external_update.go
+filter_external_update_test.go
+filter_external_update_windows.go
 filter_package.go
 filter_package_windows.go
 filter_package_windows_test.go

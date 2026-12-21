@@ -22,10 +22,10 @@ const (
 )
 
 type componentCheckResult struct {
-	xray, filter componentUpdate
-	local        componentLocalOverview
-	startup      bool
-	filterOwned  bool
+	xray, filter                componentUpdate
+	local                       componentLocalOverview
+	startup                     bool
+	filterOwned, filterExternal bool
 }
 type componentLocalOverview struct {
 	installed, running, filter, geosite, geoip string
@@ -109,32 +109,39 @@ func startComponentUpdateCheck(manual bool) {
 		c := githubComponentClient(false)
 		xout := make(chan componentUpdate, 1)
 		go func() { xout <- getComponentUpdate(ctx, c, xrayRepo, coreVersionForUpdate()) }()
-		f, owned := readComponentFilterOffer(ctx, c)
-		componentChecks <- componentCheckResult{xray: <-xout, filter: f, local: readComponentLocalOverview(runningBinary, f.Current), startup: !manual, filterOwned: owned}
+		f, owned, external := readComponentFilterOffer(ctx, c)
+		componentChecks <- componentCheckResult{xray: <-xout, filter: f, local: readComponentLocalOverview(runningBinary, f.Current), startup: !manual, filterOwned: owned, filterExternal: external}
 		call("PostMessageW", target, wmComponentUpdate, 0, 0)
 	}()
 }
 
-func readComponentFilterOffer(ctx context.Context, c *http.Client) (componentUpdate, bool) {
+func readComponentFilterOffer(ctx context.Context, c *http.Client) (offer componentUpdate, owned, external bool) {
 	service, present, err := inspectService(svcName)
 	if err != nil {
-		return componentUpdate{Issue: "не удалось прочитать состояние службы"}, false
+		return componentUpdate{Issue: "не удалось прочитать состояние службы"}, false, false
 	}
 	if !present {
-		return componentUpdate{}, false
+		return componentUpdate{}, false, false
 	}
 	version, owned := managedFilterVersionForUpdate(service)
 	if !owned {
-		return componentUpdate{Current: filterVersionForUpdate(), Issue: "установлен отдельно от XProxy"}, false
+		if !externalFilterBundleEligible() {
+			return componentUpdate{Current: filterVersionForUpdate(), Issue: "отдельная установка не подтверждена для автоматического обновления"}, false, false
+		}
+		offer = getComponentUpdate(ctx, c, filterRepo, externalFilterFromVersion)
+		if offer.Issue == "" && !externalFilterOffer(offer) {
+			offer.Issue = "установщик для этой пары версий не прошёл проверку"
+		}
+		return offer, false, true
 	}
 	if version == "" {
-		return componentUpdate{Issue: "штатная установка требует проверки или восстановления"}, true
+		return componentUpdate{Issue: "штатная установка требует проверки или восстановления"}, true, false
 	}
-	offer, err := officialFilterZip(ctx, c, version)
+	offer, err = officialFilterZip(ctx, c, version)
 	if err != nil {
 		offer.Issue = err.Error()
 	}
-	return offer, true
+	return offer, true, false
 }
 
 func notifyComponentUpdate(summary string) {
@@ -223,7 +230,7 @@ func showComponentUpdateResult() {
 		xrayVersion = r.xray.Latest
 		available = append(available, "Xray "+xrayVersion)
 	}
-	if r.filterOwned && r.filter.Issue == "" && validFilterZipMetadata(r.filter) {
+	if verifiedManagedFilterOffer(&r) || verifiedExternalFilterOffer(&r) {
 		filterVersion = r.filter.Latest
 		available = append(available, "ProxiFyre "+filterVersion)
 	}
@@ -258,11 +265,12 @@ var componentOverviewClass bool
 var componentOverviewStatus, componentOverviewWarning uintptr
 var componentOverviewXray, componentOverviewGeo, componentOverviewFilter uintptr
 var componentOverviewWarnedRun *coreRun
+var componentOverviewRenderedPlan componentInstallPlan
 
-type componentInstallPlan struct{ xray, filter componentUpdate }
+type componentInstallPlan struct{ xray, filter, externalFilter componentUpdate }
 
 func (p componentInstallPlan) available() bool {
-	return p.xray.Found || p.filter.Found
+	return p.xray.Found || p.filter.Found || p.externalFilter.Found
 }
 
 func verifiedComponentCoreOffer(u componentUpdate) bool {
@@ -274,6 +282,14 @@ func verifiedComponentCoreOffer(u componentUpdate) bool {
 			releaseURL(u.Package.URL, xrayRepo, "/releases/download/"+u.Latest+"/"+xrayWindowsAsset))
 }
 
+func verifiedManagedFilterOffer(r *componentCheckResult) bool {
+	return r != nil && r.filterOwned && !r.filterExternal && r.filter.Issue == "" && validFilterZipMetadata(r.filter)
+}
+
+func verifiedExternalFilterOffer(r *componentCheckResult) bool {
+	return r != nil && r.filterExternal && !r.filterOwned && r.filter.Issue == "" && externalFilterOffer(r.filter)
+}
+
 func componentPlanForOverview(r *componentCheckResult, filterSession bool) componentInstallPlan {
 	var plan componentInstallPlan
 	if r == nil {
@@ -282,8 +298,12 @@ func componentPlanForOverview(r *componentCheckResult, filterSession bool) compo
 	if verifiedComponentCoreOffer(r.xray) {
 		plan.xray = r.xray
 	}
-	if filterSession && r.filterOwned && r.filter.Issue == "" && validFilterZipMetadata(r.filter) {
-		plan.filter = r.filter
+	if filterSession {
+		if verifiedManagedFilterOffer(r) {
+			plan.filter = r.filter
+		} else if verifiedExternalFilterOffer(r) {
+			plan.externalFilter = r.filter
+		}
 	}
 	return plan
 }
@@ -299,7 +319,7 @@ func componentOverviewControls(checking, installInProgress, permitted bool, phas
 			return false, true, "Отменить подготовку"
 		}
 	}
-	return !checking, !checking && permitted && plan.available(), "Обновить компоненты"
+	return !checking, !checking && permitted && plan.available(), "Обновить всё"
 }
 
 func componentOverviewHasFilterSession() bool {
@@ -331,7 +351,7 @@ func renderComponentOverview() {
 		status = "Доступны обновления. Пакеты ещё не скачаны."
 	case componentOverviewResult != nil:
 		r := componentOverviewResult
-		if r.xray.Issue != "" || (r.filterOwned && r.filter.Issue != "") {
+		if r.xray.Issue != "" || ((r.filterOwned || r.filterExternal) && r.filter.Issue != "") {
 			status = "Не удалось подтвердить все обновления. См. сведения по компонентам."
 		} else {
 			status = "Нет обновлений, которые сейчас можно установить."
@@ -352,18 +372,29 @@ func renderComponentOverview() {
 		filter := "Не установлен. При первом подключении программы XProxy предложит настроить фильтр."
 		if r.local.filter != "Служба не установлена" {
 			filter = fmt.Sprintf("Установлен: %s. %s.", r.local.filter, componentOfferSummary(filterRepo, r.filter))
-			if r.filterOwned && r.filter.Issue == "" && validFilterZipMetadata(r.filter) && !plan.filter.Found {
+			if verifiedExternalFilterOffer(r) {
+				filter = fmt.Sprintf("Отдельная установка: %s → %s. Обновляется официальным установщиком ProxiFyre.", r.filter.Current, r.filter.Latest)
+			}
+			if (verifiedManagedFilterOffer(r) || verifiedExternalFilterOffer(r)) && !plan.filter.Found && !plan.externalFilter.Found {
 				filter += "\r\nДля обновления ProxiFyre сначала подключите правило программы."
 			}
 		}
 		setText(componentOverviewFilter, filter)
 	}
-	warning := "Драйвер Windows и сторонние установки не меняются."
+	warning := "Драйвер Windows не обновляется этой кнопкой."
 	if active != nil {
-		warning = "На время установки соединение прервётся. Программы могут выйти в сеть напрямую, звонки могут оборваться."
+		warning = "На время установки соединение прервётся. Трафик может идти напрямую, звонки могут оборваться."
+	}
+	if plan.externalFilter.Found {
+		warning = "Отдельный ProxiFyre обновит официальный установщик. Соединение прервётся, трафик может идти напрямую, звонки могут оборваться."
 	}
 	setText(componentOverviewWarning, warning)
 	componentOverviewWarnedRun = active
+	if componentOverviewWarning != 0 && componentOverviewFilter != 0 {
+		componentOverviewRenderedPlan = plan
+	} else {
+		componentOverviewRenderedPlan = componentInstallPlan{}
+	}
 	checkEnabled, installEnabled, installLabel := componentOverviewControls(componentCheckPending, componentInstallInProgress, componentInstallAllowed(), phase, plan)
 	setEnabled := func(id int, allow bool) {
 		v := uintptr(0)
@@ -399,9 +430,8 @@ func componentOverviewWnd(h, m, w, l uintptr) uintptr {
 		if id == idComponentOverviewInstall {
 			if componentInstallInProgress {
 				cancelComponentInstallFromOverview()
-			} else if componentOverviewWarnedRun == active {
-				plan := componentPlanForOverview(componentOverviewResult, componentOverviewHasFilterSession())
-				startComponentInstall(plan)
+			} else if componentOverviewWarnedRun == active && l == call("GetDlgItem", h, idComponentOverviewInstall) {
+				startComponentInstall(componentOverviewRenderedPlan)
 			} else {
 				// Display the interruption warning for a newly changed
 				// session before accepting an install click.
@@ -419,6 +449,7 @@ func componentOverviewWnd(h, m, w, l uintptr) uintptr {
 	case 2:
 		componentOverviewWindow = 0
 		componentOverviewWarnedRun = nil
+		componentOverviewRenderedPlan = componentInstallPlan{}
 		return 0
 	}
 	return call("DefWindowProcW", h, m, w, l)
@@ -461,7 +492,7 @@ func createComponentUpdateDialog(owner uintptr) bool {
 	componentOverviewStatus = add("STATIC", "", 0, 24, 320, 715, 40, 0)
 	componentOverviewWarning = add("STATIC", "", 0, 24, 367, 715, 51, 0)
 	add("BUTTON", "Проверить обновления", 0x1000b, 24, 428, 255, 36, idComponentOverviewCheck)
-	add("BUTTON", "Обновить компоненты", 0x1000b, 292, 428, 276, 36, idComponentOverviewInstall)
+	add("BUTTON", "Обновить всё", 0x1000b, 292, 428, 276, 36, idComponentOverviewInstall)
 	add("BUTTON", "Закрыть", 0x1000b, 582, 428, 155, 36, idComponentOverviewClose)
 	renderComponentOverview()
 	return true

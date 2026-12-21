@@ -662,9 +662,9 @@ func handle(id int) {
 	case idHelp:
 		message("Добавьте ссылки, выберите сервер и добавьте EXE из файла или запущенных программ. Поиск по списку: Ctrl+F; закрыть и сбросить: Esc. Чтобы поменять сервер для всего списка, выберите его и нажмите «Выбрать». При добавлении или удалении программы XProxy сам переподключает фильтр.\n\nПункты TCP-пинг, HTTPS-пинг и «Скорость загрузки» в меню «Проверки» проверяют все серверы по очереди. «Проверить всё» запускает все проверки. Замер загрузки использует до 100 МБ на сервер. Журнал показывает адреса запросов и ошибки соединения. Экспорт сохраняет перечень серверов, программ и правил сайтов в JSON без учётных данных. Этот список не заменяет резервную копию. Для переноса подключений на другой ПК выберите «Экспорт для переноса». В этом файле данные доступа не зашифрованы. Импорт принимает JSON для восстановления правил и файлы .xproxy для переноса подключений. Открывайте только доверенные файлы.\n\nПри первом подключении XProxy подготовит Xray и сетевой фильтр. Нужные пакеты, которых нет в сборке, скачиваются с сайтов издателей с проверкой SHA-256. Для этой загрузки нужен интернет.\n\nSOCKS5: socks5://user:password@host:1080#Name\n\nПеред подключением закройте другие программы перехвата трафика. DNS и ICMP могут идти напрямую. Kill Switch отсутствует.\n\nЕсли правила сайтов работают в Edge, но не в Chrome, проверьте расширения, которые задают собственный прокси (например, SmartProxy). Они могут переопределять параметры Windows.", 0x40)
 	case idStart:
-		if filterComponentUpdatePending() {
+		if anyFilterComponentUpdatePending() {
 			task(func() taskResult {
-				if err := recoverFilterComponentUpdate(); err != nil {
+				if err := recoverPendingFilterComponentUpdates(); err != nil {
 					return taskResult{err: fmt.Errorf("не удалось завершить восстановление ProxiFyre: %w", err)}
 				}
 				return taskResult{msg: "Обновление ProxiFyre восстановлено. Нажмите «Подключить» ещё раз."}
@@ -1180,7 +1180,7 @@ func main() {
 	}
 	checkComponentsInJournal()
 	// Snapshot unresolved recovery before starting any asynchronous work.
-	filterRecoveryPending := filterComponentUpdatePending()
+	filterRecoveryPending := anyFilterComponentUpdatePending()
 	resumeAllowed := updateResumeIntended && !locked && browserRestoreError == nil && !pendingBrowserRecovery && !hasJournal() && !filterRecoveryPending
 	if !locked {
 		saved := cloneState()
@@ -1191,7 +1191,7 @@ func main() {
 					return taskResult{err: fmt.Errorf("Не удалось восстановить прежний сеанс: %w", err)}
 				}
 				if filterRecoveryPending {
-					if err := recoverFilterComponentUpdate(); err != nil {
+					if err := recoverPendingFilterComponentUpdates(); err != nil {
 						return taskResult{err: fmt.Errorf("Не удалось восстановить обновление ProxiFyre: %w", err)}
 					}
 				}
