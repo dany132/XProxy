@@ -13,24 +13,30 @@ import (
 	"unsafe"
 )
 
+func backupFileFilter(saving bool) []uint16 {
+	label, pattern := "Настройки XProxy (*.json; *.xproxy)", "*.json;*.xproxy"
+	if saving {
+		label, pattern = "Список серверов и правил (*.json)", "*.json"
+	}
+	filter, _ := syscall.UTF16FromString(label)
+	p, _ := syscall.UTF16FromString(pattern)
+	return append(append(filter, p...), 0)
+}
+
 func chooseBackup(saving bool) string {
 	f := make([]uint16, 32768)
-	label, pattern, ext := "Настройки XProxy (*.xproxy)", "*.xproxy", "xproxy"
+	filter := backupFileFilter(saving)
+	ext := "json"
 	name := "GetOpenFileNameW"
 	title := "Импорт настроек из доверенного файла"
 	flags := uint32(0x80000 | 0x800 | 0x8 | 0x1000)
 	if saving {
-		label, pattern, ext = "Список серверов и правил (*.json)", "*.json", "json"
 		initial, _ := syscall.UTF16FromString("XProxy-list.json")
 		copy(f, initial)
 		name = "GetSaveFileNameW"
 		title = "Экспорт списка без данных доступа"
 		flags = 0x80000 | 0x800 | 0x8 | 2
 	}
-	filter, _ := syscall.UTF16FromString(label)
-	p, _ := syscall.UTF16FromString(pattern)
-	filter = append(filter, p...)
-	filter = append(filter, 0)
 	o := openFile{Owner: win, Title: utf(title), Filter: &filter[0], File: &f[0], MaxFile: uint32(len(f)), DefExt: utf(ext), Flags: flags}
 	o.Size = uint32(unsafe.Sizeof(o))
 	if r, _, _ := comdlg.NewProc(name).Call(uintptr(unsafe.Pointer(&o))); r == 0 {
@@ -140,6 +146,75 @@ func mergeBackup(current, imported State) (State, int, error) {
 	return withGlobalServer(current, chosen), skipped, nil
 }
 
+// Import the inventory's displayable data only. It never contained passwords,
+// subscription links, transports or other application settings.
+func mergeSettingsInventory(current State, in settingsInventory) (State, int, int, error) {
+	missingServers := 0
+	for _, server := range in.Servers {
+		if findInventoryProfile(server, current.Profiles) == "" {
+			missingServers++
+		}
+	}
+	visible := func(values []string) []string {
+		var out []string
+		for _, value := range values {
+			if value != inventoryHidden {
+				out = append(out, value)
+			}
+		}
+		return out
+	}
+	payload := State{
+		Sites: SiteRules{Categories: visible(in.SiteRules.GeoSite), Domains: visible(in.SiteRules.Domains), IPGroups: visible(in.SiteRules.GeoIP)},
+	}
+	normalized, err := payload.Sites.normalized()
+	if err != nil {
+		return current, 0, 0, err
+	}
+	ignoredRules := 0
+	for _, rule := range in.ProgramRules {
+		path := portablePath(rule.Path, false)
+		if rule.Path == inventoryHidden || validateProgramRuleExecutable(path, ownExe) != nil {
+			ignoredRules++
+			continue
+		}
+		payload.Rules = append(payload.Rules, Rule{Path: path})
+	}
+	sites := current.Sites
+	// Apply the limits to distinct entries, so importing a complete list twice
+	// succeeds even when the file contains the maximum number of site rules.
+	union := func(existing, incoming []string) []string {
+		out := append([]string(nil), existing...)
+		seen := make(map[string]bool, len(existing)+len(incoming))
+		for _, value := range existing {
+			seen[value] = true
+		}
+		for _, value := range incoming {
+			if !seen[value] {
+				out = append(out, value)
+				seen[value] = true
+			}
+		}
+		return out
+	}
+	if sites.Categories, err = normalizeSiteList(union(sites.Categories, normalized.Categories), true); err != nil {
+		return current, 0, 0, err
+	}
+	if sites.Domains, err = normalizeSiteList(union(sites.Domains, normalized.Domains), false); err != nil {
+		return current, 0, 0, err
+	}
+	if sites.IPGroups, err = normalizeGeoIPGroups(union(sites.IPGroups, normalized.IPGroups)); err != nil {
+		return current, 0, 0, err
+	}
+	payload.Sites = SiteRules{}
+	next, duplicates, err := mergeBackup(current, payload)
+	if err != nil {
+		return current, 0, 0, err
+	}
+	next.Sites = sites
+	return next, missingServers, ignoredRules + duplicates, nil
+}
+
 func exportSettingsFile(path string, s State) (int, error) {
 	if !strings.EqualFold(filepath.Ext(path), ".json") {
 		return 0, fmt.Errorf("Для списка серверов и правил используйте расширение .json")
@@ -169,11 +244,24 @@ func importSettingsFile(path string, s State) taskResult {
 		return taskResult{err: err}
 	}
 	defer clear(b)
-	imported, err := openBackup(b)
-	if err != nil {
-		return taskResult{err: err}
+	inventory := bytes.HasPrefix(bytes.TrimSpace(bytes.TrimPrefix(b, []byte{0xef, 0xbb, 0xbf})), []byte("{"))
+	var next State
+	var skipped, missingServers int
+	if inventory {
+		var in settingsInventory
+		in, err = decodeSettingsInventory(b)
+		if err != nil {
+			return taskResult{err: err}
+		}
+		next, missingServers, skipped, err = mergeSettingsInventory(s, in)
+	} else {
+		var imported State
+		imported, err = openBackup(b)
+		if err != nil {
+			return taskResult{err: err}
+		}
+		next, skipped, err = mergeBackup(s, imported)
 	}
-	next, skipped, err := mergeBackup(s, imported)
 	if err == nil {
 		// Identity claims are never imported from a portable file.
 		// Confirm any package rules against this PC before saving them.
@@ -184,8 +272,15 @@ func importSettingsFile(path string, s State) taskResult {
 		return taskResult{err: err}
 	}
 	msg := fmt.Sprintf("Импортировано: подключений %d, программ %d", len(next.Profiles)-len(s.Profiles), len(next.Rules)-len(s.Rules))
+	if inventory {
+		msg = fmt.Sprintf("Импорт JSON: программ добавлено %d, правил сайтов добавлено %d. Текущий сервер и режим сайтов не изменены.",
+			len(next.Rules)-len(s.Rules), len(next.Sites.Categories)+len(next.Sites.Domains)+len(next.Sites.IPGroups)-len(s.Sites.Categories)-len(s.Sites.Domains)-len(s.Sites.IPGroups))
+		if missingServers > 0 {
+			msg += fmt.Sprintf(" Серверов нужно добавить вручную: %d. JSON не содержит данных подключения.", missingServers)
+		}
+	}
 	if skipped != 0 {
-		msg += fmt.Sprintf(". Уже настроенных программ: %d", skipped)
+		msg += fmt.Sprintf(". Пропущено правил программ: %d", skipped)
 	}
 	return taskResult{msg: msg, newState: &next}
 }

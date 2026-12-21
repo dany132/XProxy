@@ -9,6 +9,7 @@ app_update_test.go
 app_update_ui_windows.go
 app_version.go
 backup.go
+backup_import_windows_test.go
 backup_test.go
 backup_windows.go
 browser_https_windows_test.go

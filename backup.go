@@ -267,7 +267,7 @@ func backupKeys(m obj, allowed ...string) bool {
 	return true
 }
 
-// This inventory is not an import format or a backup. Its explicit projection
+// This inventory is not a full backup. Its explicit projection
 // prevents source profiles, imported settings, and future State fields from
 // silently becoming part of the readable export.
 type settingsInventory struct {
@@ -298,6 +298,70 @@ type inventorySiteRules struct {
 	GeoSite []string `json:"geosite"`
 	Domains []string `json:"domains"`
 	GeoIP   []string `json:"geoip"`
+}
+
+// decodeSettingsInventory recognizes the exact format exported by XProxy 0.7.14.
+func decodeSettingsInventory(b []byte) (settingsInventory, error) {
+	if len(b) > backupLimit {
+		return settingsInventory{}, fmt.Errorf("Файл настроек слишком велик")
+	}
+	b = bytes.TrimPrefix(b, []byte{0xef, 0xbb, 0xbf})
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	var in *settingsInventory
+	if err := dec.Decode(&in); err != nil || in == nil || dec.Decode(new(any)) != io.EOF ||
+		in.Format != "xproxy-inventory" || in.Version != 1 || in.RedactedFields < 0 ||
+		len(in.Servers) > backupMaxEntries || len(in.ProgramRules) > backupMaxEntries {
+		return settingsInventory{}, errInvalidBackup
+	}
+	ids := make(map[string]bool, len(in.Servers))
+	for _, server := range in.Servers {
+		if server.ID == "" || ids[server.ID] {
+			return settingsInventory{}, errInvalidBackup
+		}
+		ids[server.ID] = true
+	}
+	if in.GlobalServerID != "" && !ids[in.GlobalServerID] {
+		return settingsInventory{}, errInvalidBackup
+	}
+	for _, rule := range in.ProgramRules {
+		if rule.ServerID != "" && !ids[rule.ServerID] {
+			return settingsInventory{}, errInvalidBackup
+		}
+	}
+	return *in, nil
+}
+
+// An inventory contains endpoints, not connection configurations. Never
+// synthesize an unauthenticated or plaintext profile from the public endpoint.
+func findInventoryProfile(server inventoryServer, profiles []Profile) string {
+	if server.Port == nil || *server.Port < 1 || *server.Port > 65535 ||
+		!inventoryAddress(server.Address) || server.Type == "Неизвестный" {
+		return ""
+	}
+	var only Profile
+	var named Profile
+	matches, namedMatches := 0, 0
+	for _, p := range profiles {
+		sameAddress := strings.EqualFold(p.Host, server.Address)
+		if a, b := net.ParseIP(p.Host), net.ParseIP(server.Address); a != nil && b != nil {
+			sameAddress = a.Equal(b)
+		}
+		if !sameAddress || p.Port != *server.Port || inventoryServerType(p) != server.Type {
+			continue
+		}
+		only, matches = p, matches+1
+		if p.Name == server.Name {
+			named, namedMatches = p, namedMatches+1
+		}
+	}
+	if namedMatches == 1 {
+		return named.ID
+	}
+	if matches == 1 {
+		return only.ID
+	}
+	return ""
 }
 
 const inventoryHidden = "[скрыто]"
