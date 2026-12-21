@@ -82,7 +82,19 @@ func TestAutoGeoSiteHTTPSWithAppRules(t *testing.T) {
 		Sites: SiteRules{Enabled: true, AutoBrowser: true, Categories: []string{"test-fixture"}},
 		Rules: []Rule{{Path: `C:\Fixture\AnotherApp.exe`, ProfileID: profile.ID}},
 	}
-	run, filter, err := startCore(s, []string{profile.ID})
+	transfer := filepath.Join(t.TempDir(), "XProxy-transfer.xproxy")
+	if err := exportFullSettingsFile(transfer, s); err != nil {
+		t.Fatal(err)
+	}
+	imported := importSettingsFile(transfer, State{})
+	if imported.err != nil || imported.newState == nil {
+		t.Fatalf("full settings transfer failed: %v", imported.err)
+	}
+	s, err = loadState()
+	if err != nil || !s.Sites.Enabled || !s.Sites.AutoBrowser || globalServer(s) == "" || len(s.Rules) != 1 {
+		t.Fatalf("saved transfer cannot immediately route websites and applications: %v", err)
+	}
+	run, filter, err := startCore(s, []string{globalServer(s)})
 	if err != nil {
 		t.Fatal(err)
 	}

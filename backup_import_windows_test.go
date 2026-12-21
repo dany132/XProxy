@@ -45,7 +45,7 @@ func TestSettingsInventoryImportExport(t *testing.T) {
 		t.Fatalf("import of exported JSON failed: %v", result.err)
 	}
 	got := *result.newState
-	if len(got.Profiles) != 0 || got.SelectedProfileID != "" || got.Sites.Enabled ||
+	if len(got.Profiles) != 0 || got.SelectedProfileID != "" || !got.Sites.Enabled || !got.Sites.AutoBrowser ||
 		got.Sites.Port != 34000 || !reflect.DeepEqual(got.Sites.Domains, []string{"existing.example", "fixture.example"}) ||
 		len(got.Rules) != 1 || got.Rules[0].Path != src.Rules[0].Path ||
 		!strings.Contains(result.msg, "Серверов нужно добавить вручную: 1") {
@@ -77,5 +77,53 @@ func TestSettingsInventoryReimportAtSiteLimit(t *testing.T) {
 	next, _, _, err := mergeSettingsInventory(existing, in)
 	if err != nil || !reflect.DeepEqual(next.Sites.Domains, domains) {
 		t.Fatalf("reimport of max-size site rules changed the result: %v", err)
+	}
+}
+
+func TestFullTransferRebasesPathsAndRegeneratesLocalPassword(t *testing.T) {
+	dir := t.TempDir()
+	localAppData := filepath.Join(dir, "Local")
+	if err := os.Mkdir(localAppData, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOCALAPPDATA", localAppData)
+	sourceHome := filepath.Join(dir, "Source")
+	targetHome := filepath.Join(dir, "Destination")
+	t.Setenv("USERPROFILE", sourceHome)
+	profile, err := parseProfile("socks5://portable-user:portable-password@proxy.example.test:1080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldPassword, err := sitePassword()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootRelative := filepath.Join("Tools", "app.exe")
+	source := State{
+		Profiles: []Profile{profile}, SelectedProfileID: profile.ID,
+		Rules: []Rule{{Path: filepath.Join(sourceHome, rootRelative), ProfileID: profile.ID}},
+		Sites: SiteRules{Enabled: true, Domains: []string{"fixture.example"}, Password: oldPassword, Port: 34726},
+	}
+	file := filepath.Join(dir, "transfer.xproxy")
+	if err := exportFullSettingsFile(file, source); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("USERPROFILE", targetHome)
+	got := importSettingsFile(file, State{})
+	if got.err != nil || got.newState == nil {
+		t.Fatalf("full import: %v", got.err)
+	}
+	s := *got.newState
+	if len(s.Profiles) != 1 || !reflect.DeepEqual(jsonBytes(s.Profiles[0].Outbound), jsonBytes(profile.Outbound)) ||
+		globalServer(s) != s.Profiles[0].ID || len(s.Rules) != 1 ||
+		s.Rules[0].Path != filepath.Join(targetHome, rootRelative) || s.Rules[0].ProfileID != globalServer(s) {
+		t.Fatal("full transfer did not restore the authenticated server and rebase the program path")
+	}
+	if !s.Sites.Enabled || s.Sites.AutoBrowser || s.Sites.Password == oldPassword || s.Sites.Password == "" || s.Sites.Port == source.Sites.Port {
+		t.Fatal("manual site proxy did not get new machine-local credentials")
+	}
+	again := importSettingsFile(file, s)
+	if again.err != nil || again.newState == nil || !reflect.DeepEqual(s, *again.newState) {
+		t.Fatalf("full reimport was not idempotent: %v", again.err)
 	}
 }

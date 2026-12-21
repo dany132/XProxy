@@ -18,12 +18,16 @@ func backupFileFilter(saving bool) []uint16 {
 	if saving {
 		label, pattern = "Список серверов и правил (*.json)", "*.json"
 	}
+	return backupDialogFilter(label, pattern)
+}
+
+func backupDialogFilter(label, pattern string) []uint16 {
 	filter, _ := syscall.UTF16FromString(label)
 	p, _ := syscall.UTF16FromString(pattern)
 	return append(append(filter, p...), 0)
 }
 
-func chooseBackup(saving bool) string {
+func chooseBackup(saving, full bool) string {
 	f := make([]uint16, 32768)
 	filter := backupFileFilter(saving)
 	ext := "json"
@@ -31,13 +35,19 @@ func chooseBackup(saving bool) string {
 	title := "Импорт настроек из доверенного файла"
 	flags := uint32(0x80000 | 0x800 | 0x8 | 0x1000)
 	if saving {
-		initial, _ := syscall.UTF16FromString("XProxy-list.json")
-		copy(f, initial)
+		filename := "XProxy-list.json"
 		name = "GetSaveFileNameW"
 		title = "Экспорт списка без данных доступа"
 		flags = 0x80000 | 0x800 | 0x8 | 2
+		if full {
+			ext, filename = "xproxy", "XProxy-transfer.xproxy"
+			filter = backupDialogFilter("Полный перенос XProxy (*.xproxy)", "*.xproxy")
+			title = "Экспорт для переноса на другой ПК"
+		}
+		initial, _ := syscall.UTF16FromString(filename)
+		copy(f, initial)
 	}
-	o := openFile{Owner: win, Title: utf(title), Filter: &filter[0], File: &f[0], MaxFile: uint32(len(f)), DefExt: utf(ext), Flags: flags}
+	o := openFile{Owner: win, Title: utf(title), Filter: &filter[0], FilterIndex: 1, File: &f[0], MaxFile: uint32(len(f)), DefExt: utf(ext), Flags: flags}
 	o.Size = uint32(unsafe.Sizeof(o))
 	if r, _, _ := comdlg.NewProc(name).Call(uintptr(unsafe.Pointer(&o))); r == 0 {
 		return ""
@@ -45,7 +55,7 @@ func chooseBackup(saving bool) string {
 	return syscall.UTF16ToString(f)
 }
 
-var portableRoots = []string{"LOCALAPPDATA", "APPDATA", "ProgramFiles", "ProgramFiles(x86)"}
+var portableRoots = []string{"LOCALAPPDATA", "APPDATA", "ProgramFiles", "ProgramFiles(x86)", "USERPROFILE"}
 
 func portablePath(path string, exporting bool) string {
 	for _, key := range portableRoots {
@@ -180,7 +190,35 @@ func mergeSettingsInventory(current State, in settingsInventory) (State, int, in
 		}
 		payload.Rules = append(payload.Rules, Rule{Path: path})
 	}
-	sites := current.Sites
+	sites, err := mergeImportedSiteLists(current.Sites, normalized)
+	if err != nil {
+		return current, 0, 0, err
+	}
+	if in.SiteRules.Enabled && !sites.Enabled && countSiteRules(normalized) != 0 {
+		sites.Enabled = true
+		if !sites.AutoBrowser && sites.Password == "" {
+			sites.AutoBrowser = true
+		}
+	}
+	payload.Sites = SiteRules{}
+	next, duplicates, err := mergeBackup(current, payload)
+	if err != nil {
+		return current, 0, 0, err
+	}
+	next.Sites = sites
+	return next, missingServers, ignoredRules + duplicates, nil
+}
+
+func countSiteRules(s SiteRules) int {
+	return len(s.Categories) + len(s.Domains) + len(s.IPGroups)
+}
+
+func mergeImportedSiteLists(sites, imported SiteRules) (SiteRules, error) {
+	// Normalize the incoming lists without imposing local password/port rules.
+	input, err := (SiteRules{Categories: imported.Categories, Domains: imported.Domains, IPGroups: imported.IPGroups}).normalized()
+	if err != nil {
+		return SiteRules{}, err
+	}
 	// Apply the limits to distinct entries, so importing a complete list twice
 	// succeeds even when the file contains the maximum number of site rules.
 	union := func(existing, incoming []string) []string {
@@ -197,22 +235,65 @@ func mergeSettingsInventory(current State, in settingsInventory) (State, int, in
 		}
 		return out
 	}
-	if sites.Categories, err = normalizeSiteList(union(sites.Categories, normalized.Categories), true); err != nil {
-		return current, 0, 0, err
+	if sites.Categories, err = normalizeSiteList(union(sites.Categories, input.Categories), true); err != nil {
+		return SiteRules{}, err
 	}
-	if sites.Domains, err = normalizeSiteList(union(sites.Domains, normalized.Domains), false); err != nil {
-		return current, 0, 0, err
+	if sites.Domains, err = normalizeSiteList(union(sites.Domains, input.Domains), false); err != nil {
+		return SiteRules{}, err
 	}
-	if sites.IPGroups, err = normalizeGeoIPGroups(union(sites.IPGroups, normalized.IPGroups)); err != nil {
-		return current, 0, 0, err
+	if sites.IPGroups, err = normalizeGeoIPGroups(union(sites.IPGroups, input.IPGroups)); err != nil {
+		return SiteRules{}, err
 	}
-	payload.Sites = SiteRules{}
-	next, duplicates, err := mergeBackup(current, payload)
+	return sites, nil
+}
+
+func mergeFullSettings(current, imported State) (State, int, error) {
+	sites, err := mergeImportedSiteLists(current.Sites, imported.Sites)
 	if err != nil {
-		return current, 0, 0, err
+		return current, 0, err
+	}
+	// Keep any pre-existing local setup. Only a fresh site configuration
+	// adopts the source mode; a manual setup always has its own local password.
+	if !current.Sites.Enabled && !current.Sites.AutoBrowser && current.Sites.Password == "" {
+		sites.Enabled, sites.AutoBrowser = imported.Sites.Enabled, imported.Sites.AutoBrowser
+		if sites.Enabled && !sites.AutoBrowser {
+			sites.Password, err = sitePassword()
+			if err != nil {
+				return current, 0, err
+			}
+		}
+	}
+	// Validate the local configuration without assigning a default port here.
+	if _, err := sites.normalized(); err != nil {
+		return current, 0, err
+	}
+	selected := globalServer(current)
+	imported.Sites = SiteRules{}
+	next, skipped, err := mergeBackup(current, imported)
+	if err != nil {
+		return current, 0, err
 	}
 	next.Sites = sites
-	return next, missingServers, ignoredRules + duplicates, nil
+	if selected != "" {
+		next = withGlobalServer(next, selected)
+	}
+	return next, skipped, nil
+}
+
+func exportFullSettingsFile(path string, s State) error {
+	if !strings.EqualFold(filepath.Ext(path), ".xproxy") {
+		return fmt.Errorf("Для полного переноса используйте расширение .xproxy")
+	}
+	s = withGlobalServer(s, globalServer(s))
+	for i := range s.Rules {
+		s.Rules[i].Path = portablePath(s.Rules[i].Path, true)
+	}
+	b, err := encodeFullBackup(s)
+	if err != nil {
+		return err
+	}
+	defer clear(b)
+	return atomicWrite(path, b)
 }
 
 func exportSettingsFile(path string, s State) (int, error) {
@@ -245,6 +326,7 @@ func importSettingsFile(path string, s State) taskResult {
 	}
 	defer clear(b)
 	inventory := bytes.HasPrefix(bytes.TrimSpace(bytes.TrimPrefix(b, []byte{0xef, 0xbb, 0xbf})), []byte("{"))
+	full := bytes.HasPrefix(b, []byte(fullBackupHeader))
 	var next State
 	var skipped, missingServers int
 	if inventory {
@@ -260,7 +342,11 @@ func importSettingsFile(path string, s State) taskResult {
 		if err != nil {
 			return taskResult{err: err}
 		}
-		next, skipped, err = mergeBackup(s, imported)
+		if full {
+			next, skipped, err = mergeFullSettings(s, imported)
+		} else {
+			next, skipped, err = mergeBackup(s, imported)
+		}
 	}
 	if err == nil {
 		// Identity claims are never imported from a portable file.
@@ -273,10 +359,19 @@ func importSettingsFile(path string, s State) taskResult {
 	}
 	msg := fmt.Sprintf("Импортировано: подключений %d, программ %d", len(next.Profiles)-len(s.Profiles), len(next.Rules)-len(s.Rules))
 	if inventory {
-		msg = fmt.Sprintf("Импорт JSON: программ добавлено %d, правил сайтов добавлено %d. Текущий сервер и режим сайтов не изменены.",
-			len(next.Rules)-len(s.Rules), len(next.Sites.Categories)+len(next.Sites.Domains)+len(next.Sites.IPGroups)-len(s.Sites.Categories)-len(s.Sites.Domains)-len(s.Sites.IPGroups))
+		msg = fmt.Sprintf("Импорт JSON: программ добавлено %d, правил сайтов добавлено %d. Текущий сервер не изменён.",
+			len(next.Rules)-len(s.Rules), countSiteRules(next.Sites)-countSiteRules(s.Sites))
 		if missingServers > 0 {
 			msg += fmt.Sprintf(" Серверов нужно добавить вручную: %d. JSON не содержит данных подключения.", missingServers)
+		}
+	}
+	if !s.Sites.Enabled && next.Sites.Enabled {
+		msg += " Правила сайтов включены; нажимать «Сохранить» не нужно."
+		if globalServer(next) == "" {
+			msg += " Для подключения сначала добавьте и выберите сервер."
+		}
+		if !next.Sites.AutoBrowser && next.Sites.Password != s.Sites.Password {
+			msg += " Для ручного прокси создан новый локальный пароль."
 		}
 	}
 	if skipped != 0 {
@@ -285,13 +380,24 @@ func importSettingsFile(path string, s State) taskResult {
 	return taskResult{msg: msg, newState: &next}
 }
 
-func transferSettings(saving bool) {
-	path := chooseBackup(saving)
+func transferSettings(saving, full bool) {
+	const yes = 6
+	const yesNoWarningDefaultNo = 0x134
+	if full && message("Файл полного переноса будет содержать пароли и ключи серверов, а также ссылки подписок без шифрования. Храните его как пароль и не отправляйте посторонним. Продолжить?", yesNoWarningDefaultNo) != yes {
+		return
+	}
+	path := chooseBackup(saving, full)
 	if path == "" {
 		return
 	}
 	s := cloneState()
 	task(func() taskResult {
+		if full {
+			if err := exportFullSettingsFile(path, s); err != nil {
+				return taskResult{err: err}
+			}
+			return taskResult{msg: "Файл полного переноса сохранён. Не передавайте его посторонним."}
+		}
 		if saving {
 			redacted, err := exportSettingsFile(path, s)
 			if err != nil {

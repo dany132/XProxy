@@ -227,13 +227,14 @@ func settingsMenuItems() []menuItem {
 		importer.flags |= 3
 	}
 	exporter := item(idExport, "Экспорт…")
+	fullExporter := item(idExportFull, "Экспорт для переноса…")
 	dns := checked(idDNSSettings, "DNS через прокси…", state.DNS.Enabled)
 	route := checked(idCheckRoute, "Проверять маршрут в фоне…", prefs.CheckRoute)
 	subscriptions := item(idSubscriptionsDialog, "Подписки…")
 	sites := checked(idSiteRules, "Правила сайтов (GeoSite)…", state.Sites.Enabled)
 	pkg := item(idPrepareFilterPackage, "Подготовить пакет ProxiFyre…")
 	if unavailable {
-		for _, row := range []*menuItem{&exporter, &dns, &route, &subscriptions, &sites, &pkg} {
+		for _, row := range []*menuItem{&exporter, &fullExporter, &dns, &route, &subscriptions, &sites, &pkg} {
 			row.flags |= 3
 		}
 	}
@@ -241,7 +242,7 @@ func settingsMenuItems() []menuItem {
 	items := []menuItem{
 		auto, minimized, connect, sep,
 		subscriptions, dns, sites, sep,
-		importer, exporter, sep,
+		importer, exporter, fullExporter, sep,
 		item(idCheckComponents, "Проверить компоненты"), item(idComponentUpdates, componentUpdateMenuLabel()), pkg,
 	}
 	if _, _, ok := selectedCoreUpdate(); ok {
@@ -307,7 +308,7 @@ func settingsMenu() {
 		openEditor(true)
 	case idSiteRules:
 		openSiteRules()
-	case idImport, idExport, idHelp:
+	case idImport, idExport, idExportFull, idHelp:
 		handle(id)
 	case idCheckComponents:
 		checkComponentsInJournal()

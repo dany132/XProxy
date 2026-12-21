@@ -74,7 +74,7 @@ func TestSettingsMenuGroupOrderAndExportLabel(t *testing.T) {
 	want := []int{
 		idAutoStart, idStartupTray, idAutoConnect, 0,
 		idSubscriptionsDialog, idDNSSettings, idSiteRules, 0,
-		idImport, idExport, 0,
+		idImport, idExport, idExportFull, 0,
 		idCheckComponents, idComponentUpdates, idPrepareFilterPackage, 0,
 		idAppUpdate, 0, idDiagnostics, idCheckRoute, idHelp,
 	}

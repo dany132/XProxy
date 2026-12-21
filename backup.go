@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 )
 
+const fullBackupHeader = "XPROXY-BACKUP-3\n"
 const backupHeader = "XPROXY-BACKUP-2\n"
 const legacyBackupHeader = "XPROXY-BACKUP-1\n"
 const backupLimit = 8 << 20
@@ -44,7 +45,21 @@ type portableBackup struct {
 	Sites             portableSiteRules
 }
 
+type portableFullBackup struct {
+	portableBackup
+	SiteEnabled     bool
+	SiteAutoBrowser bool
+}
+
 func encodeBackup(s State) ([]byte, error) {
+	return encodePortableBackup(s, false)
+}
+
+func encodeFullBackup(s State) ([]byte, error) {
+	return encodePortableBackup(s, true)
+}
+
+func encodePortableBackup(s State, full bool) ([]byte, error) {
 	if len(s.Profiles) > backupMaxEntries || len(s.Rules) > backupMaxEntries {
 		return nil, fmt.Errorf("Слишком много подключений или правил для одного файла")
 	}
@@ -53,15 +68,29 @@ func encodeBackup(s State) ([]byte, error) {
 		DNS: s.DNS, Subscriptions: s.Subscriptions,
 		Sites: portableSiteRules{Categories: s.Sites.Categories, Domains: s.Sites.Domains, IPGroups: s.Sites.IPGroups},
 	}
-	b, err := json.Marshal(out)
+	var payload any = out
+	header := backupHeader
+	if full {
+		header = fullBackupHeader
+		payload = portableFullBackup{portableBackup: out, SiteEnabled: s.Sites.Enabled, SiteAutoBrowser: s.Sites.AutoBrowser}
+	}
+	b, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
 	defer clear(b)
-	if len(b) > backupLimit-len(backupHeader) {
+	if len(b) > backupLimit-len(header) {
 		return nil, fmt.Errorf("Настройки слишком велики для одного файла")
 	}
-	return append([]byte(backupHeader), b...), nil
+	encoded := append([]byte(header), b...)
+	if full {
+		// Check the new file with the same strict decoder used on the other PC.
+		if _, err := openBackup(encoded); err != nil {
+			clear(encoded)
+			return nil, err
+		}
+	}
+	return encoded, nil
 }
 
 func openBackup(b []byte) (State, error) {
@@ -71,13 +100,27 @@ func openBackup(b []byte) (State, error) {
 	if bytes.HasPrefix(b, []byte(legacyBackupHeader)) {
 		return State{}, errLegacyBackup
 	}
-	if !bytes.HasPrefix(b, []byte(backupHeader)) {
+	full := bytes.HasPrefix(b, []byte(fullBackupHeader))
+	header := backupHeader
+	if full {
+		header = fullBackupHeader
+	} else if !bytes.HasPrefix(b, []byte(header)) {
 		return State{}, errInvalidBackup
 	}
-	dec := json.NewDecoder(bytes.NewReader(b[len(backupHeader):]))
+	dec := json.NewDecoder(bytes.NewReader(b[len(header):]))
 	dec.DisallowUnknownFields()
 	var in *portableBackup
-	if err := dec.Decode(&in); err != nil || in == nil || dec.Decode(new(any)) != io.EOF {
+	var enabled, autoBrowser bool
+	if full {
+		var v3 *portableFullBackup
+		if err := dec.Decode(&v3); err != nil || v3 == nil {
+			return State{}, errInvalidBackup
+		}
+		in, enabled, autoBrowser = &v3.portableBackup, v3.SiteEnabled, v3.SiteAutoBrowser
+	} else if err := dec.Decode(&in); err != nil || in == nil {
+		return State{}, errInvalidBackup
+	}
+	if dec.Decode(new(any)) != io.EOF {
 		return State{}, errInvalidBackup
 	}
 	s := State{
@@ -88,6 +131,10 @@ func openBackup(b []byte) (State, error) {
 	if err := validateBackup(s); err != nil {
 		return State{}, err
 	}
+	if enabled && len(s.Sites.Categories)+len(s.Sites.Domains)+len(s.Sites.IPGroups) == 0 {
+		return State{}, fmt.Errorf("Для включённых правил сайтов нужен хотя бы один домен, GeoSite или GeoIP")
+	}
+	s.Sites.Enabled, s.Sites.AutoBrowser = enabled, autoBrowser
 	return s, nil
 }
 

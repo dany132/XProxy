@@ -251,3 +251,64 @@ func TestSettingsInventoryHidesSecretsInEditableFields(t *testing.T) {
 		t.Fatal("inventory sanitization changed application settings")
 	}
 }
+
+// A full transfer retains credentials and site mode, but no machine-local
+// HTTP credentials, listening port or Windows package registrations.
+func TestFullBackupRoundTrip(t *testing.T) {
+	socks, err := parseProfile("socks5://fixture-user:fixture-password@example.test:1080#Office")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vless, err := parseProfile("vless://00000000-0000-0000-0000-000000000001@vless.example.test:443?security=tls&type=ws&path=%2Ftest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := newSubscription("Fixture", "https://sub.example.test/feed?token=fixture-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vless.SubscriptionID = sub.ID
+	for _, auto := range []bool{false, true} {
+		for _, enabled := range []bool{false, true} {
+			state := State{
+				Profiles: []Profile{socks, vless}, SelectedProfileID: socks.ID, Subscriptions: []Subscription{sub},
+				Rules:           []Rule{{Path: `C:\Fixture\app.exe`, ProfileID: socks.ID}},
+				ProgramPackages: map[string]programPackageIdentity{`C:\Fixture\app.exe`: {Family: "fixture-local-only"}},
+				Sites:           SiteRules{Enabled: enabled, AutoBrowser: auto, Domains: []string{"fixture.example"}, Password: "FIXTURE_LOCAL_PASSWORD", Port: 34726},
+				DNS:             DNSSettings{Enabled: true, DoHURL: "https://dns.example.test/dns-query"},
+			}
+			b, err := encodeFullBackup(state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.HasPrefix(b, []byte(fullBackupHeader)) || !bytes.Contains(b, []byte("fixture-password")) || !bytes.Contains(b, []byte("fixture-token")) ||
+				bytes.Contains(b, []byte("FIXTURE_LOCAL_PASSWORD")) || bytes.Contains(b, []byte("fixture-local-only")) || bytes.Contains(b, []byte("34726")) {
+				t.Fatal("transfer omitted credentials or exposed machine-local settings")
+			}
+			got, err := openBackup(b)
+			if err != nil || len(got.Profiles) != 2 || len(got.Rules) != 1 || got.Rules[0] != state.Rules[0] || got.SelectedProfileID != socks.ID ||
+				len(got.Subscriptions) != 1 || got.Subscriptions[0].URL != sub.URL || got.Profiles[1].SubscriptionID != sub.ID ||
+				got.Sites.Enabled != enabled || got.Sites.AutoBrowser != auto || got.Sites.Password != "" || got.Sites.Port != 0 ||
+				len(got.ProgramPackages) != 0 || got.DNS != state.DNS {
+				t.Fatalf("full transfer did not round-trip portable settings: %v", err)
+			}
+		}
+	}
+}
+
+func TestFullBackupRejectsMachineLocalAndEmptyEnabledSites(t *testing.T) {
+	for _, raw := range []string{
+		`{"Sites":{"Password":"not portable"}}`,
+		`{"Sites":{"Port":12345}}`,
+		`{"ProgramPackages":{}}`,
+		`{"SiteEnabled":true}`,
+		`{"SiteEnabled":true,"Sites":{"Domains":["http://invalid.example/"]}}`,
+	} {
+		if _, err := openBackup([]byte(fullBackupHeader + raw)); err == nil {
+			t.Fatalf("accepted unsafe or invalid portable fields: %s", raw)
+		}
+	}
+	if _, err := openBackup([]byte(backupHeader + `{"SiteEnabled":true,"Sites":{"Domains":["fixture.example"]}}`)); err == nil {
+		t.Fatal("legacy portable format accepted fields of the new format")
+	}
+}
