@@ -125,8 +125,16 @@ func readComponentFilterOffer(ctx context.Context, c *http.Client) (offer compon
 	}
 	version, owned := managedFilterVersionForUpdate(service)
 	if !owned {
-		if !externalFilterBundleEligible() {
+		installed, eligible := readExternalFilterOverview(service)
+		switch {
+		case installed == "":
 			return componentUpdate{Current: filterVersionForUpdate(), Issue: "отдельная установка не подтверждена для автоматического обновления"}, false, false
+		case externalFilterComponentUpdatePending() || filterComponentUpdatePending():
+			return componentUpdate{Current: installed, Issue: "требуется восстановление прерванного обновления"}, false, true
+		case installed == externalFilterToVersion:
+			return componentUpdate{Current: installed}, false, true
+		case !eligible:
+			return componentUpdate{Current: installed, Issue: "условия автоматического обновления сейчас не выполнены"}, false, true
 		}
 		offer = getComponentUpdate(ctx, c, filterRepo, externalFilterFromVersion)
 		if offer.Issue == "" && !externalFilterOffer(offer) {
@@ -326,6 +334,29 @@ func componentOverviewHasFilterSession() bool {
 	return active != nil && active.alive() && !active.updateResumeFailed && len(state.Rules) != 0
 }
 
+func componentFilterOverviewText(r *componentCheckResult, plan componentInstallPlan) string {
+	if r.local.filter == "Служба не установлена" {
+		return "Не установлен. При первом подключении программы XProxy предложит настроить фильтр."
+	}
+	if r.filterExternal && !r.filterOwned && r.filter.Current == externalFilterToVersion && r.filter.Issue == "" && !r.filter.Found {
+		return fmt.Sprintf("Установлен: %s. Нет доступных автообновлений.", r.filter.Current)
+	}
+	if r.filterExternal && !r.filterOwned && r.filter.Current != "" && r.filter.Issue != "" {
+		return fmt.Sprintf("Установлен: %s. Автообновление недоступно: %s.", r.filter.Current, r.filter.Issue)
+	}
+	if !r.filterOwned && !r.filterExternal && r.filter.Current != "" && r.filter.Issue != "" {
+		return fmt.Sprintf("Версия в файле службы: %s. Автообновление недоступно: %s.", r.filter.Current, r.filter.Issue)
+	}
+	filter := fmt.Sprintf("Установлен: %s. %s.", r.local.filter, componentOfferSummary(filterRepo, r.filter))
+	if verifiedExternalFilterOffer(r) {
+		filter = fmt.Sprintf("Отдельная установка: %s → %s. Обновляется официальным установщиком ProxiFyre.", r.filter.Current, r.filter.Latest)
+	}
+	if (verifiedManagedFilterOffer(r) || verifiedExternalFilterOffer(r)) && !plan.filter.Found && !plan.externalFilter.Found {
+		filter += "\r\nДля обновления ProxiFyre сначала подключите правило программы."
+	}
+	return filter
+}
+
 func renderComponentOverview() {
 	h := componentOverviewWindow
 	if h == 0 {
@@ -369,17 +400,7 @@ func renderComponentOverview() {
 			geo += " Подготовить отсутствующие файлы можно в правилах сайтов."
 		}
 		setText(componentOverviewGeo, geo)
-		filter := "Не установлен. При первом подключении программы XProxy предложит настроить фильтр."
-		if r.local.filter != "Служба не установлена" {
-			filter = fmt.Sprintf("Установлен: %s. %s.", r.local.filter, componentOfferSummary(filterRepo, r.filter))
-			if verifiedExternalFilterOffer(r) {
-				filter = fmt.Sprintf("Отдельная установка: %s → %s. Обновляется официальным установщиком ProxiFyre.", r.filter.Current, r.filter.Latest)
-			}
-			if (verifiedManagedFilterOffer(r) || verifiedExternalFilterOffer(r)) && !plan.filter.Found && !plan.externalFilter.Found {
-				filter += "\r\nДля обновления ProxiFyre сначала подключите правило программы."
-			}
-		}
-		setText(componentOverviewFilter, filter)
+		setText(componentOverviewFilter, componentFilterOverviewText(r, plan))
 	}
 	warning := "Драйвер Windows не обновляется этой кнопкой."
 	if active != nil {

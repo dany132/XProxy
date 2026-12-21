@@ -63,3 +63,41 @@ func TestExternalFilterExitCodes(t *testing.T) {
 		t.Fatal("vendor installer result was misclassified")
 	}
 }
+
+func TestExternalFilterInstalledIdentityUsesEngineAndBothRegistrations(t *testing.T) {
+	for _, p := range [...]externalFilterPackage{externalFilterFrom, externalFilterTo} {
+		reg := []externalFilterRegistration{
+			{
+				Key: p.bundle, View: "native", Name: "ProxiFyre", Manufacturer: "NT KERNEL",
+				Version: p.version, BundleVersion: p.version + ".0", Provider: p.bundle, CachePath: p.filename(),
+				UpgradeCodes: []string{externalFilterBundleUpgradeCode},
+			},
+			{Key: p.product, View: "native", Name: "ProxiFyre", Manufacturer: "NT KERNEL", Version: p.version, MSI: 1},
+		}
+		state := func(id string) int32 {
+			if id == p.product {
+				return 5
+			}
+			return -1
+		}
+		base := func(s string) string { return s }
+		got, ok := matchExternalFilterInstallation(p.engineDigest, reg, base, state)
+		if !ok || got != p {
+			t.Fatalf("exact installed package %s not identified: %+v", p.version, got)
+		}
+		for _, bad := range []struct {
+			engine string
+			reg    []externalFilterRegistration
+			state  func(string) int32
+		}{
+			{strings.Repeat("0", 64), reg, state},
+			{p.engineDigest, reg[:1], state},
+			{p.engineDigest, reg, func(string) int32 { return 5 }},
+			{p.engineDigest, reg, func(string) int32 { return -2 }},
+		} {
+			if _, ok := matchExternalFilterInstallation(bad.engine, bad.reg, base, bad.state); ok {
+				t.Fatal("incomplete or conflicting installed evidence was accepted")
+			}
+		}
+	}
+}

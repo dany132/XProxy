@@ -62,8 +62,9 @@ type externalFilterRecord struct {
 }
 
 type externalFilterComponentUpdate struct {
-	root, dir, sys, token   string
-	baseline                externalFilterBaseline
+	desktopShortcut                    vendorDesktopShortcut
+	root, dir, sys, token              string
+	baseline                           externalFilterBaseline
 	mutated, rebootRequired, finalized bool
 }
 
@@ -154,7 +155,7 @@ foreach ($f in 'msvcp140.dll','msvcp140_atomic_wait.dll','vcruntime140.dll','vcr
 ConvertTo-Json -InputObject $r -Depth 6 -Compress
 `
 
-func (u *externalFilterComponentUpdate) status() (externalFilterStatus, error) {
+func (u *externalFilterComponentUpdate) inventory() (externalFilterStatus, error) {
 	var s externalFilterStatus
 	sysPowerShell := filepath.Join(u.sys, "WindowsPowerShell", "v1.0", "powershell.exe")
 	if !nonReparse(sysPowerShell, false) {
@@ -166,11 +167,21 @@ func (u *externalFilterComponentUpdate) status() (externalFilterStatus, error) {
 	if err != nil || len(b) > 65536 || json.Unmarshal(b, &s.facts) != nil {
 		return s, fmt.Errorf("не удалось подтвердить штатную установку ProxiFyre")
 	}
-	var driverPresent bool
 	s.service, s.hasService, err = inspectService(svcName)
+	return s, err
+}
+
+func (u *externalFilterComponentUpdate) status() (externalFilterStatus, error) {
+	s, err := u.inventory()
 	if err != nil {
 		return s, err
 	}
+	return readExternalFilterDriverStatus(s)
+}
+
+func readExternalFilterDriverStatus(s externalFilterStatus) (externalFilterStatus, error) {
+	var driverPresent bool
+	var err error
 	s.driver, driverPresent, err = inspectService(driverName)
 	if err != nil || !driverPresent || s.driver.State != "Running" || s.driver.StartMode == "Disabled" || len(s.facts.DriverImage) == 0 {
 		return s, fmt.Errorf("Windows Packet Filter не готов; XProxy не будет менять драйвер")
@@ -241,20 +252,63 @@ func (u *externalFilterComponentUpdate) classify(s externalFilterStatus) (extern
 		return externalFilterPackage{}, fmt.Errorf("внешняя служба ProxiFyre не совпала со штатной установкой x64 Manual/LocalSystem")
 	}
 	version := readComponentFileVersion(exe)
-	b, loadErr := appUpdateReadLocal(exe, maxFilterMemberBytes)
-	if loadErr != nil {
+	p, err := u.registeredInstallation(s)
+	if err != nil {
+		return p, err
+	}
+	// The separate read-only package identity must never loosen the
+	// activation/rollback gate, which still checks the exact file version.
+	if version != p.version {
+		return externalFilterPackage{}, fmt.Errorf("не совпали версии либо регистрации MSI и установщика ProxiFyre")
+	}
+	return p, nil
+}
+
+// An opened vendor GUI, an inactive driver, or an unfinished installation
+// transaction need not hide the identity already present on disk. They still
+// block an automatic update through classify/observation.
+func (u *externalFilterComponentUpdate) registeredInstallation(s externalFilterStatus) (externalFilterPackage, error) {
+	exe := filepath.Join(u.dir, "ProxiFyre.exe")
+	if !s.hasService || !strings.EqualFold(s.service.PathName, `"`+exe+`"`) ||
+		!nonReparse(u.dir, true) || !nonReparse(exe, false) {
+		return externalFilterPackage{}, fmt.Errorf("не подтверждён путь службы ProxiFyre")
+	}
+	b, err := appUpdateReadLocal(exe, maxFilterMemberBytes)
+	if err != nil {
 		return externalFilterPackage{}, fmt.Errorf("не удалось подтвердить исполняемый файл ProxiFyre")
 	}
-	digest := filterFingerprintBytes(b)
-	packages := [...]externalFilterPackage{externalFilterFrom, externalFilterTo}
-	for i, p := range packages {
-		if version == p.version && digest == p.engineDigest &&
-			p.registrationMatches(s.facts.Entries, filepath.Base) && u.msiProductState(p.product) == 5 &&
-			u.msiProductState(packages[1-i].product) == -1 {
-			return p, nil
-		}
+	if p, ok := matchExternalFilterInstallation(filterFingerprintBytes(b), s.facts.Entries, filepath.Base, u.msiProductState); ok {
+		return p, nil
 	}
 	return externalFilterPackage{}, fmt.Errorf("не совпали версии либо регистрации MSI и установщика ProxiFyre")
+}
+
+// The version shown in the overview and permission to update are distinct.
+// For an exact registered bundle use its pinned version, not a guessed value
+// from a resource string. An offer still requires the same strict installer
+// conditions that are rechecked again immediately before activation.
+func readExternalFilterOverview(svc service) (version string, eligible bool) {
+	u, err := newExternalFilterUpdate()
+	if err != nil {
+		return "", false
+	}
+	s, err := u.inventory()
+	if err != nil || !strings.EqualFold(s.service.PathName, svc.PathName) {
+		return "", false
+	}
+	p, err := u.registeredInstallation(s)
+	if err != nil {
+		return "", false
+	}
+	if p != externalFilterFrom || externalFilterComponentUpdatePending() || filterComponentUpdatePending() {
+		return p.version, false
+	}
+	s, err = readExternalFilterDriverStatus(s)
+	if err != nil {
+		return p.version, false
+	}
+	checked, err := u.classify(s)
+	return p.version, err == nil && checked == externalFilterFrom
 }
 
 func (u *externalFilterComponentUpdate) observation(stopped bool) (externalFilterPackage, externalFilterStatus, error) {
@@ -533,6 +587,8 @@ func (u *externalFilterComponentUpdate) activate() error {
 	if err := u.writeRecord(r); err != nil {
 		return err
 	}
+	// This snapshot is taken exactly once, before the first vendor setup.
+	u.desktopShortcut = captureVendorDesktopShortcut()
 	u.mutated = true
 	if err := u.runBundle(externalFilterTo, "/package", "install-new.log", r); err != nil {
 		return err
@@ -669,6 +725,9 @@ func (u *externalFilterComponentUpdate) finalize() error {
 		return fmt.Errorf("не удалось завершить журнал ProxiFyre: %w", err)
 	}
 	u.finalized = true
+	// Shared successful update/rollback path. Failure to identify or
+	// remove a newly created shortcut is not an update failure.
+	u.desktopShortcut.removeNew(u.dir)
 	return nil
 }
 

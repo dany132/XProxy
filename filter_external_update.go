@@ -76,6 +76,18 @@ func (p externalFilterPackage) registrationMatches(entries []externalFilterRegis
 	return bundle && msi
 }
 
+// Identity shared by the read-only UI and the stricter installer gate.
+func matchExternalFilterInstallation(digest string, entries []externalFilterRegistration, basename func(string) string, productState func(string) int32) (externalFilterPackage, bool) {
+	packages := [...]externalFilterPackage{externalFilterFrom, externalFilterTo}
+	for i, p := range packages {
+		if digest == p.engineDigest && p.registrationMatches(entries, basename) &&
+			productState(p.product) == 5 && productState(packages[1-i].product) == -1 {
+			return p, true
+		}
+	}
+	return externalFilterPackage{}, false
+}
+
 type externalFilterPhase string
 
 const (

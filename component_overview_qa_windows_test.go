@@ -195,6 +195,38 @@ func TestComponentOverviewNativeWindowKeepsOneActionAndOneHandle(t *testing.T) {
 	componentOverviewResult = &componentCheckResult{}
 	renderComponentOverview()
 	assert("verified result with no updates", true, false)
+
+	// A verified current vendor package must use its pinned version,
+	// not a stale or conflicting version label from the binary resource.
+	componentOverviewResult = &componentCheckResult{
+		filter: componentUpdate{Current: externalFilterToVersion}, filterExternal: true,
+		local: componentLocalOverview{filter: "2.1.0"},
+	}
+	renderComponentOverview()
+	assert("confirmed 2.11.0 has no repeat install", true, false)
+	shown := textOf(componentOverviewFilter)
+	if !strings.Contains(shown, "Установлен: 2.11.0.") || !strings.Contains(shown, "Нет доступных автообновлений") ||
+		strings.Contains(shown, "2.1.0.") || strings.Contains(shown, "не удалось") {
+		t.Fatalf("wrong status for the confirmed current bundle: %q", shown)
+	}
+
+	componentOverviewResult.filter.Issue = "требуется восстановление прерванного обновления"
+	renderComponentOverview()
+	assert("pending recovery does not offer a repeat install", true, false)
+	shown = textOf(componentOverviewFilter)
+	if !strings.Contains(shown, "Установлен: 2.11.0.") || !strings.Contains(shown, "требуется восстановление") {
+		t.Fatalf("pending recovery discarded locally confirmed version: %q", shown)
+	}
+
+	componentOverviewResult = &componentCheckResult{
+		filter: componentUpdate{Current: "2.11.0", Issue: "отдельная установка не подтверждена для автоматического обновления"},
+	}
+	renderComponentOverview()
+	assert("unconfirmed installation has no offer", true, false)
+	shown = textOf(componentOverviewFilter)
+	if !strings.Contains(shown, "Версия в файле службы: 2.11.0") || !strings.Contains(shown, "отдельная установка не подтверждена") {
+		t.Fatalf("unverified version was not qualified: %q", shown)
+	}
 	xray, _ := componentOverviewQAOffers()
 	componentOverviewResult = &componentCheckResult{xray: xray}
 	renderComponentOverview()
