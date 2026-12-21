@@ -4,12 +4,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 )
 
@@ -39,30 +41,69 @@ func verifiedDependencyPayload(ctx context.Context, d pinnedDependency, embedded
 	if len(embedded) != 0 {
 		return verify(embedded)
 	}
+	var manualErr error
 	if filepath.IsAbs(executable) {
 		p := filepath.Join(filepath.Dir(executable), "dependencies", d.file)
 		b, exists, err := readManualDependency(p, d.maxBytes)
 		if exists {
-			if err != nil {
-				return nil, fmt.Errorf("Не удалось прочитать dependencies\\%s: %w", d.file, err)
+			if err == nil {
+				b, err = verify(b)
+				if err == nil {
+					return b, nil
+				}
 			}
-			return verify(b)
+			// Don't echo the user's absolute Desktop or OneDrive path.
+			var pathErr *os.PathError
+			if errors.As(err, &pathErr) {
+				err = pathErr.Err
+			}
+			manualErr = fmt.Errorf("Соседний ZIP dependencies\\%s не использован: %w", d.file, err)
 		}
 	}
-	b, err := download(ctx, d)
-	if err != nil {
-		return nil, fmt.Errorf("Не удалось скачать %s: %v. Скачайте официальный ZIP %s и положите его в папку dependencies рядом с XProxy.exe.", d.name, err, d.origin)
+	// A damaged or unavailable manual copy must not block a verified
+	// official download. Neither source can bypass the same pinned checks.
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(manualErr, err)
 	}
-	return verify(b)
+	b, downloadErr := download(ctx, d)
+	if downloadErr == nil {
+		b, downloadErr = verify(b)
+		if downloadErr == nil {
+			return b, nil
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		downloadErr = err
+	}
+	onlineErr := fmt.Errorf("Не удалось получить проверенный %s с GitHub (%s): %w", d.name, d.origin, downloadErr)
+	if manualErr != nil {
+		return nil, fmt.Errorf("%w; %w", manualErr, onlineErr)
+	}
+	return nil, fmt.Errorf("%w. Для установки без загрузки положите официальный ZIP %s в папку dependencies рядом с XProxy.exe.", onlineErr, d.file)
+}
+
+func manualDependencyOfflineAttributes(a uint32) bool {
+	const offline = 0x00001000            // FILE_ATTRIBUTE_OFFLINE
+	const recallOnDataAccess = 0x00400000 // FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+	return a&(offline|recallOnDataAccess) != 0
 }
 
 func readManualDependency(path string, max int64) (data []byte, exists bool, err error) {
-	if info, e := os.Lstat(path); os.IsNotExist(e) {
+	info, e := os.Lstat(path)
+	if os.IsNotExist(e) {
 		return nil, false, nil
-	} else if e != nil {
+	}
+	if e != nil {
 		return nil, true, e
-	} else if !info.Mode().IsRegular() {
+	}
+	if native, ok := info.Sys().(*syscall.Win32FileAttributeData); ok && manualDependencyOfflineAttributes(native.FileAttributes) {
+		return nil, true, fmt.Errorf("содержимое файла не полностью доступно на этом компьютере")
+	}
+	if !info.Mode().IsRegular() {
 		return nil, true, fmt.Errorf("ожидался обычный файл ZIP")
+	}
+	if info.Size() <= 0 || info.Size() > max {
+		return nil, true, fmt.Errorf("размер файла не соответствует допустимому архиву")
 	}
 	f, e := os.Open(path)
 	if e != nil {
