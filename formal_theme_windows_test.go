@@ -75,7 +75,7 @@ func TestSettingsMenuGroupOrderAndExportLabel(t *testing.T) {
 		idAutoStart, idStartupTray, idAutoConnect, 0,
 		idSubscriptionsDialog, idDNSSettings, idSiteRules, 0,
 		idImport, idExport, idExportFull, 0,
-		idCheckComponents, idComponentUpdates, idPrepareFilterPackage, 0,
+		idCheckComponents, idComponentUpdates, 0,
 		idAppUpdate, 0, idDiagnostics, idCheckRoute, idHelp,
 	}
 	if len(items) != len(want) {
@@ -119,43 +119,50 @@ func TestSettingsOwnerDrawnMenuHasNativeSeparators(t *testing.T) {
 	}
 }
 
-func TestSettingsMenuStartupUpdateSummaryIsCompactAndSeparate(t *testing.T) {
+func TestSettingsMenuKeepsOneActionableAppUpdate(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", t.TempDir())
 	t.Setenv("ProgramFiles", t.TempDir())
 	prevNotice, prevApp, prevComponents := pendingStartupUpdateNotice, appUpdateAvailable, componentAvailable
 	defer func() {
 		pendingStartupUpdateNotice, appUpdateAvailable, componentAvailable = prevNotice, prevApp, prevComponents
 	}()
-	pendingStartupUpdateNotice = startupUpdateNotice{}
-	appUpdateAvailable = &appRelease{appReleaseManifest: appReleaseManifest{Version: "0.7.13"}}
-	componentAvailable = true
-	for _, row := range settingsMenuItems() {
-		if row.id == idStartupUpdatesSummary {
-			t.Fatal("joined indicator shown before startup result settlement")
-		}
-	}
-	pendingStartupUpdateNotice.recordApp("0.7.13")
-	pendingStartupUpdateNotice.recordComponents("26.12.2", "")
-	pendingStartupUpdateNotice.take(false)
-	items := settingsMenuItems()
-	if len(items) < 3 || items[0].id != idAutoStart || items[1].id != idStartupTray || items[2].id != idAutoConnect {
-		t.Fatal("the informational row reordered the startup controls")
-	}
-	var summary, app, components int
-	for _, row := range items {
-		switch row.id {
-		case idStartupUpdatesSummary:
-			summary++
-			if row.label != "Доступны обновления" || row.flags != 3 {
-				t.Fatalf("summary must be noninteractive: %+v", row)
+	for _, tc := range []struct {
+		name      string
+		available bool
+		wantLabel string
+	}{
+		{name: "idle", wantLabel: "Проверить обновления XProxy…"},
+		{name: "offers", available: true, wantLabel: "Обновить XProxy до 0.7.18…"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pendingStartupUpdateNotice = startupUpdateNotice{}
+			appUpdateAvailable, componentAvailable = nil, false
+			if tc.available {
+				appUpdateAvailable = &appRelease{appReleaseManifest: appReleaseManifest{Version: "0.7.18"}}
+				componentAvailable = true
+				pendingStartupUpdateNotice.recordApp("0.7.18")
+				pendingStartupUpdateNotice.recordComponents("26.12.2", "")
+				pendingStartupUpdateNotice.take(false)
 			}
-		case idAppUpdate:
-			app++
-		case idComponentUpdates:
-			components++
-		}
-	}
-	if summary != 1 || app != 1 || components != 1 {
-		t.Fatalf("wanted one summary and separate actions, got %d,%d,%d", summary, app, components)
+			var apps, checks, components int
+			for _, row := range settingsMenuItems() {
+				switch row.id {
+				case idStartupUpdatesSummary, idPrepareFilterPackage:
+					t.Fatalf("obsolete Settings row: %+v", row)
+				case idAppUpdate:
+					apps++
+					if row.label != tc.wantLabel || row.flags&3 != 0 {
+						t.Fatalf("app update action changed: %+v", row)
+					}
+				case idCheckComponents:
+					checks++
+				case idComponentUpdates:
+					components++
+				}
+			}
+			if apps != 1 || checks != 1 || components != 1 {
+				t.Fatalf("wanted one app update action and both component actions; got %d,%d,%d", apps, checks, components)
+			}
+		})
 	}
 }

@@ -982,7 +982,7 @@ func wnd(h, m, w, l uintptr) uintptr {
 		if r.startup != nil {
 			startupOn, startupStatusKnown = *r.startup, true
 		}
-		finishComponentInstallUI(r)
+		componentResultShown := finishComponentInstallUI(r)
 		if appUpdateStopped(h, r) {
 			return 0
 		}
@@ -1004,7 +1004,9 @@ func wnd(h, m, w, l uintptr) uintptr {
 		}
 		if r.err != nil {
 			journalLine("Ошибка: "+r.err.Error(), true)
-			message(r.err.Error(), 0x10)
+			if !componentResultShown {
+				message(r.err.Error(), 0x10)
+			}
 		} else if r.msg != "" {
 			log(r.msg)
 		}

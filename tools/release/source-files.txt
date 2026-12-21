@@ -18,6 +18,7 @@ browser_proxy_windows.go
 browser_proxy_windows_test.go
 browser_wininet_windows.go
 button_polish_windows_test.go
+component_overview_qa_windows_test.go
 component_transaction.go
 component_transaction_qa_test.go
 component_transaction_windows.go

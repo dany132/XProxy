@@ -232,9 +232,8 @@ func settingsMenuItems() []menuItem {
 	route := checked(idCheckRoute, "Проверять маршрут в фоне…", prefs.CheckRoute)
 	subscriptions := item(idSubscriptionsDialog, "Подписки…")
 	sites := checked(idSiteRules, "Правила сайтов (GeoSite)…", state.Sites.Enabled)
-	pkg := item(idPrepareFilterPackage, "Подготовить пакет ProxiFyre…")
 	if unavailable {
-		for _, row := range []*menuItem{&exporter, &fullExporter, &dns, &route, &subscriptions, &sites, &pkg} {
+		for _, row := range []*menuItem{&exporter, &fullExporter, &dns, &route, &subscriptions, &sites} {
 			row.flags |= 3
 		}
 	}
@@ -243,7 +242,7 @@ func settingsMenuItems() []menuItem {
 		auto, minimized, connect, sep,
 		subscriptions, dns, sites, sep,
 		importer, exporter, fullExporter, sep,
-		item(idCheckComponents, "Проверить компоненты"), item(idComponentUpdates, componentUpdateMenuLabel()), pkg,
+		item(idCheckComponents, "Проверить компоненты"), item(idComponentUpdates, componentUpdateMenuLabel()),
 	}
 	if _, _, ok := selectedCoreUpdate(); ok {
 		items = append(items, item(idRevertComponentCore, "Вернуть встроенный Xray…"))
@@ -252,11 +251,7 @@ func settingsMenuItems() []menuItem {
 	if startupCopyPending {
 		update.flags |= 3
 	}
-	items = append(items, sep)
-	if pendingStartupUpdateNotice.done && (appUpdateAvailable != nil || componentAvailable) {
-		items = append(items, menuItem{id: idStartupUpdatesSummary, label: "Доступны обновления", flags: 3})
-	}
-	items = append(items, update, sep, item(idDiagnostics, "Диагностика…"), route, item(idHelp, "Справка"))
+	items = append(items, sep, update, sep, item(idDiagnostics, "Диагностика…"), route, item(idHelp, "Справка"))
 	if !trayReady {
 		items = append(items, sep, item(idTrayExit, "Выход"))
 	}
@@ -316,8 +311,6 @@ func settingsMenu() {
 		openComponentUpdateOverview()
 	case idAppUpdate:
 		handleAppUpdateMenu()
-	case idPrepareFilterPackage:
-		prepareProxiFyrePackage()
 	case idRevertComponentCore:
 		undoComponentUpdate()
 	case idDiagnostics:

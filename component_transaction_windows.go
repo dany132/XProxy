@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
-	"time"
 )
 
 // The UI owns these fields. The task worker only observes its context and
@@ -28,15 +27,11 @@ func componentInstallAllowed() bool {
 		(active != nil && active.alive() && !active.updateResumeFailed || active == nil && !hasJournal())
 }
 
-func startComponentInstall() {
-	if !componentInstallAllowed() {
-		return
-	}
-	prompt := "Скачать, проверить и установить доступные обновления Xray, GeoSite / GeoIP и ProxiFyre?\n\nКаталоги обновляются вместе с Xray. Драйвер Windows и сторонние установки не заменяются."
-	if active != nil {
-		prompt += "\n\nСначала XProxy подготовит файлы. Затем соединение на время прервётся: некоторые программы могут выйти в сеть напрямую, поскольку блокировки трафика нет. Текущие звонки могут оборваться."
-	}
-	if message(prompt, 0x124) != 6 || !componentInstallAllowed() {
+// The only entry point is the Components window. Its warning is already
+// visible next to this explicit action; never start from launch/check alone.
+func startComponentInstall(plan componentInstallPlan) {
+	if componentOverviewWindow == 0 || componentOverviewWarnedRun != active ||
+		!componentInstallAllowed() || !plan.available() {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -47,31 +42,37 @@ func startComponentInstall() {
 	componentInstallGate = gate
 	componentInstallCancel = cancel
 	componentInstallOverviewStatus = "Подготовка проверенных пакетов…"
-	componentOverviewResult = nil
 	// Stop/Exit must cancel the worker, then apply their ordinary behaviour
 	// after any tentative session has been stopped and files restored.
 	siteApplyCancel = cancel
 	siteApplyStopRequested = false
 	siteApplyOperation = "Обновляем компоненты…"
 	log(siteApplyOperation)
-	task(func() taskResult { return runComponentInstall(ctx, current, saved, gate, target) })
+	task(func() taskResult { return runComponentInstall(ctx, current, saved, gate, target, plan) })
+	renderComponentOverview()
 }
 
-func finishComponentInstallUI(result taskResult) {
+func finishComponentInstallUI(result taskResult) bool {
 	if !componentInstallInProgress {
-		return
+		return false
 	}
 	componentInstallInProgress = false
 	componentInstallGate = nil
-	componentInstallCancel = nil // The regular task result path cancels siteApplyCancel.
+	componentInstallCancel = nil  // The regular task result path cancels siteApplyCancel.
+	componentOverviewResult = nil // Never allow a second install from the consumed offer.
 	componentInstallOverviewStatus = result.msg
 	if result.err != nil {
-		componentInstallOverviewStatus = "Обновление не завершено. Подробности в журнале."
+		cause, remainder, multiple := strings.Cut(result.err.Error(), "\n")
+		componentInstallOverviewStatus = "Обновление не завершено: " + cause
+		if multiple && remainder != "" {
+			componentInstallOverviewStatus += ". Остальные подробности в журнале."
+		}
 	}
 	if result.err == nil && result.msg == "" {
 		componentInstallOverviewStatus = "Обновление завершено. Можно проверить версии."
 	}
 	renderComponentOverview()
+	return componentOverviewWindow != 0
 }
 
 func cancelComponentInstallFromOverview() {
@@ -82,7 +83,7 @@ func cancelComponentInstallFromOverview() {
 	}
 }
 
-func runComponentInstall(ctx context.Context, current *coreRun, saved State, gate *componentPreparationGate, target uintptr) taskResult {
+func runComponentInstall(ctx context.Context, current *coreRun, saved State, gate *componentPreparationGate, target uintptr, plan componentInstallPlan) taskResult {
 	cancelled := func() bool {
 		return ctx.Err() != nil || browserProxyShuttingDown.Load() || gate.phase.Load() == componentPhaseCancelled
 	}
@@ -128,47 +129,12 @@ func runComponentInstall(ctx context.Context, current *coreRun, saved State, gat
 			return taskResult{err: err}
 		}
 	}
-	probeCtx, cancelProbe := context.WithTimeout(ctx, 15*time.Second)
-	client := githubComponentClient(false)
-	xrayOffers := make(chan componentUpdate, 1)
-	go func() { xrayOffers <- getComponentUpdate(probeCtx, client, xrayRepo, coreVersionForUpdate()) }()
-	var notes []string
-	var filter componentUpdate
-	filterService, filterPresent, serviceErr := inspectService(svcName)
-	switch {
-	case serviceErr != nil:
-		notes = append(notes, "состояние ProxiFyre не подтверждено")
-	case !filterPresent:
-		notes = append(notes, "ProxiFyre ещё не установлен")
-	case current == nil || baseline.filter == nil || len(saved.Rules) == 0:
-		// Commit only after the actual candidate service can be exercised
-		// by reopening the same filtered-program session.
-		notes = append(notes, "для обновления ProxiFyre с проверкой запуска сначала подключите правило программы")
-	default:
-		version, owned := managedFilterVersionForUpdate(filterService)
-		if !owned {
-			notes = append(notes, "сторонняя установка ProxiFyre оставлена без изменений")
-		} else if version == "" {
-			notes = append(notes, "ProxiFyre пропущен: текущая установка требует проверки или восстановления")
-		} else {
-			var err error
-			filter, err = officialFilterZip(probeCtx, client, version)
-			if err != nil {
-				filter = componentUpdate{}
-				notes = append(notes, "ProxiFyre пропущен: "+err.Error())
-			}
-		}
-	}
-	xray := <-xrayOffers
-	cancelProbe()
-	if cancelled() {
-		return taskResult{msg: "Обновление компонентов отменено."}
-	}
-	switch {
-	case xray.Issue != "":
-		notes = append(notes, "Xray пропущен: "+xray.Issue)
-	case xray.Found && !xray.installable():
-		notes = append(notes, "Xray пропущен: нет проверяемого пакета Windows x64")
+	// Use precisely the versions and digest the user saw. The stagers
+	// independently recheck source, installed version and package bytes.
+	xray, filter := plan.xray, plan.filter
+	if !plan.available() || xray.Found && !verifiedComponentCoreOffer(xray) ||
+		filter.Found && (!validFilterZipMetadata(filter) || current == nil || baseline.filter == nil || len(saved.Rules) == 0) {
+		return taskResult{err: errors.New("предложение или сеанс изменились; повторите проверку компонентов")}
 	}
 
 	var steps []componentUpdateStep
@@ -223,35 +189,6 @@ func runComponentInstall(ctx context.Context, current *coreRun, saved State, gat
 			name: "ProxiFyre " + filter.Latest, activate: candidate.activate,
 			rollback: candidate.rollback, commit: candidate.commit, discard: candidate.discard,
 		})
-	}
-	if len(steps) == 0 {
-		// Restore only a missing baseline catalog set when disconnected.
-		// This fixed/pinned bootstrap never overwrites an active Xray.
-		if current == nil && !hasJournal() && !cancelled() && !xray.Found {
-			dir := filepath.Dir(coreExe())
-			if _, selected, ok := selectedCoreUpdate(); ok {
-				dir = filepath.Dir(selected)
-			}
-			if componentGeoFileState(dir, "geosite.dat", maxSiteCatalogBytes) == "Не подготовлен" ||
-				componentGeoFileState(dir, "geoip.dat", maxGeoIPCatalogBytes) == "Не подготовлен" {
-				geoCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-				catalog := prepareSiteCatalogs(geoCtx)
-				cancel()
-				if cancelled() {
-					return taskResult{msg: "Обновление компонентов отменено."}
-				}
-				if catalog.err != nil {
-					notes = append(notes, "каталоги не подготовлены: "+catalog.err.Error())
-				} else {
-					notes = append(notes, "каталоги GeoSite и GeoIP подготовлены")
-				}
-			}
-		}
-		msg := "Нет подтверждённых обновлений для автоматической установки."
-		if len(notes) != 0 {
-			msg += " " + strings.Join(notes, "; ") + "."
-		}
-		return taskResult{msg: msg}
 	}
 	hooks := componentTransactionHooks{
 		cancelled: cancelled,
@@ -356,9 +293,6 @@ func runComponentInstall(ctx context.Context, current *coreRun, saved State, gat
 	result.msg = "Компоненты обновлены: " + strings.Join(names, ", ") + "."
 	if current != nil {
 		result.msg += " Соединение с прежним сервером запущено и проверено локально."
-	}
-	if len(notes) != 0 {
-		result.msg += " " + strings.Join(notes, "; ") + "."
 	}
 	return result
 }
