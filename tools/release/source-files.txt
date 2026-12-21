@@ -18,6 +18,9 @@ browser_proxy_windows.go
 browser_proxy_windows_test.go
 browser_wininet_windows.go
 button_polish_windows_test.go
+component_transaction.go
+component_transaction_qa_test.go
+component_transaction_windows.go
 component_updates.go
 component_updates_test.go
 component_updates_windows.go
@@ -36,6 +39,9 @@ diagnostics_test.go
 diagnostics_windows.go
 dns.go
 dns_test.go
+filter_component_update.go
+filter_component_update_test.go
+filter_component_update_windows.go
 filter_package.go
 filter_package_windows.go
 filter_package_windows_test.go

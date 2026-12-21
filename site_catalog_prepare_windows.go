@@ -5,6 +5,10 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -173,11 +177,12 @@ func pollSiteCatalogPreparation(h uintptr) {
 // never calls startCore, activates WinINet, alters routes, or prepares a filter.
 func prepareSiteCatalogs(ctx context.Context) preparedSiteCatalogs {
 	load := func() preparedSiteCatalogs {
-		sites, e := loadSiteCatalog(nil)
+		source := currentGeoCatalogSource(nil)
+		sites, e := source.site()
 		if e != nil {
 			return preparedSiteCatalogs{err: fmt.Errorf("GeoSite: %w", e)}
 		}
-		ips, e := loadGeoIPCatalog(nil)
+		ips, e := source.ip()
 		if e != nil {
 			return preparedSiteCatalogs{err: fmt.Errorf("GeoIP: %w", e)}
 		}
@@ -199,4 +204,103 @@ func prepareSiteCatalogs(ctx context.Context) preparedSiteCatalogs {
 		return preparedSiteCatalogs{err: e}
 	}
 	return load()
+}
+
+// candidateGeoProbeConfig verifies that the editor can read both assets and
+// prepares a route-only Xray test. No server, site domain, proxy password or
+// network settings from the user's session enter this temporary test.
+func candidateGeoProbeConfig(assetDir string, sites SiteRules) (obj, error) {
+	source := geoCatalogSource{dir: assetDir}
+	if !nonReparse(assetDir, true) ||
+		!nonReparse(filepath.Join(assetDir, "geosite.dat"), false) ||
+		!nonReparse(filepath.Join(assetDir, "geoip.dat"), false) {
+		return nil, fmt.Errorf("пакет не содержит допустимую пару GeoSite и GeoIP")
+	}
+	categories, err := source.site()
+	if err != nil {
+		return nil, fmt.Errorf("не удалось прочитать GeoSite из нового пакета")
+	}
+	ipGroups, err := source.ip()
+	if err != nil {
+		return nil, fmt.Errorf("не удалось прочитать GeoIP из нового пакета")
+	}
+	geoSites, geoIPs := []string{"youtube"}, []string{"cn"}
+	if sites.Enabled {
+		siteTags, err := normalizeSiteList(sites.Categories, true)
+		if err != nil {
+			return nil, fmt.Errorf("не удалось проверить сохранённые теги GeoSite: %w", err)
+		}
+		for _, tag := range siteTags {
+			if !slices.Contains(geoSites, tag) {
+				geoSites = append(geoSites, tag)
+			}
+		}
+		ipTags, err := normalizeGeoIPGroups(sites.IPGroups)
+		if err != nil {
+			return nil, fmt.Errorf("не удалось проверить сохранённые теги GeoIP: %w", err)
+		}
+		for _, tag := range ipTags {
+			if !slices.Contains(geoIPs, tag) {
+				geoIPs = append(geoIPs, tag)
+			}
+		}
+	}
+	for i, tag := range geoSites {
+		if !categories.has(tag) {
+			return nil, fmt.Errorf("в новом GeoSite нет набора «%s»; обновление не применено", tag)
+		}
+		geoSites[i] = "geosite:" + tag
+	}
+	for i, tag := range geoIPs {
+		if !ipGroups[tag] {
+			return nil, fmt.Errorf("в новом GeoIP нет набора «%s»; обновление не применено", tag)
+		}
+		geoIPs[i] = "geoip:" + tag
+	}
+	return obj{
+		"outbounds": []obj{{"protocol": "freedom", "tag": "direct"}},
+		"routing": obj{"rules": []obj{
+			{"type": "field", "domain": geoSites, "outboundTag": "direct"},
+			{"type": "field", "ip": geoIPs, "outboundTag": "direct"},
+		}},
+	}, nil
+}
+
+// Run only Xray's offline configuration test in the staged directory before
+// any session is stopped or selected version is changed.
+func validateCandidateGeoRules(ctx context.Context, binary, assetDir string, sites SiteRules) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !strings.EqualFold(filepath.Clean(binary), filepath.Join(assetDir, "xray.exe")) || !nonReparse(binary, false) {
+		return fmt.Errorf("не удалось подтвердить ядро в каталоге GeoSite и GeoIP")
+	}
+	config, err := candidateGeoProbeConfig(assetDir, sites)
+	if err != nil {
+		return err
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(assetDir, "validate-geo-*.json")
+	if err != nil {
+		return fmt.Errorf("не удалось создать временную проверку GeoSite и GeoIP")
+	}
+	cfg := f.Name()
+	defer os.Remove(cfg)
+	_, writeErr := f.Write(jsonBytes(config))
+	closeErr := f.Close()
+	if writeErr != nil || closeErr != nil {
+		return fmt.Errorf("не удалось записать временную проверку GeoSite и GeoIP")
+	}
+	c := hidden(ctx, binary, "run", "-test", "-c", cfg)
+	c.Dir = assetDir
+	c.Env = append(os.Environ(), "XRAY_LOCATION_ASSET="+assetDir)
+	if err = c.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("новый Xray не принял GeoSite, GeoIP или сохранённые наборы; обновление не применено")
+	}
+	return nil
 }

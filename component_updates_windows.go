@@ -234,23 +234,31 @@ func stageOverviewXray(update componentUpdate) {
 	if locked || busy || active != nil || hasJournal() {
 		return
 	}
+	savedSites := cloneState().Sites
 	task(func() taskResult {
 		if coreVersionForUpdate() != update.Current {
 			return taskResult{err: fmt.Errorf("Версия Xray изменилась. Повторите проверку обновлений.")}
 		}
-		if err := stageComponentCore(update); err != nil {
+		candidate, err := prepareComponentCore(context.Background(), update, savedSites)
+		if err != nil {
 			return taskResult{err: fmt.Errorf("Обновление Xray не установлено: %w", err)}
 		}
-		return taskResult{msg: "Xray " + update.Latest + " проверен и готов к следующему подключению. Встроенное ядро сохранено."}
+		defer candidate.Discard()
+		step := componentUpdateStep{name: "Xray", activate: candidate.Activate, rollback: candidate.Rollback, commit: candidate.Commit}
+		if err := applyComponentTransaction([]componentUpdateStep{step}, false, componentTransactionHooks{}); err != nil {
+			return taskResult{err: err}
+		}
+		return taskResult{msg: "Xray " + update.Latest + " и оба каталога проверены и готовы к следующему подключению. Встроенное ядро сохранено."}
 	})
 }
 
 const (
-	idComponentOverviewCheck  = 410
-	idComponentOverviewXray   = 411
-	idComponentOverviewGeo    = 412
-	idComponentOverviewFilter = 413
-	idComponentOverviewClose  = 414
+	idComponentOverviewCheck   = 410
+	idComponentOverviewXray    = 411
+	idComponentOverviewGeo     = 412
+	idComponentOverviewFilter  = 413
+	idComponentOverviewClose   = 414
+	idComponentOverviewInstall = 415
 )
 
 var componentOverviewWindow uintptr
@@ -285,6 +293,10 @@ func renderComponentOverview() {
 	status := "Нажмите «Проверить обновления» для запроса официальных версий."
 	if componentCheckPending {
 		status = "Проверка обновлений…"
+	} else if componentInstallGate != nil && componentInstallGate.phase.Load() == componentPhaseSwitching {
+		status = "Установка обновлений и проверка соединения…"
+	} else if componentInstallOverviewStatus != "" {
+		status = componentInstallOverviewStatus
 	} else if componentOverviewResult != nil {
 		status = "Проверка завершена. Пакеты не скачивались."
 	}
@@ -295,10 +307,10 @@ func renderComponentOverview() {
 	if r := componentOverviewResult; r != nil {
 		xray := fmt.Sprintf("Установлен: %s.\r\nЗапущен: %s.\r\n%s.", r.local.installed, r.local.running, componentOfferSummary(xrayRepo, r.xray))
 		if r.xray.installable() && (active != nil || hasJournal()) {
-			xray += "\r\nДля обновления отключите сеанс."
+			xray += "\r\nОбщая установка переподключит прежний сеанс."
 		}
 		setText(componentOverviewXray, xray)
-		setText(componentOverviewGeo, fmt.Sprintf("GeoSite: %s.\r\nGeoIP: %s.", r.local.geosite, r.local.geoip))
+		setText(componentOverviewGeo, fmt.Sprintf("GeoSite: %s.\r\nGeoIP: %s.\r\nОбновляются вместе с Xray.", r.local.geosite, r.local.geoip))
 		setText(componentOverviewFilter, fmt.Sprintf("Установлено: %s.\r\n%s.\r\nДрайвер и системные библиотеки проверяются вручную.", r.local.filter, componentOfferSummary(filterRepo, r.filter)))
 	}
 	a := currentOverviewActions()
@@ -316,10 +328,28 @@ func renderComponentOverview() {
 		}
 	}
 	enabled := uintptr(0)
-	if !componentCheckPending {
+	if !componentCheckPending && !componentInstallInProgress {
 		enabled = 1
 	}
 	call("EnableWindow", call("GetDlgItem", h, idComponentOverviewCheck), enabled)
+	install := call("GetDlgItem", h, idComponentOverviewInstall)
+	title := "Обновить компоненты"
+	var installEnabled uintptr
+	if componentInstallGate != nil {
+		switch {
+		case componentInstallGate.phase.Load() == componentPhaseCancelled || siteApplyStopRequested:
+			title = "Отмена обновления…"
+		case componentInstallGate.phase.Load() == componentPhaseSwitching:
+			title = "Установка обновлений…"
+		default:
+			title = "Отменить подготовку"
+			installEnabled = 1
+		}
+	} else if componentInstallAllowed() {
+		installEnabled = 1
+	}
+	setText(install, title)
+	call("EnableWindow", install, installEnabled)
 }
 
 func componentOverviewWnd(h, m, w, l uintptr) uintptr {
@@ -335,7 +365,19 @@ func componentOverviewWnd(h, m, w, l uintptr) uintptr {
 		}
 		id := int(w & 0xffff)
 		if id == idComponentOverviewCheck {
-			startComponentUpdateCheck(true)
+			if !componentInstallInProgress {
+				componentInstallOverviewStatus = ""
+				startComponentUpdateCheck(true)
+			}
+			return 0
+		}
+		if id == idComponentOverviewInstall {
+			if componentInstallInProgress {
+				cancelComponentInstallFromOverview()
+			} else if componentInstallAllowed() {
+				componentOverviewAction = id
+				call("DestroyWindow", h)
+			}
 			return 0
 		}
 		a := currentOverviewActions()
@@ -387,13 +429,14 @@ func createComponentUpdateDialog(owner uintptr) bool {
 	componentOverviewXray = add("STATIC", "", 0, 24, 45, 715, 98, 0)
 	add("BUTTON", "Скачать и обновить Xray", 0x1000b, 24, 150, 280, 34, idComponentOverviewXray)
 	add("STATIC", "GeoSite / GeoIP", 0, 24, 199, 700, 25, 0)
-	componentOverviewGeo = add("STATIC", "", 0, 24, 228, 715, 55, 0)
+	componentOverviewGeo = add("STATIC", "", 0, 24, 228, 715, 63, 0)
 	add("BUTTON", "Открыть подготовку каталогов…", 0x1000b, 24, 290, 300, 34, idComponentOverviewGeo)
 	add("STATIC", "ProxiFyre", 0, 24, 339, 700, 25, 0)
 	componentOverviewFilter = add("STATIC", "", 0, 24, 368, 715, 81, 0)
 	add("BUTTON", "Скачать ZIP ProxiFyre", 0x1000b, 24, 455, 280, 34, idComponentOverviewFilter)
 	componentOverviewStatus = add("STATIC", "", 0, 24, 508, 715, 32, 0)
 	add("BUTTON", "Проверить обновления", 0x1000b, 24, 550, 255, 36, idComponentOverviewCheck)
+	add("BUTTON", "Обновить компоненты", 0x1000b, 292, 550, 276, 36, idComponentOverviewInstall)
 	add("BUTTON", "Закрыть", 0x1000b, 582, 550, 155, 36, idComponentOverviewClose)
 	renderComponentOverview()
 	return true
@@ -431,6 +474,8 @@ func openComponentUpdateOverview() {
 	call("EnableWindow", win, 1)
 	call("SetActiveWindow", win)
 	switch componentOverviewAction {
+	case idComponentOverviewInstall:
+		startComponentInstall()
 	case idComponentOverviewXray:
 		if r := componentOverviewResult; r != nil {
 			componentOverviewResult = nil

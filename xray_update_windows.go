@@ -14,6 +14,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -79,35 +81,74 @@ func nonReparse(p string, dir bool) bool {
 	return (a&0x10 != 0) == dir
 }
 
-func selectedCoreUpdate() (installedCoreUpdate, string, bool) {
-	var c installedCoreUpdate
-	root, e := trustedComponentRoot()
-	if e != nil {
-		return c, "", false
-	}
+const maxCoreSelectionBytes = 4096
+
+// Keep the bytes as well as file presence, so activation can reject a concurrent
+// selection change and rollback can restore even an absent selection exactly.
+type componentCoreSelectionSnapshot struct {
+	present bool
+	body    []byte
+}
+
+func readComponentCoreSelection(root string) (componentCoreSelectionSnapshot, error) {
+	var snap componentCoreSelectionSnapshot
 	cfg := filepath.Join(root, componentCoreSelection)
-	if !nonReparse(cfg, false) {
-		return c, "", false
+	if _, err := os.Lstat(cfg); os.IsNotExist(err) {
+		return snap, nil
+	} else if err != nil || !nonReparse(cfg, false) {
+		return snap, fmt.Errorf("не удалось подтвердить файл выбранной версии Xray")
 	}
-	f, e := os.Open(cfg)
-	if e != nil {
-		return c, "", false
+	f, err := os.Open(cfg)
+	if err != nil {
+		return snap, fmt.Errorf("не удалось прочитать файл выбранной версии Xray")
 	}
 	defer f.Close()
-	b, e := io.ReadAll(io.LimitReader(f, 4097))
-	if e != nil || len(b) > 4096 || json.Unmarshal(b, &c) != nil || !c.valid() {
+	b, err := io.ReadAll(io.LimitReader(f, maxCoreSelectionBytes+1))
+	if err != nil || len(b) > maxCoreSelectionBytes {
+		return snap, fmt.Errorf("не удалось прочитать файл выбранной версии Xray")
+	}
+	return componentCoreSelectionSnapshot{present: true, body: b}, nil
+}
+
+func (s componentCoreSelectionSnapshot) equal(other componentCoreSelectionSnapshot) bool {
+	return s.present == other.present && bytes.Equal(s.body, other.body)
+}
+
+func selectedCoreFromSnapshot(root string, snap componentCoreSelectionSnapshot) (installedCoreUpdate, string, bool) {
+	var c installedCoreUpdate
+	if !snap.present || json.Unmarshal(snap.body, &c) != nil || !c.valid() {
 		return c, "", false
+	}
+	binary, ok := componentCoreBinary(root, c)
+	return c, binary, ok
+}
+
+func componentCoreBinary(root string, c installedCoreUpdate) (string, bool) {
+	if !c.valid() || !nonReparse(root, true) {
+		return "", false
 	}
 	dir := c.componentDir(root)
 	if !nonReparse(dir, true) {
-		return c, "", false
+		return "", false
 	}
 	for _, n := range coreComponentFiles {
 		if !nonReparse(filepath.Join(dir, n), false) {
-			return c, "", false
+			return "", false
 		}
 	}
-	return c, filepath.Join(dir, "xray.exe"), true
+	return filepath.Join(dir, "xray.exe"), true
+}
+
+func selectedCoreUpdate() (installedCoreUpdate, string, bool) {
+	root, err := trustedComponentRoot()
+	if err != nil {
+		return installedCoreUpdate{}, "", false
+	}
+	snap, err := readComponentCoreSelection(root)
+	if err != nil {
+		return installedCoreUpdate{}, "", false
+	}
+	return selectedCoreFromSnapshot(root, snap)
 }
 
 func coreVersionForUpdate() string {
@@ -124,6 +165,9 @@ func filterVersionForUpdate() string {
 	}
 	if !present {
 		return embeddedFilterVersion
+	}
+	if v, handled := managedFilterVersionForUpdate(s); handled {
+		return v
 	}
 	cfg, e := serviceConfig(s)
 	if e != nil {
@@ -215,6 +259,10 @@ func unpackVerifiedXray(b []byte, root string) error {
 }
 
 func validateStagedXray(ctx context.Context, dir, version string) error {
+	return validateStagedXrayForSites(ctx, dir, version, SiteRules{})
+}
+
+func validateStagedXrayForSites(ctx context.Context, dir, version string, sites SiteRules) error {
 	exe := filepath.Join(dir, "xray.exe")
 	f, e := pe.Open(exe)
 	if e != nil {
@@ -233,42 +281,159 @@ func validateStagedXray(ctx context.Context, dir, version string) error {
 	if e != nil || len(first) < 2 || first[0] != "Xray" || first[1] != version {
 		return fmt.Errorf("версия ядра в архиве не совпала с метаданными релиза")
 	}
-	// Validate the supplied executable and both geodata databases offline before activation.
-	cfg := filepath.Join(dir, "validate.json")
-	body := []byte(`{"outbounds":[{"protocol":"freedom","tag":"direct"}],"routing":{"rules":[{"type":"field","domain":["geosite:youtube"],"outboundTag":"direct"},{"type":"field","ip":["geoip:cn"],"outboundTag":"direct"}]}}`)
-	if e = atomicWrite(cfg, body); e != nil {
-		return fmt.Errorf("не удалось подготовить локальный тест ядра")
+	return validateCandidateGeoRules(ctx, exe, dir, sites)
+}
+
+// A running update first selects the candidate only in this process. If the
+// application exits during its trial connection, the next launch still reads
+// the previous durable selection, independently of the connection journals.
+type componentCoreTransaction struct {
+	root      string
+	previous  componentCoreSelectionSnapshot
+	candidate installedCoreUpdate
+	committed bool // accessed with componentCoreSelectionMu
+}
+
+var (
+	componentCoreSelectionMu sync.Mutex
+	componentCoreOverride    atomic.Pointer[componentCoreTransaction]
+)
+
+func (t *componentCoreTransaction) requireSelection(want componentCoreSelectionSnapshot) error {
+	now, err := readComponentCoreSelection(t.root)
+	if err != nil {
+		return err
 	}
-	defer os.Remove(cfg)
-	c = hidden(ctx, exe, "run", "-test", "-c", cfg)
-	c.Dir = dir
-	c.Env = append(os.Environ(), "XRAY_LOCATION_ASSET="+dir)
-	if e = c.Run(); e != nil {
-		return fmt.Errorf("новое ядро или базы GeoSite/GeoIP не прошли локальный тест")
+	if !now.equal(want) {
+		return fmt.Errorf("выбранная версия Xray изменилась во время обновления")
 	}
 	return nil
 }
 
-func stageComponentCore(u componentUpdate) error {
+func (t *componentCoreTransaction) Activate() error {
+	componentCoreSelectionMu.Lock()
+	defer componentCoreSelectionMu.Unlock()
+	if t.committed || componentCoreOverride.Load() != nil {
+		return fmt.Errorf("версия Xray уже выбрана для проверки")
+	}
+	if err := t.requireSelection(t.previous); err != nil {
+		return err
+	}
+	if _, ok := componentCoreBinary(t.root, t.candidate); !ok {
+		return fmt.Errorf("подготовленное ядро Xray недоступно")
+	}
+	componentCoreOverride.Store(t)
+	return nil
+}
+
+func (t *componentCoreTransaction) Verify(run *coreRun) error {
+	if componentCoreOverride.Load() != t {
+		return fmt.Errorf("проверяемая версия Xray не выбрана")
+	}
+	binary, ok := componentCoreBinary(t.root, t.candidate)
+	if !ok || !run.alive() || run.done == nil || run.cmd == nil || run.cmd.Process == nil || run.updateFallback != "" ||
+		run.updateResumeFailed || !strings.EqualFold(filepath.Clean(run.cmd.Path), binary) {
+		return fmt.Errorf("не удалось подтвердить запуск новой версии Xray")
+	}
+	return nil
+}
+
+func (t *componentCoreTransaction) candidateSelection() componentCoreSelectionSnapshot {
+	return componentCoreSelectionSnapshot{present: true, body: jsonBytes(t.candidate)}
+}
+
+func (t *componentCoreTransaction) Commit() error {
+	componentCoreSelectionMu.Lock()
+	defer componentCoreSelectionMu.Unlock()
+	if t.committed || componentCoreOverride.Load() != t {
+		return fmt.Errorf("версия Xray не выбрана для применения")
+	}
+	if err := t.requireSelection(t.previous); err != nil {
+		return err
+	}
+	if _, ok := componentCoreBinary(t.root, t.candidate); !ok {
+		return fmt.Errorf("подготовленное ядро Xray недоступно")
+	}
+	if err := atomicWrite(filepath.Join(t.root, componentCoreSelection), t.candidateSelection().body); err != nil {
+		return fmt.Errorf("не удалось сохранить выбранную версию Xray: %w", err)
+	}
+	t.committed = true
+	componentCoreOverride.Store(nil)
+	return nil
+}
+
+func (t *componentCoreTransaction) Rollback() error {
+	componentCoreSelectionMu.Lock()
+	defer componentCoreSelectionMu.Unlock()
+	if another := componentCoreOverride.Load(); another != nil && another != t {
+		return fmt.Errorf("другая версия Xray уже выбрана для проверки")
+	}
+	if !t.committed {
+		if !componentCoreOverride.CompareAndSwap(t, nil) {
+			// A rejected activation made no write. Nothing to roll back.
+			return nil
+		}
+		return t.requireSelection(t.previous)
+	}
+	if err := t.requireSelection(t.candidateSelection()); err != nil {
+		return err
+	}
+	cfg := filepath.Join(t.root, componentCoreSelection)
+	var err error
+	if t.previous.present {
+		err = atomicWrite(cfg, t.previous.body)
+	} else {
+		err = os.Remove(cfg)
+	}
+	if err != nil {
+		return fmt.Errorf("не удалось восстановить предыдущий выбор Xray: %w", err)
+	}
+	t.committed = false
+	return nil
+}
+
+func (t *componentCoreTransaction) Discard() {
+	componentCoreSelectionMu.Lock()
+	defer componentCoreSelectionMu.Unlock()
+	// The package is cached by version and verified digest, never removed
+	// here: another operation may have used it as an earlier selection.
+	componentCoreOverride.CompareAndSwap(t, nil)
+}
+
+func prepareComponentCore(ctx context.Context, u componentUpdate, sites SiteRules) (*componentCoreTransaction, error) {
 	root, e := trustedComponentRoot()
 	if e != nil {
-		return e
+		return nil, e
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	previous, e := readComponentCoreSelection(root)
+	if e != nil {
+		return nil, e
+	}
+	current := embeddedXrayVersion
+	if c, _, ok := selectedCoreFromSnapshot(root, previous); ok {
+		current = c.Version
+	}
+	if current != u.Current {
+		return nil, fmt.Errorf("версия Xray изменилась; повторите проверку обновлений")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	b, e := fetchVerifiedCore(ctx, githubComponentClient(true), u)
 	if e != nil {
-		return e
+		return nil, e
 	}
 	digest, ok := u.Package.sha256()
 	if !ok {
-		return fmt.Errorf("не удалось подтвердить контрольную сумму")
+		return nil, fmt.Errorf("не удалось подтвердить контрольную сумму")
 	}
 	candidate := installedCoreUpdate{Version: u.Latest, Digest: hex.EncodeToString(digest[:])}
+	if !candidate.valid() {
+		return nil, fmt.Errorf("неверная версия подготовленного Xray")
+	}
 	dir := candidate.componentDir(root)
 	work, e := os.MkdirTemp(root, "update-stage-")
 	if e != nil {
-		return fmt.Errorf("не удалось создать временную папку ядра")
+		return nil, fmt.Errorf("не удалось создать временную папку ядра")
 	}
 	defer func() {
 		if strings.EqualFold(filepath.Dir(work), root) && strings.HasPrefix(filepath.Base(work), "update-stage-") {
@@ -276,39 +441,49 @@ func stageComponentCore(u componentUpdate) error {
 		}
 	}()
 	if e = unpackVerifiedXray(b, work); e != nil {
-		return e
+		return nil, e
 	}
 	valCtx, stop := context.WithTimeout(ctx, 18*time.Second)
 	defer stop()
-	if e = validateStagedXray(valCtx, work, candidate.Version); e != nil {
-		return e
+	if e = validateStagedXrayForSites(valCtx, work, candidate.Version, sites); e != nil {
+		return nil, e
 	}
 	// Never replace an existing executable. An abandoned version does not become active.
 	if _, e = os.Lstat(dir); e == nil {
 		if !nonReparse(dir, true) {
-			return fmt.Errorf("папка обновления имеет недопустимый тип")
+			return nil, fmt.Errorf("папка обновления имеет недопустимый тип")
 		}
 		for _, n := range coreComponentFiles {
 			old, new := filepath.Join(dir, n), filepath.Join(work, n)
 			fi, e := os.Stat(new)
 			if e != nil || !nonReparse(old, false) {
-				return fmt.Errorf("существующая копия обновления не прошла проверку")
+				return nil, fmt.Errorf("существующая копия обновления не прошла проверку")
 			}
 			a, e := readFixedSize(old, fi.Size())
 			d, de := readFixedSize(new, fi.Size())
 			if e != nil || de != nil || !bytes.Equal(a, d) {
-				return fmt.Errorf("существующая копия обновления отличается; она оставлена без изменений")
+				return nil, fmt.Errorf("существующая копия обновления отличается; она оставлена без изменений")
 			}
 		}
 	} else if !os.IsNotExist(e) {
-		return fmt.Errorf("не удалось проверить каталог обновления")
+		return nil, fmt.Errorf("не удалось проверить каталог обновления")
 	} else if e = os.Rename(work, dir); e != nil {
-		return fmt.Errorf("не удалось сохранить отдельную версию Xray")
+		return nil, fmt.Errorf("не удалось сохранить отдельную версию Xray")
 	}
-	if e = atomicWrite(filepath.Join(root, componentCoreSelection), jsonBytes(candidate)); e != nil {
-		return fmt.Errorf("версия проверена, но не удалось сделать её выбранной")
+	return &componentCoreTransaction{root: root, previous: previous, candidate: candidate}, nil
+}
+
+// Preserve the previous entry point for callers that install while disconnected.
+func stageComponentCore(u componentUpdate) error {
+	t, err := prepareComponentCore(context.Background(), u, SiteRules{})
+	if err != nil {
+		return err
 	}
-	return nil
+	defer t.Discard()
+	if err := t.Activate(); err != nil {
+		return err
+	}
+	return t.Commit()
 }
 
 func readFixedSize(p string, n int64) ([]byte, error) {
@@ -325,6 +500,11 @@ func readFixedSize(p string, n int64) ([]byte, error) {
 }
 
 func revertComponentCore() error {
+	componentCoreSelectionMu.Lock()
+	defer componentCoreSelectionMu.Unlock()
+	if componentCoreOverride.Load() != nil {
+		return fmt.Errorf("другое обновление Xray уже выполняется")
+	}
 	root, e := trustedComponentRoot()
 	if e != nil {
 		return e

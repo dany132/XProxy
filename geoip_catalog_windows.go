@@ -10,18 +10,16 @@ import (
 	"path/filepath"
 )
 
+func (s geoCatalogSource) ip() (geoIPCatalog, error) {
+	c, err := readGeoIPCatalogFile(filepath.Join(s.dir, "geoip.dat"))
+	if s.bundledFallback && os.IsNotExist(err) {
+		return readBundledGeoIPCatalog()
+	}
+	return c, err
+}
+
 func loadGeoIPCatalog(run *coreRun) (geoIPCatalog, error) {
-	if run != nil && run.alive() && run.cmd != nil && run.cmd.Dir != "" {
-		return readGeoIPCatalogFile(filepath.Join(run.cmd.Dir, "geoip.dat"))
-	}
-	if _, binary, ok := selectedCoreUpdate(); ok {
-		return readGeoIPCatalogFile(filepath.Join(filepath.Dir(binary), "geoip.dat"))
-	}
-	c, err := readGeoIPCatalogFile(filepath.Join(filepath.Dir(coreExe()), "geoip.dat"))
-	if !os.IsNotExist(err) {
-		return c, err
-	}
-	return readBundledGeoIPCatalog()
+	return currentGeoCatalogSource(run).ip()
 }
 
 func readGeoIPCatalogFile(path string) (geoIPCatalog, error) {

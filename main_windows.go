@@ -29,16 +29,17 @@ var exitRequested bool
 var results = make(chan taskResult, 1)
 
 type taskResult struct {
-	msg                string
-	err                error
-	run                *coreRun
-	stopped            bool
-	siteRecoveryNeeded bool
-	close              bool
-	newState           *State
-	startup            *bool
-	selectPath         string
-	programPaths       programRulePaths
+	msg                  string
+	err                  error
+	run                  *coreRun
+	stopped              bool
+	siteRecoveryNeeded   bool
+	close                bool
+	newState             *State
+	startup              *bool
+	selectPath           string
+	programPaths         programRulePaths
+	componentResumeReady bool
 }
 
 const (
@@ -661,6 +662,15 @@ func handle(id int) {
 	case idHelp:
 		message("Добавьте ссылки, выберите сервер и добавьте EXE из файла или запущенных программ. Поиск по списку: Ctrl+F; закрыть и сбросить: Esc. Чтобы поменять сервер для всего списка, выберите его и нажмите «Выбрать». При добавлении или удалении программы XProxy сам переподключает фильтр.\n\nПункты TCP-пинг, HTTPS-пинг и «Скорость загрузки» в меню «Проверки» проверяют все серверы по очереди. «Проверить всё» запускает все проверки. Замер загрузки использует до 100 МБ на сервер. Журнал показывает адреса запросов и ошибки соединения. Экспорт сохраняет перечень серверов, программ и правил сайтов в JSON без учётных данных. Этот список не заменяет резервную копию. Для переноса подключений на другой ПК выберите «Экспорт для переноса». В этом файле данные доступа не зашифрованы. Импорт принимает JSON для восстановления правил и файлы .xproxy для переноса подключений. Открывайте только доверенные файлы.\n\nПри первом подключении XProxy подготовит Xray и сетевой фильтр. Нужные пакеты, которых нет в сборке, скачиваются с сайтов издателей с проверкой SHA-256. Для этой загрузки нужен интернет.\n\nSOCKS5: socks5://user:password@host:1080#Name\n\nПеред подключением закройте другие программы перехвата трафика. DNS и ICMP могут идти напрямую. Kill Switch отсутствует.\n\nЕсли правила сайтов работают в Edge, но не в Chrome, проверьте расширения, которые задают собственный прокси (например, SmartProxy). Они могут переопределять параметры Windows.", 0x40)
 	case idStart:
+		if filterComponentUpdatePending() {
+			task(func() taskResult {
+				if err := recoverFilterComponentUpdate(); err != nil {
+					return taskResult{err: fmt.Errorf("не удалось завершить восстановление ProxiFyre: %w", err)}
+				}
+				return taskResult{msg: "Обновление ProxiFyre восстановлено. Нажмите «Подключить» ещё раз."}
+			})
+			return
+		}
 		if len(state.Rules) == 0 && state.Sites.Enabled {
 			s := cloneState()
 			task(func() taskResult { return startConnections(s, false) })
@@ -824,6 +834,9 @@ func wnd(h, m, w, l uintptr) uintptr {
 	case wmComponentUpdate:
 		showComponentUpdateResult()
 		return 0
+	case wmComponentInstallPhase:
+		renderComponentOverview()
+		return 0
 	case wmUpdateStartupCopy:
 		finishUpdateStartupCopy()
 		return 0
@@ -961,7 +974,7 @@ func wnd(h, m, w, l uintptr) uintptr {
 		} else if r.programPaths != nil {
 			rebuildProgramList(previousVisibleRulePath(), true)
 		}
-		if r.run != nil && r.err == nil {
+		if r.run != nil && (r.err == nil || r.componentResumeReady) {
 			activeProgramPathWatch = newProgramPathWatch(r.run, state.Rules, r.programPaths, time.Now())
 		} else if r.stopped || r.run != nil {
 			activeProgramPathWatch = nil
@@ -969,6 +982,7 @@ func wnd(h, m, w, l uintptr) uintptr {
 		if r.startup != nil {
 			startupOn, startupStatusKnown = *r.startup, true
 		}
+		finishComponentInstallUI(r)
 		if appUpdateStopped(h, r) {
 			return 0
 		}
@@ -1164,14 +1178,20 @@ func main() {
 	}
 	checkComponentsInJournal()
 	// Snapshot unresolved recovery before starting any asynchronous work.
-	resumeAllowed := updateResumeIntended && !locked && browserRestoreError == nil && !pendingBrowserRecovery && !hasJournal()
+	filterRecoveryPending := filterComponentUpdatePending()
+	resumeAllowed := updateResumeIntended && !locked && browserRestoreError == nil && !pendingBrowserRecovery && !hasJournal() && !filterRecoveryPending
 	if !locked {
 		saved := cloneState()
 		auto := startup && prefs.AutoConnect && saved.hasRoutes() && globalServer(saved) != ""
-		if hasJournal() || auto {
+		if hasJournal() || auto || filterRecoveryPending {
 			task(func() taskResult {
 				if err := recoverSession(); err != nil {
 					return taskResult{err: fmt.Errorf("Не удалось восстановить прежний сеанс: %w", err)}
+				}
+				if filterRecoveryPending {
+					if err := recoverFilterComponentUpdate(); err != nil {
+						return taskResult{err: fmt.Errorf("Не удалось восстановить обновление ProxiFyre: %w", err)}
+					}
 				}
 				cleanupRuntime()
 				if auto {

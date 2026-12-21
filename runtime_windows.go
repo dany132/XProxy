@@ -536,6 +536,15 @@ func startCoreWithDiagnostics(s State, ids []string, incident [8]byte) (*coreRun
 }
 
 func startCoreWithMode(s State, ids []string, incident [8]byte, existingOnly bool) (*coreRun, obj, error) {
+	if trial := componentCoreOverride.Load(); trial != nil {
+		// A trial connection must either use exactly the prepared candidate
+		// or fail; its owner restores the previous selection and reconnects.
+		binary, ok := componentCoreBinary(trial.root, trial.candidate)
+		if !ok {
+			return nil, nil, fmt.Errorf("подготовленное ядро Xray недоступно")
+		}
+		return startCoreBinary(s, ids, incident, binary)
+	}
 	ensure := ensureXray
 	if existingOnly {
 		ensure = func() error { return appUpdateCorePresent(coreExe()) }
@@ -1005,7 +1014,7 @@ func installFilter() error {
 		return e
 	}
 	dir := filepath.Join(protectedDir(), "filter-v2.10.1")
-	if e = stageFilter(dir); e != nil {
+	if e = stageFilterForServiceRegistration(dir); e != nil {
 		return e
 	}
 	_, e = ps(`$ErrorActionPreference='Stop'; $p=Join-Path $env:ProgramFiles 'XProxy\filter-v2.10.1\ProxiFyre.exe'; foreach($protocol in 'TCP','UDP'){ $name="XProxy-EmbeddedFilter-$protocol"; if (!(Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue)) { New-NetFirewallRule -Name $name -DisplayName "XProxy Network Filter ($protocol)" -Program $p -Protocol $protocol -Action Allow -Direction Inbound -EdgeTraversalPolicy Block | Out-Null } }`)

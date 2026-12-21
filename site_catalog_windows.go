@@ -11,20 +11,33 @@ import (
 	"path/filepath"
 )
 
-func loadSiteCatalog(run *coreRun) (siteCatalog, error) {
-	switch {
-	case run != nil && run.alive() && run.cmd != nil && run.cmd.Dir != "":
-		return readSiteCatalogFile(filepath.Join(run.cmd.Dir, "geosite.dat"))
-	default:
-		if _, binary, ok := selectedCoreUpdate(); ok {
-			return readSiteCatalogFile(filepath.Join(filepath.Dir(binary), "geosite.dat"))
-		}
-		c, e := readSiteCatalogFile(filepath.Join(filepath.Dir(coreExe()), "geosite.dat"))
-		if !os.IsNotExist(e) {
-			return c, e
-		}
+// Keep the pair tied to one immutable Xray directory. In particular, a
+// connected session keeps using its own previous assets during staging.
+type geoCatalogSource struct {
+	dir             string
+	bundledFallback bool
+}
+
+func currentGeoCatalogSource(run *coreRun) geoCatalogSource {
+	if run != nil && run.alive() && run.cmd != nil && run.cmd.Dir != "" {
+		return geoCatalogSource{dir: run.cmd.Dir}
+	}
+	if _, binary, ok := selectedCoreUpdate(); ok {
+		return geoCatalogSource{dir: filepath.Dir(binary)}
+	}
+	return geoCatalogSource{dir: filepath.Dir(coreExe()), bundledFallback: true}
+}
+
+func (s geoCatalogSource) site() (siteCatalog, error) {
+	c, err := readSiteCatalogFile(filepath.Join(s.dir, "geosite.dat"))
+	if s.bundledFallback && os.IsNotExist(err) {
 		return readBundledSiteCatalog()
 	}
+	return c, err
+}
+
+func loadSiteCatalog(run *coreRun) (siteCatalog, error) {
+	return currentGeoCatalogSource(run).site()
 }
 
 func readSiteCatalogFile(path string) (siteCatalog, error) {
