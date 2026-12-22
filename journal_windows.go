@@ -63,6 +63,9 @@ func createJournal() {
 	installJournalSurface(h)
 	if hasRichJournal {
 		send(h, 0x435, 0, 100000) // EM_EXLIMITTEXT
+		// Rows are manually clipped to their measured cells. A soft wrap
+		// would split one table row and move the native scroll alignment.
+		send(h, 0x448, 0, 0) // EM_SETTARGETDEVICE: zero width disables soft wrap.
 	}
 	restoreJournalBackground(h)
 	resizeJournalInset()
