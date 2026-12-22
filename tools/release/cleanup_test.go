@@ -259,7 +259,7 @@ func TestCleanupOneReleaseAssetAndNoteBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	x, err := cleanupExtraReleaseFiles(plan, path, pub)
-	if err != nil || len(x) != 1 || len(plan.files) != 5 || x[0].name != "XProxy-Cleanup-0.7.25-x64.bat" ||
+	if err != nil || len(x) != 1 || len(plan.files) != 5 || x[0].name != cleanupBatName() ||
 		x[0].digest != fmt.Sprintf("sha256:%s", cleanupSHA(bat)) {
 		t.Fatalf("wrong optional asset set: count=%d error=%v", len(x), err)
 	}
@@ -283,7 +283,7 @@ func TestCleanupOneReleaseAssetAndNoteBinding(t *testing.T) {
 
 func TestCleanupBATRequiresExactlyFivePortableReleaseFiles(t *testing.T) {
 	plan, _, key := cleanupFixture(t)
-	for _, name := range []string{"XProxy-Setup-0.7.25-x64.exe", manifestName} {
+	for _, name := range []string{setupAssetName(cleanupVersion), manifestName} {
 		modified := plan
 		modified.files = append([]releaseFile(nil), plan.files...)
 		modified.files[len(modified.files)-1].name = name

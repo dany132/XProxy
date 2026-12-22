@@ -584,3 +584,27 @@ func TestPublisherDraftURLRejectsForeignOrMalformedValues(t *testing.T) {
 		}
 	}
 }
+
+func TestPublisherRequiresCurrentSignedCleanup(t *testing.T) {
+	current := mockPlanForTag("v" + cleanupVersion)
+	if cleanupVersion != "0.7.26" || !requiresReleaseCleanup(current) ||
+		requiresReleaseCleanup(mockPlanForTag("v0.7.25")) ||
+		requiresReleaseCleanup(mockPlanForTag("v"+cleanupVersion+"-preview.1")) {
+		t.Fatalf("manual cleanup release gate does not match the current stable version %q", cleanupVersion)
+	}
+	found := false
+	for _, d := range releasePrimaryDownloads(current) {
+		if d.name == cleanupBatName() {
+			found = true
+			if !strings.HasSuffix(releaseAssetDownloadURL(current, d.name), "/v0.7.26/XProxy-Cleanup-0.7.26-x64.bat") {
+				t.Fatal("current clean-up download link mismatch")
+			}
+		}
+		if strings.Contains(d.name, "Setup") {
+			t.Fatal("portable-only release lists Setup")
+		}
+	}
+	if !found {
+		t.Fatal("manual cleanup asset not listed")
+	}
+}

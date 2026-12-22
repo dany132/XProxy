@@ -728,6 +728,10 @@ func (p publisherHTTP) publish(ctx context.Context, plan releasePlan) error {
 	return p.verifyPublic(ctx, plan, r.ID)
 }
 
+func requiresReleaseCleanup(plan releasePlan) bool {
+	return !plan.preview && plan.tag == "v"+cleanupVersion
+}
+
 func runPublisher(args []string, out io.Writer, transport http.RoundTripper, auth func() (string, error)) error {
 	cmd := args[0]
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
@@ -758,16 +762,16 @@ func runPublisher(args []string, out io.Writer, transport http.RoundTripper, aut
 		if err != nil {
 			return err
 		}
-		if plan.tag == "v0.7.25" && manualCleanup == "" {
-			return errors.New("XProxy 0.7.25 requires its separately signed manual cleanup BAT")
+		if requiresReleaseCleanup(plan) && manualCleanup == "" {
+			return fmt.Errorf("XProxy %s requires its separately signed manual cleanup BAT", cleanupVersion)
 		}
 		if manualCleanup != "" {
 			extra, err := cleanupExtraReleaseFiles(plan, manualCleanup, pub)
 			if err != nil {
 				return err
 			}
-			if plan.tag == "v0.7.25" && (len(extra) != 1 || extra[0].name != releaseBATAssetName(plan)) {
-				return errors.New("XProxy 0.7.25 requires exactly one separately signed BAT")
+			if requiresReleaseCleanup(plan) && (len(extra) != 1 || extra[0].name != releaseBATAssetName(plan)) {
+				return fmt.Errorf("XProxy %s requires exactly one separately signed BAT", cleanupVersion)
 			}
 			plan.files = append(plan.files, extra...)
 			plan, err = releasePlanWithNotes(plan, notes)

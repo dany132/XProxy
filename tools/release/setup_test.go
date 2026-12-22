@@ -105,7 +105,7 @@ func TestPortableOnlyReleasePolicy(t *testing.T) {
 // Use the actual Go release builder and real signed Windows executables with
 // a scratch key, without executing Setup, the app or the cleanup BAT.
 func TestPortableOnlyOfflineReleaseBuild(t *testing.T) {
-	testOfflineReleaseBuild(t, "0.7.25", false)
+	testOfflineReleaseBuild(t, cleanupVersion, false)
 }
 
 func TestSetupOfflineReleaseBuild(t *testing.T) {
