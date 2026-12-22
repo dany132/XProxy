@@ -419,7 +419,13 @@ func restoreFilterSession() error {
 		return e
 	}
 	p, e := filterConfigPathForRecovery(s)
-	if e != nil || !strings.EqualFold(p, j.ConfigPath) {
+	if errors.Is(e, errFilterServiceImageMissing) {
+		p, e = restoreMissingManagedFilterDirectory(s, j, b)
+	}
+	if e != nil {
+		return fmt.Errorf("Не удалось восстановить исходную конфигурацию ProxiFyre; журнал сохранён: %w", e)
+	}
+	if !strings.EqualFold(p, j.ConfigPath) {
 		return fmt.Errorf("Путь ProxiFyre изменился; восстановление вручную")
 	}
 	current, e := os.ReadFile(p)

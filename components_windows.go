@@ -3,8 +3,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"debug/pe"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -188,10 +190,230 @@ func filterConnectRepairPlan(c filterCheck) (bool, error) {
 	return false, problem
 }
 
+func bootstrapTrustedSID(sid []byte) bool {
+	// S-1-5-18 (SYSTEM) and S-1-5-32-544 (built-in Administrators).
+	return bytes.Equal(sid, []byte{1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0}) ||
+		bytes.Equal(sid, []byte{1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0})
+}
+
+func bootstrapACLIsPrivate(acl []byte) bool {
+	// File and directory write/append/EA/delete-child/attribute rights, plus
+	// DELETE, WRITE_DAC, WRITE_OWNER, MAXIMUM_ALLOWED and generic write/all.
+	const write = 0x00000156 | 0x000d0000 | 0x02000000 | 0x50000000
+	if len(acl) < 8 {
+		return false
+	}
+	n := int(binary.LittleEndian.Uint16(acl[4:6]))
+	for off, i := 8, 0; i < n; i++ {
+		if off > len(acl)-8 {
+			return false
+		}
+		size := int(binary.LittleEndian.Uint16(acl[off+2 : off+4]))
+		if size < 16 || off+size > len(acl) {
+			return false
+		}
+		switch acl[off] {
+		case 0: // ACCESS_ALLOWED_ACE: ordinary read-only grants are fine.
+			if binary.LittleEndian.Uint32(acl[off+4:off+8])&write != 0 && !bootstrapTrustedSID(acl[off+8:off+size]) {
+				return false
+			}
+		case 1: // ACCESS_DENIED_ACE never grants permission.
+		default:
+			return false
+		}
+		off += size
+	}
+	return true
+}
+
+func bootstrapRootPrivate(owner uintptr, acl []byte, protected bool) bool {
+	return protected && bootstrapOwnerTrusted(owner) && bootstrapACLIsPrivate(acl)
+}
+
+func bootstrapOwnerTrusted(owner uintptr) bool {
+	if owner == 0 {
+		return false
+	}
+	n, _, _ := appUpdateSecurity.NewProc("GetLengthSid").Call(owner)
+	return (n == 12 || n == 16) && bootstrapTrustedSID(unsafe.Slice((*byte)(unsafe.Pointer(owner)), int(n)))
+}
+
+func verifyBootstrapFilterRoot(root string) error {
+	var descriptor uintptr
+	code, _, _ := appUpdateSecurity.NewProc("GetNamedSecurityInfoW").Call(
+		uintptr(unsafe.Pointer(utf(root))), 1, 0x5, 0, 0, 0, 0, uintptr(unsafe.Pointer(&descriptor)))
+	if code != 0 || descriptor == 0 {
+		return fmt.Errorf("Не удалось подтвердить права защищённой папки XProxy (код Windows %d)", code)
+	}
+	defer kernel.NewProc("LocalFree").Call(descriptor)
+	if bootstrapRootPrivate(appUpdateACLParts(descriptor)) {
+		return nil
+	}
+	return fmt.Errorf("Папка XProxy допускает неподтверждённое изменение прав или запись без повышения. Обратитесь к администратору; файлы и журналы сохранены")
+}
+
+func legacyBootstrapACL(acl, currentUser []byte) bool {
+	// Recognize only one exact harmless-to-tighten legacy layout: SYSTEM
+	// and built-in Administrators with inherited FullControl, plus the
+	// explicitly granted FullControl of the current account. No other ACE.
+	if len(acl) < 8 || len(currentUser) < 8 || bootstrapTrustedSID(currentUser) ||
+		binary.LittleEndian.Uint16(acl[4:6]) != 3 {
+		return false
+	}
+	var system, admins, user int
+	for off, i := 8, 0; i < 3; i++ {
+		if off > len(acl)-8 || acl[off] != 0 {
+			return false
+		}
+		size := int(binary.LittleEndian.Uint16(acl[off+2 : off+4]))
+		if size < 16 || off+size > len(acl) || binary.LittleEndian.Uint32(acl[off+4:off+8]) != 0x001f01ff {
+			return false
+		}
+		sid := acl[off+8 : off+size]
+		switch {
+		case bootstrapTrustedSID(sid) && acl[off+1] == 3:
+			if len(sid) == 12 {
+				system++
+			} else {
+				admins++
+			}
+		case bytes.Equal(sid, currentUser) && (acl[off+1] == 0 || acl[off+1] == 3):
+			user++
+		default:
+			return false
+		}
+		off += size
+	}
+	return system == 1 && admins == 1 && user == 1
+}
+
+func currentBootstrapUserSID() ([]byte, error) {
+	token, err := syscall.OpenCurrentProcessToken()
+	if err != nil {
+		return nil, err
+	}
+	defer token.Close()
+	u, err := token.GetTokenUser()
+	if err != nil || u.User.Sid == nil {
+		return nil, fmt.Errorf("Не удалось подтвердить текущую учётную запись Windows")
+	}
+	n, _, _ := appUpdateSecurity.NewProc("GetLengthSid").Call(uintptr(unsafe.Pointer(u.User.Sid)))
+	if n < 8 || n > 68 {
+		return nil, fmt.Errorf("Не удалось проверить SID текущей учётной записи Windows")
+	}
+	id := append([]byte(nil), unsafe.Slice((*byte)(unsafe.Pointer(u.User.Sid)), int(n))...)
+	runtime.KeepAlive(u)
+	return id, nil
+}
+
+func openBootstrapRootForACL(root string) (syscall.Handle, error) {
+	const readControl, writeDACL, readAttributes = 0x20000, 0x40000, 0x80
+	const backupSemantics, openReparsePoint = 0x02000000, 0x00200000
+	// Do not share DELETE: hold the exact directory throughout recognition
+	// and migration. Never follow a final reparse point.
+	h, err := syscall.CreateFile(utf(root), readControl|writeDACL|readAttributes, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE,
+		nil, syscall.OPEN_EXISTING, backupSemantics|openReparsePoint, 0)
+	if err != nil {
+		return 0, err
+	}
+	var info syscall.ByHandleFileInformation
+	path := make([]uint16, 32768)
+	n, _, _ := kernel.NewProc("GetFinalPathNameByHandleW").Call(uintptr(h), uintptr(unsafe.Pointer(&path[0])), uintptr(len(path)), 0)
+	if err := syscall.GetFileInformationByHandle(h, &info); err != nil || info.FileAttributes&0x10 == 0 ||
+		info.FileAttributes&(0x400|0x40) != 0 || n == 0 || n >= uintptr(len(path)) ||
+		!strings.EqualFold(strings.TrimPrefix(syscall.UTF16ToString(path[:n]), "\\\\?\\"), root) {
+		_ = syscall.CloseHandle(h)
+		return 0, fmt.Errorf("Не удалось подтвердить точную системную папку XProxy по дескриптору")
+	}
+	return h, nil
+}
+
+func bootstrapRootSecurity(h syscall.Handle) (uintptr, error) {
+	var sd uintptr
+	code, _, _ := appUpdateSecurity.NewProc("GetSecurityInfo").Call(
+		uintptr(h), 1, 0x5, 0, 0, 0, 0, uintptr(unsafe.Pointer(&sd)))
+	if code != 0 || sd == 0 {
+		return 0, fmt.Errorf("Не удалось проверить защищённые права XProxy (код Windows %d)", code)
+	}
+	return sd, nil
+}
+
+func migrateConfirmedBootstrapRoot(root string, expected service) error {
+	// This function is called only from the user's explicitly confirmed
+	// Connect repair, not by startup, package checks or background recovery.
+	s, present, err := inspectService(svcName)
+	if err != nil || !present || !ownsBootstrapFilter(root, s) || !strings.EqualFold(s.PathName, expected.PathName) ||
+		s.State != "Stopped" || s.StartMode != "Manual" || hasJournal() || anyFilterComponentUpdatePending() {
+		return fmt.Errorf("Не подтверждена остановленная штатная служба; права XProxy не изменены")
+	}
+	userSID, err := currentBootstrapUserSID()
+	if err != nil {
+		return err
+	}
+	h, err := openBootstrapRootForACL(root)
+	if err != nil {
+		return fmt.Errorf("Не удалось проверить папку XProxy: %w", err)
+	}
+	defer syscall.CloseHandle(h)
+	return tightenLegacyBootstrapACL(h, userSID)
+}
+
+func tightenLegacyBootstrapACL(h syscall.Handle, userSID []byte) error {
+	sd, err := bootstrapRootSecurity(h)
+	if err != nil {
+		return err
+	}
+	defer kernel.NewProc("LocalFree").Call(sd)
+	owner, acl, protected := appUpdateACLParts(sd)
+	if bootstrapRootPrivate(owner, acl, protected) {
+		return nil
+	}
+	if !protected || !bootstrapOwnerTrusted(owner) || !legacyBootstrapACL(acl, userSID) {
+		return fmt.Errorf("Права папки XProxy не совпали с известной старой схемой; они не изменены")
+	}
+	var desired uintptr
+	ok, _, err := appUpdateSecurity.NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW").Call(
+		uintptr(unsafe.Pointer(utf(filterUpdatePrivateSD))), 1, uintptr(unsafe.Pointer(&desired)), 0)
+	if ok == 0 || desired == 0 {
+		return fmt.Errorf("Не удалось подготовить безопасные права XProxy: %w", err)
+	}
+	defer kernel.NewProc("LocalFree").Call(desired)
+	_, target, _ := appUpdateACLParts(desired)
+	if len(target) == 0 {
+		return fmt.Errorf("Не удалось подготовить защищённый список доступа XProxy")
+	}
+	fresh, err := bootstrapRootSecurity(h)
+	if err != nil {
+		return err
+	}
+	defer kernel.NewProc("LocalFree").Call(fresh)
+	freshOwner, freshACL, freshProtected := appUpdateACLParts(fresh)
+	if !freshProtected || !bootstrapOwnerTrusted(freshOwner) || !bytes.Equal(acl, freshACL) {
+		return fmt.Errorf("Права папки XProxy изменились; они не перезаписаны")
+	}
+	code, _, _ := appUpdateSecurity.NewProc("SetSecurityInfo").Call(uintptr(h), 1, 0x80000004, 0, 0,
+		uintptr(unsafe.Pointer(&target[0])), 0) // DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+	if code != 0 {
+		return fmt.Errorf("Не удалось защитить штатную папку XProxy (код Windows %d)", code)
+	}
+	verified, err := bootstrapRootSecurity(h)
+	if err != nil {
+		return err
+	}
+	defer kernel.NewProc("LocalFree").Call(verified)
+	if !bootstrapRootPrivate(appUpdateACLParts(verified)) {
+		return fmt.Errorf("Не удалось подтвердить защищённые права после миграции")
+	}
+	return nil
+}
+
 func bootstrapFilterGuard(root string, expected *service) error {
 	actual, err := managedFilterRoot()
 	if err != nil || !strings.EqualFold(root, actual) || anyFilterComponentUpdatePending() || hasJournal() {
 		return fmt.Errorf("Сначала завершите восстановление прежнего сеанса или обновления ProxiFyre")
+	}
+	if err := verifyBootstrapFilterRoot(root); err != nil {
+		return err
 	}
 	s, present, err := inspectService(svcName)
 	if err != nil {
@@ -208,6 +430,107 @@ func bootstrapFilterGuard(root string, expected *service) error {
 		return fmt.Errorf("Служба ProxiFyre изменилась или не принадлежит XProxy; её файлы не изменены")
 	}
 	return nil
+}
+
+// An absent live directory is not an excuse to drop either recovery record.
+// If an update is pending, restore only an independently confirmed prior
+// package whose config matches the original session snapshot byte for byte.
+func restoreMissingManagedFilterDirectory(s service, session journal, rawSession []byte) (string, error) {
+	root, err := managedFilterRoot()
+	if err != nil || !ownsBootstrapFilter(root, s) || s.State != "Stopped" || s.StartMode != "Manual" {
+		return "", errFilterServiceImageMissing
+	}
+	tx := newFilterComponentUpdate(root)
+	config := filepath.Join(tx.live(), filterConfigFile)
+	if !tx.absent(tx.live()) {
+		return "", errFilterServiceImageMissing
+	}
+	if !strings.EqualFold(config, session.ConfigPath) || !filterComponentHash.MatchString(session.NewHash) ||
+		len(session.Old) > 16<<20 || !session.OldExists && len(session.Old) != 0 {
+		return "", fmt.Errorf("Не удалось подтвердить исходную конфигурацию исчезнувшего ProxiFyre; журнал сохранён")
+	}
+	if err := verifyBootstrapFilterRoot(root); err != nil {
+		return "", err
+	}
+	checkUnchanged := func() error {
+		current, present, err := inspectService(svcName)
+		liveRecord, readErr := appUpdateReadLocal(journalPath(), 24<<20)
+		defer clear(liveRecord)
+		if err != nil || !present || !ownsBootstrapFilter(root, current) || current.State != "Stopped" ||
+			current.StartMode != "Manual" || !tx.absent(tx.live()) || readErr != nil || !bytes.Equal(liveRecord, rawSession) {
+			return fmt.Errorf("Служба или журнал ProxiFyre изменились; восстановление отменено")
+		}
+		return verifyBootstrapFilterRoot(root)
+	}
+	baselineMatches := func(dir string) bool {
+		b, err := tx.read(filepath.Join(dir, filterConfigFile), 16<<20)
+		defer clear(b)
+		return session.OldExists && err == nil && bytes.Equal(b, session.Old) ||
+			!session.OldExists && os.IsNotExist(err)
+	}
+	if externalFilterComponentUpdatePending() {
+		return "", fmt.Errorf("Обнаружен незавершённый сторонний ProxiFyre; штатные файлы и журналы сохранены")
+	}
+	if filterComponentUpdatePending() {
+		plan, err := tx.readPlan()
+		if err != nil {
+			return "", fmt.Errorf("Не удалось проверить резервную копию обновления ProxiFyre: %w", err)
+		}
+		tx.plan = plan
+		if !tx.matchesFiles(tx.prior(), plan.Previous, false) || !baselineMatches(tx.prior()) {
+			return "", fmt.Errorf("Резервная папка ProxiFyre не совпала с исходной конфигурацией; оба журнала сохранены")
+		}
+		if err := checkUnchanged(); err != nil {
+			return "", err
+		}
+		fresh, err := tx.readPlan()
+		if err != nil || !fresh.matches(plan) || externalFilterComponentUpdatePending() {
+			return "", fmt.Errorf("Журнал обновления ProxiFyre изменился; файлы не тронуты")
+		}
+		if err := filterComponentMove(tx.prior(), tx.live()); err != nil {
+			return "", fmt.Errorf("Не удалось вернуть проверенную резервную папку ProxiFyre: %w", err)
+		}
+		if !tx.matchesFiles(tx.live(), plan.Previous, false) || !baselineMatches(tx.live()) {
+			return "", fmt.Errorf("Возвращённая папка ProxiFyre не прошла проверку; оба журнала сохранены")
+		}
+		return config, nil
+	}
+	if err := checkUnchanged(); err != nil {
+		return "", err
+	}
+	if !session.OldExists {
+		// The original config did not exist, and verified absence is enough.
+		// Normal session restoration will remove only its own journal.
+		return config, nil
+	}
+	// There is no update journal. Restore only the connection's config in
+	// a fresh private directory; manual Connect can then restore verified binaries.
+	stage := filepath.Join(root, "filter-bootstrap-config-"+id())
+	if err := filterUpdatePrivateDir(stage, true); err != nil {
+		return "", err
+	}
+	defer func() {
+		if nonReparse(stage, true) && filterUpdatePrivateDir(stage, false) == nil {
+			_ = os.Remove(filepath.Join(stage, filterConfigFile))
+			_ = os.Remove(stage)
+		}
+	}()
+	if err := atomicWrite(filepath.Join(stage, filterConfigFile), session.Old); err != nil {
+		return "", err
+	}
+	if err := checkUnchanged(); err != nil {
+		return "", err
+	}
+	if anyFilterComponentUpdatePending() {
+		return "", fmt.Errorf("Появилось незавершённое обновление ProxiFyre; конфигурация не заменена")
+	}
+	if err := filterComponentMove(stage, tx.live()); err != nil {
+		return "", fmt.Errorf("Не удалось вернуть исходную конфигурацию ProxiFyre: %w", err)
+	}
+	if !baselineMatches(tx.live()) {
+		return "", fmt.Errorf("Возвращённая конфигурация ProxiFyre не совпала со слепком; журнал сохранён")
+	}
+	return config, nil
 }
 
 func replaceBootstrapFilter(root, stage, prior string, guard func() error, move func(string, string) error) error {
@@ -358,6 +681,15 @@ func stageManagedFilterBootstrap(ctx context.Context, expected *service) error {
 }
 
 func repairManagedFilterBootstrap(ctx context.Context, expected service) error {
+	root, err := managedFilterRoot()
+	if err != nil {
+		return err
+	}
+	if err := verifyBootstrapFilterRoot(root); err != nil {
+		if migrateErr := migrateConfirmedBootstrapRoot(root, expected); migrateErr != nil {
+			return errors.Join(err, migrateErr)
+		}
+	}
 	return stageManagedFilterBootstrap(ctx, &expected)
 }
 

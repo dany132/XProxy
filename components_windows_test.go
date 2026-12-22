@@ -3,12 +3,15 @@
 package main
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"unsafe"
 )
 
 func TestFilterCheckSeparatesDisabledAndStopped(t *testing.T) {
@@ -136,5 +139,143 @@ func TestFilterBootstrapReplacePreservesOwnedBackup(t *testing.T) {
 				t.Fatalf("successful replacement failed to preserve the right directories: %v", err)
 			}
 		})
+	}
+}
+
+func TestBootstrapACLAllowsOnlyConfirmedLegacyMigration(t *testing.T) {
+	system := []byte{1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0}
+	admins := []byte{1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0}
+	user := []byte{1, 2, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 42, 0, 0, 0}
+	other := append([]byte(nil), user...)
+	other[12]++
+	type entry struct {
+		sid  []byte
+		mask uint32
+	}
+	build := func(entries ...entry) []byte {
+		b := make([]byte, 8)
+		b[0] = 2
+		binary.LittleEndian.PutUint16(b[4:6], uint16(len(entries)))
+		for _, e := range entries {
+			ace := make([]byte, 8, 8+len(e.sid))
+			ace[1] = 3
+			binary.LittleEndian.PutUint16(ace[2:4], uint16(len(ace)+len(e.sid)))
+			binary.LittleEndian.PutUint32(ace[4:8], e.mask)
+			b = append(b, ace...)
+			b = append(b, e.sid...)
+		}
+		binary.LittleEndian.PutUint16(b[2:4], uint16(len(b)))
+		return b
+	}
+	const full, read = 0x001f01ff, 0x001200a9
+	sys, adm := entry{system, full}, entry{admins, full}
+	if !bootstrapACLIsPrivate(build(sys, adm, entry{user, read})) {
+		t.Fatal("read-only access was mistaken for a write grant")
+	}
+	legacy := build(sys, adm, entry{user, full})
+	if bootstrapACLIsPrivate(legacy) || !legacyBootstrapACL(legacy, user) || legacyBootstrapACL(legacy, other) {
+		t.Fatal("legacy write access must be tightened only for the confirmed current user")
+	}
+	if legacyBootstrapACL(build(sys, adm, entry{user, full}, entry{other, read}), user) ||
+		legacyBootstrapACL(build(sys, adm, entry{other, full}), user) {
+		t.Fatal("migration would erase a foreign ACE")
+	}
+}
+
+func TestBootstrapACLDirectoryHandleHasExactPath(t *testing.T) {
+	dir := t.TempDir()
+	h, err := openBootstrapRootForACL(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.CloseHandle(h)
+}
+
+func TestBootstrapACLNativeMigrationOnlyTouchesConfirmedFixture(t *testing.T) {
+	if !admin() {
+		t.Skip("creating a fixture owned by built-in Administrators requires elevation")
+	}
+	dir := filepath.Join(t.TempDir(), "filter-acl-fixture")
+	if err := filterUpdatePrivateDir(dir, true); err != nil {
+		t.Fatal(err)
+	}
+	h, err := openBootstrapRootForACL(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.CloseHandle(h)
+	token, err := syscall.OpenCurrentProcessToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer token.Close()
+	u, err := token.GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := u.User.Sid.String()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawID, err := currentBootstrapUserSID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(dir, "unrelated-fixture.txt")
+	payload := []byte{1, 0, 0x7f, 4}
+	if err := os.WriteFile(sentinel, payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	setFixtureACL := func(suffix string) {
+		t.Helper()
+		var sd uintptr
+		ok, _, err := appUpdateSecurity.NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW").Call(
+			uintptr(unsafe.Pointer(utf(filterUpdatePrivateSD+suffix))), 1, uintptr(unsafe.Pointer(&sd)), 0)
+		if ok == 0 || sd == 0 {
+			t.Fatal(err)
+		}
+		defer kernel.NewProc("LocalFree").Call(sd)
+		_, acl, _ := appUpdateACLParts(sd)
+		if len(acl) == 0 {
+			t.Fatal("cannot read the fixture legacy ACL")
+		}
+		code, _, _ := appUpdateSecurity.NewProc("SetSecurityInfo").Call(uintptr(h), 1, 0x80000004,
+			0, 0, uintptr(unsafe.Pointer(&acl[0])), 0)
+		if code != 0 {
+			t.Fatalf("cannot set temporary fixture ACL: Windows %d", code)
+		}
+	}
+	readFixtureACL := func() []byte {
+		t.Helper()
+		sd, err := bootstrapRootSecurity(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer kernel.NewProc("LocalFree").Call(sd)
+		_, acl, _ := appUpdateACLParts(sd)
+		return append([]byte(nil), acl...)
+	}
+	setFixtureACL("(A;OICI;FR;;;BU)")
+	if err := verifyBootstrapFilterRoot(dir); err != nil {
+		t.Fatalf("read-only access on temporary fixture should remain allowed: %v", err)
+	}
+	setFixtureACL("(A;OICI;FA;;;BU)")
+	before := readFixtureACL()
+	if verifyBootstrapFilterRoot(dir) == nil || tightenLegacyBootstrapACL(h, rawID) == nil || !bytes.Equal(before, readFixtureACL()) {
+		t.Fatal("a foreign writer is not migrated and its original ACL must not change")
+	}
+	setFixtureACL("(A;OICI;FA;;;" + id + ")")
+	if verifyBootstrapFilterRoot(dir) == nil {
+		t.Fatal("legacy access was mistaken for a private ACL")
+	}
+	if err := tightenLegacyBootstrapACL(h, rawID); err != nil {
+		t.Fatal(err)
+	}
+	if err := filterUpdatePrivateDir(dir, false); err != nil {
+		t.Fatalf("migration did not return the fixture to the exact protected ACL: %v", err)
+	}
+	actual, err := os.ReadFile(sentinel)
+	if err != nil || !bytes.Equal(actual, payload) {
+		t.Fatalf("migration changed existing fixture content: %v", err)
 	}
 }
