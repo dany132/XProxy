@@ -238,32 +238,44 @@ func appUpdateCleanStages(base string) {
 	}
 }
 
+func makeAppUpdateStageDir(base string) (string, error) {
+	var token [16]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return "", err
+	}
+	stage := filepath.Join(base, "stage-"+hex.EncodeToString(token[:]))
+	if err := os.Mkdir(stage, 0700); err != nil {
+		return "", err
+	}
+	return stage, nil
+}
+
 func createAppUpdateStage(ctx context.Context, trust appUpdateTrust, r appRelease, progress func(int64), verifying func()) (string, string, error) {
 	base, err := appUpdateBasePath()
 	if err != nil {
 		return "", "", err
 	}
-	if err := appUpdateProtectedDir(base, true); err != nil {
-		return "", "", err
-	}
-	dest := filepath.Join(base, appUpdateInstalledName)
-	mode := "install"
-	if strings.EqualFold(ownExe, dest) {
-		if err := appUpdatePathCheck(dest, false); err != nil {
-			return "", "", err
+	mode := appUpdateModeForExecutable(ownExe, base)
+	download := func(path string, m appReleaseManifest) error {
+		if m != r.appReleaseManifest {
+			return errors.New("предложение обновления не совпадает с подписанным выпуском")
 		}
-		mode = "replace"
-	} else if _, err := os.Lstat(dest); !os.IsNotExist(err) {
-		return "", "", errors.New("откройте установленный XProxy из Program Files\\XProxyApp, чтобы обновить его")
+		return downloadAppUpdatePayload(ctx, path, trust, r, progress, verifying)
+	}
+	if mode == appUpdatePortableMode {
+		stage, err := appUpdatePreparePortable(base, trust, r.manifest, r.signature, download)
+		return stage, mode, err
+	}
+	if err := appUpdateProtectedDir(base, false); err != nil {
+		return "", mode, err
+	}
+	if err := appUpdatePathCheck(filepath.Join(base, appUpdateInstalledName), false); err != nil {
+		return "", mode, err
 	}
 	appUpdateCleanStages(base)
-	var token [16]byte
-	if _, err := rand.Read(token[:]); err != nil {
-		return "", "", err
-	}
-	stage := filepath.Join(base, "stage-"+hex.EncodeToString(token[:]))
-	if err := os.Mkdir(stage, 0700); err != nil {
-		return "", "", err
+	stage, err := makeAppUpdateStageDir(base)
+	if err != nil {
+		return "", mode, err
 	}
 	ok := false
 	defer func() {
@@ -271,16 +283,20 @@ func createAppUpdateStage(ctx context.Context, trust appUpdateTrust, r appReleas
 			appUpdateRemoveStage(stage)
 		}
 	}()
-	if err := os.WriteFile(filepath.Join(stage, appUpdateManifestAsset), r.manifest, 0600); err != nil {
-		return "", "", err
+	if err := appUpdateWriteEnvelope(stage, r.manifest, r.signature); err != nil {
+		return "", mode, err
 	}
-	if err := os.WriteFile(filepath.Join(stage, appUpdateSignatureAsset), r.signature, 0600); err != nil {
-		return "", "", err
+	if err := download(filepath.Join(stage, appUpdateStagedName), r.appReleaseManifest); err != nil {
+		return "", mode, err
 	}
-	p := filepath.Join(stage, appUpdateStagedName)
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	ok = true
+	return stage, mode, nil
+}
+
+func downloadAppUpdatePayload(ctx context.Context, path string, trust appUpdateTrust, r appRelease, progress func(int64), verifying func()) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	if err != nil {
-		return "", "", err
+		return err
 	}
 	if err = appUpdateBinaryRequest(ctx, appUpdateBinaryClient(), appDownloadURL(trust, r.tag, r.Asset), f, r.Size, appUpdateBinaryIdle, progress); err == nil {
 		if verifying != nil {
@@ -293,16 +309,15 @@ func createAppUpdateStage(ctx context.Context, trust appUpdateTrust, r appReleas
 	}
 	closeErr := f.Close()
 	if err != nil {
-		return "", "", err
+		return err
 	}
-	if closeErr != nil {
-		return "", "", closeErr
-	}
-	ok = true
-	return stage, mode, nil
+	return closeErr
 }
 
 func startAppUpdateInstaller(stage, mode string, resume appUpdateResume) error {
+	if mode != appUpdateReplaceMode {
+		return errors.New("переносное обновление нельзя запускать как установщик")
+	}
 	self, err := syscall.GetCurrentProcess()
 	if err != nil {
 		return err
@@ -522,7 +537,7 @@ func runAppUpdateInstaller(args []string) error {
 	if piderr != nil || parent == 0 || uint64(parent) != pid || parent == uintptr(os.Getpid()) {
 		return errors.New("не удалось подтвердить предыдущий процесс XProxy")
 	}
-	if !appIsNewer(appVersion, args[1]) || (args[2] != "install" && args[2] != "replace") {
+	if !appIsNewer(appVersion, args[1]) || (args[2] != appUpdateLegacyInstallMode && args[2] != appUpdateReplaceMode) {
 		return errors.New("версия или режим обновления недопустимы")
 	}
 	b, err := appUpdateReadLocal(filepath.Join(stage, appUpdateManifestAsset), appUpdateMaxManifest)
@@ -540,6 +555,19 @@ func runAppUpdateInstaller(args []string) error {
 	if m.Version != appVersion {
 		return errors.New("номер версии пакета не соответствует приложению")
 	}
+	if args[2] == appUpdateLegacyInstallMode {
+		// 0.7.19/20 called this an installation when started outside the
+		// installed folder. Keep the signed package, but never migrate.
+		delivery, err := appUpdatePreparePortable(base, trust, b, s, func(next string, signed appReleaseManifest) error {
+			return makeAppUpdateReplacement(ownExe, next, signed)
+		})
+		if err != nil {
+			return err
+		}
+		_, _ = syscall.WaitForSingleObject(h, 30_000)
+		showAppUpdatePortableReady(delivery, true)
+		return nil
+	}
 	next := filepath.Join(stage, "next.exe")
 	defer os.Remove(next)
 	if err := makeAppUpdateReplacement(ownExe, next, m); err != nil {
@@ -550,7 +578,7 @@ func runAppUpdateInstaller(args []string) error {
 		return errors.New("предыдущий XProxy не завершился; обновление отменено")
 	}
 	dest, prior := filepath.Join(base, appUpdateInstalledName), filepath.Join(base, appUpdatePreviousName)
-	existing := args[2] == "replace"
+	const existing = true
 	if err := appUpdateReplace(dest, next, prior, existing); err != nil {
 		return fmt.Errorf("не удалось заменить приложение: %w", err)
 	}

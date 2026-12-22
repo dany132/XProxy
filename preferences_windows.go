@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -45,18 +46,9 @@ func queryStartupStatus() {
 	}
 }
 
-// An updated process announces that it is ready before touching the startup
-// copy. Scheduler COM inspection and protected copying must not block repaint
-// or delivery of the separate session-resume result.
-func beginUpdateStartupCopy(h uintptr) {
-	needsCopy, err := startupCopyRefreshNeeded()
-	if err != nil {
-		log("Не удалось обновить копию для автозапуска: " + err.Error())
-	}
-	if !needsCopy {
-		go queryStartupStatus()
-		return
-	}
+// Scheduler inspection and copy recovery run off the UI thread. The updated
+// app announces that it is ready before starting this optional work.
+func beginStartupCopyRefresh(h uintptr) {
 	pendingUpdateStartupCopy.start(
 		func() startupCopyResult { return refreshConfirmedStartupCopy(startupEnabled, copyStartupExecutable) },
 		func() { call("PostMessageW", h, wmUpdateStartupCopy, 0, 0) },
@@ -73,7 +65,11 @@ func finishUpdateStartupCopy() bool {
 		startupOn, startupStatusKnown = r.enabled, true
 	}
 	if r.err != nil {
-		log("Не удалось обновить копию для автозапуска: " + r.err.Error())
+		if errors.Is(r.err, errStartupTaskUnconfirmed) {
+			log(r.err.Error())
+		} else {
+			log("Не удалось проверить автозапуск или обновить его копию: " + r.err.Error())
+		}
 	}
 	if exitRequested {
 		exitApp()

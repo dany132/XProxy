@@ -238,3 +238,120 @@ func TestUpdateStartupCopyTaskIsNonblockingAndSerialized(t *testing.T) {
 		t.Fatal("same result was delivered twice")
 	}
 }
+
+func TestStartupValidationReportsOnlyAllowlistedReason(t *testing.T) {
+	for _, tt := range []struct {
+		reason string
+		want   string
+	}{
+		{"action", "тип или число действий"},
+		{"action-path", "путь запуска XProxy"},
+		{"arguments", "параметры запуска"},
+		{"principal", "режим входа или уровень прав"},
+		{"principal-user", "учётная запись запуска"},
+		{"trigger", "условие запуска"},
+		{"trigger-user", "учётная запись входа"},
+		{"future-reason", "определение задания XProxy"},
+		{"", "определение задания XProxy"},
+	} {
+		t.Run(tt.reason, func(t *testing.T) {
+			line := "XPROXY_STARTUP_ERROR|validate|InvalidOperation|80131501"
+			if tt.reason != "" {
+				line += "|" + tt.reason
+			}
+			err := startupPowerShellError(&exec.ExitError{Stderr: []byte(line + "\r\nprivate account SID and path\r\n")})
+			for _, want := range []string{tt.want, "оставлено без изменений", "0x80131501"} {
+				if !errors.Is(err, errStartupTaskUnconfirmed) || !strings.Contains(err.Error(), want) {
+					t.Fatalf("expected protected diagnostic %q; got %v", want, err)
+				}
+			}
+			if strings.Contains(err.Error(), "private") || strings.Contains(err.Error(), "future-reason") {
+				t.Fatalf("untrusted diagnostic escaped allowlist: %v", err)
+			}
+		})
+	}
+}
+
+func TestStartupConfirmTaskChecksSyntheticDefinition(t *testing.T) {
+	// No COM, administrator privileges, task changes or Windows configuration
+	// are needed to run the real PowerShell validator against this object.
+	const fixture = `
+$stage = 'validate'
+$expectedSid = 'S-1-5-21-120-340-560-1001'
+$exe = 'C:\fixture\XProxy.exe'
+function TaskItems($entry) {
+    $items = [pscustomobject] @{ Count = 1; Value = $entry }
+    $items | Add-Member -MemberType ScriptMethod -Name Item -Value { param($index) $this.Value }
+    return $items
+}
+$a = [pscustomobject] @{ Type = 0; Path = $exe; Arguments = '--startup' }
+$t = [pscustomobject] @{ Type = 9; UserId = $expectedSid }
+$p = [pscustomobject] @{ LogonType = 3; RunLevel = 1; UserId = $expectedSid }
+$d = [pscustomobject] @{ Actions = (TaskItems $a); Principal = $p; Triggers = (TaskItems $t) }
+$task = [pscustomobject] @{ Definition = $d }
+`
+	for _, tt := range []struct {
+		name, mutation, reason string
+	}{
+		{"matching", "", ""},
+		{"missing", "$task = $null", ""},
+		{"second action", "$d.Actions.Count = 2", "action"},
+		{"wrong path", "$a.Path = 'private-path'", "action-path"},
+		{"wrong arguments", "$a.Arguments = '--STARTUP'", "arguments"},
+		{"wrong logon mode", "$p.LogonType = 2", "principal"},
+		{"invalid principal SID", "$p.UserId = 'S-1-invalid-private'", "principal-user"},
+		{"wrong trigger type", "$t.Type = 1", "trigger"},
+		{"wrong trigger SID", "$t.UserId = 'S-1-5-21-120-340-560-1002'", "trigger-user"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b, err := ps(startupPowerShellEnvelope(startupPSConfirmTask + fixture + tt.mutation + "\nConfirmTask $task\n'OK'\n"))
+			if tt.reason == "" {
+				if err != nil || strings.TrimSpace(string(b)) != "OK" {
+					t.Fatalf("valid synthetic definition rejected: %q, %v", b, err)
+				}
+				return
+			}
+			safe := startupPowerShellError(err)
+			var status *exec.ExitError
+			if !errors.As(err, &status) || !strings.HasSuffix(strings.TrimSpace(string(status.Stderr)), "|"+tt.reason) ||
+				!errors.Is(safe, errStartupTaskUnconfirmed) || strings.Contains(strings.ToLower(safe.Error()), "private") {
+				t.Fatalf("expected allowlisted %s rejection: %v", tt.reason, safe)
+			}
+		})
+	}
+}
+
+func TestStartupRecoveryCreatesMissingCopyOnlyForConfirmedTask(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		enabled bool
+		err     error
+	}{
+		{"confirmed enabled", true, nil},
+		{"absent", false, nil},
+		{"disabled", false, nil},
+		{"foreign", false, errStartupTaskUnconfirmed},
+		{"identity unknown", false, errStartupIdentityUnknown},
+		{"query failed", false, errors.New("unavailable")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			target := filepath.Join(t.TempDir(), "startup", "XProxy.exe")
+			const fixture = "source executable fixture"
+			known := tt.err == nil
+			wantCopy := tt.enabled && known
+			result := refreshConfirmedStartupCopy(func() (bool, error) {
+				return tt.enabled, tt.err
+			}, func() error { return atomicWrite(target, []byte(fixture)) })
+			b, err := os.ReadFile(target)
+			if result.known != known || !errors.Is(result.err, tt.err) {
+				t.Fatalf("unexpected status: %#v", result)
+			}
+			if wantCopy && (err != nil || string(b) != fixture) {
+				t.Fatalf("missing copy was not recovered: %v", err)
+			}
+			if !wantCopy && !os.IsNotExist(err) {
+				t.Fatalf("unconfirmed copy should remain absent: %v", err)
+			}
+		})
+	}
+}

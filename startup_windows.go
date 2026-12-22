@@ -17,8 +17,9 @@ import (
 var (
 	errStartupIdentityMismatch = errors.New("XProxy открыт от имени другой учётной записи администратора. Автозапуск не изменён. Откройте XProxy в сеансе той же учётной записи, под которой подтверждаете запрос Windows. При входе под обычной учётной записью запускайте XProxy вручную")
 	errStartupIdentityUnknown  = errors.New("Не удалось определить учётную запись текущего сеанса Windows. Автозапуск не изменён. Откройте XProxy с рабочего стола после завершения входа")
+	errStartupTaskUnconfirmed  = errors.New("Автозапуск не подтверждён")
 	startupSIDPattern          = regexp.MustCompile(`^S-1-[0-9]+(?:-[0-9]+)+$`)
-	startupErrorPattern        = regexp.MustCompile(`^XPROXY_STARTUP_ERROR\|(identity|query|validate|register|remove|verify)\|([A-Za-z]+)\|([0-9A-F]{8})$`)
+	startupErrorPattern        = regexp.MustCompile(`^XPROXY_STARTUP_ERROR\|(identity|query|validate|register|remove|verify)\|([A-Za-z]+)\|([0-9A-F]{8})(?:\|([a-z-]+))?$`)
 )
 
 func startupTokenSID(process syscall.Handle) (string, error) {
@@ -80,6 +81,7 @@ func startupPowerShellEnvelope(body string) string {
 	return `
 $ErrorActionPreference = 'Stop'
 $stage = 'identity'
+$script:startupReason = 'unknown'
 function FailureCode($record) {
     if ($record.FullyQualifiedErrorId -match '^HRESULT 0x([0-9A-Fa-f]{8}),') {
         return $Matches[1].ToUpperInvariant()
@@ -91,7 +93,7 @@ function FailureCode($record) {
 try {
 ` + body + `
 } catch {
-    [Console]::Error.WriteLine(('XPROXY_STARTUP_ERROR|{0}|{1}|{2}' -f $stage, $_.CategoryInfo.Category, (FailureCode $_)))
+    [Console]::Error.WriteLine(('XPROXY_STARTUP_ERROR|{0}|{1}|{2}|{3}' -f $stage, $_.CategoryInfo.Category, (FailureCode $_), $script:startupReason))
     exit 1
 }
 `
@@ -113,27 +115,43 @@ function ReadExactTask {
         if ((FailureCode $_) -cne '80070002') { throw }
     }
 }
+` + startupPSConfirmTask + `
+$task = ReadExactTask
+$stage = 'validate'
+ConfirmTask $task
+`
+
+// Keep the exact task checks and report only the name of the first failed check.
+const startupPSConfirmTask = `
 function AccountSid([string] $account) {
     if ($account -match '^S-1-') {
         return ([Security.Principal.SecurityIdentifier]::new($account)).Value
     }
     return ([Security.Principal.NTAccount]::new($account)).Translate([Security.Principal.SecurityIdentifier]).Value
 }
+
 function ConfirmTask($candidate) {
-    if (!$candidate) { return }
-    $d = $candidate.Definition
-    if ($d.Actions.Count -ne 1 -or $d.Actions.Item(1).Type -ne 0 -or
-        $d.Actions.Item(1).Path -ne $exe -or $d.Actions.Item(1).Arguments -cne '--startup' -or
-        $d.Principal.LogonType -ne 3 -or $d.Principal.RunLevel -ne 1 -or
-        (AccountSid $d.Principal.UserId) -cne $expectedSid -or
-        $d.Triggers.Count -ne 1 -or $d.Triggers.Item(1).Type -ne 9 -or
-        (AccountSid $d.Triggers.Item(1).UserId) -cne $expectedSid) {
-        throw 'The existing scheduled task does not belong to XProxy.'
+    $script:startupReason = 'definition'
+    if ($candidate) {
+        $d = $candidate.Definition
+        $script:startupReason = 'action'
+        if ($d.Actions.Count -ne 1 -or $d.Actions.Item(1).Type -ne 0) { throw 'Unexpected action.' }
+        $a = $d.Actions.Item(1)
+        $script:startupReason = 'action-path'
+        if ($a.Path -ne $exe) { throw 'Unexpected executable.' }
+        $script:startupReason = 'arguments'
+        if ($a.Arguments -cne '--startup') { throw 'Unexpected arguments.' }
+        $script:startupReason = 'principal'
+        if ($d.Principal.LogonType -ne 3 -or $d.Principal.RunLevel -ne 1) { throw 'Unexpected principal mode.' }
+        $script:startupReason = 'principal-user'
+        if ((AccountSid $d.Principal.UserId) -cne $expectedSid) { throw 'Unexpected principal account.' }
+        $script:startupReason = 'trigger'
+        if ($d.Triggers.Count -ne 1 -or $d.Triggers.Item(1).Type -ne 9) { throw 'Unexpected trigger.' }
+        $script:startupReason = 'trigger-user'
+        if ((AccountSid $d.Triggers.Item(1).UserId) -cne $expectedSid) { throw 'Unexpected trigger account.' }
     }
+    $script:startupReason = 'unknown'
 }
-$task = ReadExactTask
-$stage = 'validate'
-ConfirmTask $task
 `
 
 type startupOperation uint8
@@ -207,7 +225,7 @@ func startupPowerShellError(err error) error {
 		case "identity":
 			return errStartupIdentityMismatch
 		case "validate":
-			cause = "существующее задание не удалось подтвердить как задание XProxy этой учётной записи"
+			cause = startupTaskValidationReason(m[4])
 		case "register":
 			cause = "не удалось создать или включить задание"
 		case "remove":
@@ -222,12 +240,36 @@ func startupPowerShellError(err error) error {
 		} else if m[2] == "ObjectNotFound" || m[3] == "80070424" {
 			cause += "; компонент Планировщика не найден"
 		}
+		if m[1] == "validate" {
+			return fmt.Errorf("%w: %s (код Windows 0x%s). Существующее задание оставлено без изменений", errStartupTaskUnconfirmed, cause, m[3])
+		}
 		return fmt.Errorf("Планировщик заданий: %s (код Windows 0x%s)", cause, m[3])
 	}
 	if status.ExitCode() == -1 {
 		return errors.New("Windows PowerShell не завершил проверку Планировщика заданий вовремя")
 	}
 	return fmt.Errorf("Не удалось выполнить команду Планировщика заданий в Windows PowerShell (код завершения %d). Состояние автозапуска не подтверждено", status.ExitCode())
+}
+
+func startupTaskValidationReason(reason string) string {
+	switch reason {
+	case "action":
+		return "не совпадает тип или число действий задания"
+	case "action-path":
+		return "не совпадает путь запуска XProxy"
+	case "arguments":
+		return "не совпадают параметры запуска"
+	case "principal":
+		return "не совпадает режим входа или уровень прав"
+	case "principal-user":
+		return "не подтверждена учётная запись запуска"
+	case "trigger":
+		return "не совпадает условие запуска задания"
+	case "trigger-user":
+		return "не подтверждена учётная запись входа"
+	default:
+		return "не удалось проверить определение задания XProxy"
+	}
 }
 
 func startupEnabled() (bool, error) {
@@ -338,24 +380,6 @@ func copyStartupExecutable() error {
 	return nil
 }
 
-// A cheap preflight: do not leave a startup-copy operation pending when no
-// protected scheduled copy exists. The actual copy rechecks access/path safety.
-func startupCopyRefreshNeeded() (bool, error) {
-	_, target, err := startupPaths()
-	if err != nil {
-		return false, err
-	}
-	if strings.EqualFold(ownExe, target) {
-		return false, nil
-	}
-	if err := appUpdatePathCheck(target, false); os.IsNotExist(err) {
-		return false, nil
-	} else if err != nil {
-		return false, errors.New("Не удалось проверить сохранённую копию XProxy.exe для автозапуска")
-	}
-	return true, nil
-}
-
 type startupCopyResult struct {
 	enabled, known bool
 	err            error
@@ -365,17 +389,11 @@ func refreshConfirmedStartupCopy(read func() (bool, error), copyExe func() error
 	on, err := read()
 	result := startupCopyResult{enabled: on, known: err == nil, err: err}
 	if err == nil && on {
+		// Only a confirmed, enabled task authorizes a copy. A deleted copy
+		// can be recreated by the same protected, atomic write as a refresh.
 		result.err = copyExe()
 	}
 	return result
-}
-
-func refreshStartupCopy() error {
-	need, err := startupCopyRefreshNeeded()
-	if err != nil || !need {
-		return err
-	}
-	return refreshConfirmedStartupCopy(startupEnabled, copyStartupExecutable).err
 }
 
 // Owned by the UI thread; a worker only writes to its private, buffered result

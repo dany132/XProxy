@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -199,11 +198,6 @@ func showAppUpdateResult(h, kind, value uintptr) {
 		return
 	}
 	version := r.release.Version
-	origin, err := captureAppUpdateOrigin(version)
-	if err != nil {
-		message("Обновление не запущено: "+err.Error()+".", 0x30)
-		return
-	}
 	trust, err := configuredAppUpdate()
 	if err != nil {
 		return
@@ -213,14 +207,21 @@ func showAppUpdateResult(h, kind, value uintptr) {
 		message("Обновление недоступно: "+err.Error()+".", 0x30)
 		return
 	}
-	msg := "Установить подписанную версию XProxy " + version + "? "
-	if origin.run != nil {
-		msg += "Скачивание не прервёт соединение. После проверки файла XProxy ненадолго отключится, установит обновление, перезапустится и попробует подключиться к прежнему серверу."
-	} else {
-		msg += "После перезапуска прокси останется отключённым."
-	}
-	if !strings.EqualFold(ownExe, base+"\\"+appUpdateInstalledName) {
-		msg += "\n\nНовая версия будет установлена в Program Files\\XProxyApp. Исходный EXE останется на месте."
+	mode := appUpdateModeForExecutable(ownExe, base)
+	var origin appUpdateOrigin
+	msg := "Скачать подписанную переносную версию XProxy " + version + "? После загрузки XProxy покажет проверенный файл. Соединение и текущая версия не изменятся. Чтобы обновиться, замените EXE в своей папке вручную."
+	if mode == appUpdateReplaceMode {
+		origin, err = captureAppUpdateOrigin(version)
+		if err != nil {
+			message("Обновление не запущено: "+err.Error()+".", 0x30)
+			return
+		}
+		msg = "Установить подписанную версию XProxy " + version + "? "
+		if origin.run != nil {
+			msg += "Скачивание не прервёт соединение. После проверки файла XProxy ненадолго отключится, установит обновление, перезапустится и попробует подключиться к прежнему серверу."
+		} else {
+			msg += "После перезапуска прокси останется отключённым."
+		}
 	}
 	appUpdatePromptOpen = true
 	approved := message(msg, 0x124) == 6
@@ -228,10 +229,12 @@ func showAppUpdateResult(h, kind, value uintptr) {
 	if !approved || exitRequested {
 		return
 	}
-	current, err := captureAppUpdateOrigin(version)
-	if err != nil || !appUpdateSameOrigin(origin, current) {
-		message("Сеанс изменился до старта загрузки. Повторите обновление вручную.", 0x30)
-		return
+	if mode == appUpdateReplaceMode {
+		current, err := captureAppUpdateOrigin(version)
+		if err != nil || !appUpdateSameOrigin(origin, current) {
+			message("Сеанс изменился до старта загрузки. Повторите обновление вручную.", 0x30)
+			return
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	appUpdateDownloadCancel = cancel
@@ -262,11 +265,18 @@ const (
 	appUpdateAbort appUpdateNextStep = iota
 	appUpdateStopThenInstall
 	appUpdateInstallDisconnected
+	appUpdateDeliverPortable
 )
 
 func chooseAppUpdateNextStep(result appUpdateResult, origin, current appUpdateOrigin, snapshotErr error, exiting bool) appUpdateNextStep {
 	if exiting || result.err != nil || result.stage == "" || result.release == nil ||
-		!appIsNewer(result.release.Version, appVersion) || snapshotErr != nil || !appUpdateSameOrigin(origin, current) {
+		!appIsNewer(result.release.Version, appVersion) {
+		return appUpdateAbort
+	}
+	if result.mode == appUpdatePortableMode {
+		return appUpdateDeliverPortable
+	}
+	if snapshotErr != nil || !appUpdateSameOrigin(origin, current) {
 		return appUpdateAbort
 	}
 	if origin.run != nil {
@@ -307,10 +317,13 @@ func applyDownloadedAppUpdate(h uintptr, r appUpdateResult) {
 	}
 	var current appUpdateOrigin
 	var err error
-	if r.release != nil && r.stage != "" {
+	if r.mode != appUpdatePortableMode && r.release != nil && r.stage != "" {
 		current, err = captureAppUpdateOrigin(r.release.Version)
 	}
 	switch chooseAppUpdateNextStep(r, origin, current, err, exitRequested) {
+	case appUpdateDeliverPortable:
+		log("Переносной XProxy " + r.release.Version + " скачан и проверен. Текущая версия не менялась.")
+		showAppUpdatePortableReady(p.stage, false)
 	case appUpdateAbort:
 		p.clean()
 		log("Обновление отменено: сеанс или настройки изменились.")
@@ -326,7 +339,12 @@ func applyDownloadedAppUpdate(h uintptr, r appUpdateResult) {
 }
 
 func (p appUpdatePrepared) clean() {
-	if p.stage != "" {
+	if p.stage == "" {
+		return
+	}
+	if p.mode == appUpdatePortableMode {
+		appUpdateRemovePortableStage(p.stage)
+	} else {
 		appUpdateRemoveStage(p.stage)
 	}
 }

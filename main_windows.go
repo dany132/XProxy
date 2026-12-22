@@ -1177,14 +1177,11 @@ func main() {
 	if e := readPreferences(); e != nil {
 		log("Не удалось прочитать параметры запуска: " + e.Error())
 	}
-	if !locked && !startup && updateReady == 0 {
-		if err := refreshStartupCopy(); err != nil {
-			log("Не удалось обновить копию для автозапуска: " + err.Error())
-		}
-	}
 	prepareTray()
 	startStartupUpdateChecks()
-	if updateReady == 0 || locked {
+	if !locked && !startup && updateReady == 0 {
+		beginStartupCopyRefresh(win)
+	} else if updateReady == 0 || locked {
 		go queryStartupStatus()
 	}
 	if startup && prefs.StartInTray && !locked {
@@ -1250,7 +1247,7 @@ func main() {
 			} else if updateResumeIntended {
 				journalLine("Переподключение после обновления пропущено. Проверьте прежний сеанс, затем нажмите «Подключить».", true)
 			}
-			beginUpdateStartupCopy(win)
+			beginStartupCopyRefresh(win)
 		} else {
 			syscall.CloseHandle(updateReady)
 		}

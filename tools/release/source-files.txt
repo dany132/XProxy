@@ -5,6 +5,8 @@ add_server_windows.go
 app_update.go
 app_update_install_windows.go
 app_update_install_windows_test.go
+app_update_portable_windows.go
+app_update_portable_windows_test.go
 app_update_test.go
 app_update_ui_windows.go
 app_version.go
