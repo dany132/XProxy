@@ -189,6 +189,8 @@ app_legacy_cleanup_trust_windows.go
 app_legacy_cleanup_profile_windows.go
 app_legacy_cleanup_registry_windows.go
 app_legacy_cleanup_startup_windows.go
+app_legacy_cleanup_startup_copy_windows.go
+app_legacy_cleanup_startup_copy_windows_test.go
 tools/release/cleanup.go
 tools/release/cleanup_test.go
 tools/release/cleanup-stage.windows.ps1

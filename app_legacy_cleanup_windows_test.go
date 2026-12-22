@@ -37,7 +37,7 @@ func TestAppLegacyCleanupOnlyAcceptsExplicitFixedModes(t *testing.T) {
 }
 
 func TestAppLegacyCleanupOrderAndFailure(t *testing.T) {
-	for _, fail := range []string{"", "identity", "filter", "core", "setup", "vendor"} {
+	for _, fail := range []string{"", "identity", "filter", "core", "startup", "startup-copy", "setup", "vendor"} {
 		t.Run(fail, func(t *testing.T) {
 			var got []string
 			abort := errors.New("operation could not proceed")
@@ -52,13 +52,15 @@ func TestAppLegacyCleanupOrderAndFailure(t *testing.T) {
 			}
 			steps := appLegacyCleanupSteps{
 				identity: record("identity"), filter: record("filter"),
-				core: record("core"), setup: record("setup"),
+				core: record("core"), startup: record("startup"),
+				startupCopy: record("startup-copy"), setup: record("setup"),
 			}
 			vendor := appLegacyCleanupVendorStep{Execute: func() ([]string, []string, bool, error) {
 				return nil, nil, false, record("vendor")()
 			}}
 			_, err := appLegacyCleanupRunSteps(steps, vendor)
-			want := []string{"identity", "filter", "identity", "core", "identity", "setup", "identity", "vendor"}
+			want := []string{"identity", "filter", "identity", "core", "identity", "startup",
+				"identity", "startup-copy", "identity", "setup", "identity", "vendor"}
 			if fail != "" {
 				if !errors.Is(err, abort) {
 					t.Fatalf("original failure lost: %v", err)
@@ -74,6 +76,54 @@ func TestAppLegacyCleanupOrderAndFailure(t *testing.T) {
 			}
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("operations continued across an unsafe boundary: got %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestAppLegacyCleanupStartupCopyStopsOnScopeDriftAfterTask(t *testing.T) {
+	changed := errors.New("another account appeared")
+	taskDeleted := false
+	steps := appLegacyCleanupSteps{
+		identity: func() error { return nil },
+		machineScope: func() error {
+			if taskDeleted {
+				return changed
+			}
+			return nil
+		},
+		startup:     func() error { taskDeleted = true; return nil },
+		startupCopy: func() error { t.Fatal("startup copy touched after scope drift"); return nil },
+		setup:       func() error { t.Fatal("setup touched after scope drift"); return nil },
+	}
+	report, err := appLegacyCleanupRunSteps(steps, appLegacyCleanupVendorStep{})
+	if !taskDeleted || !errors.Is(err, changed) ||
+		!strings.Contains(report, "Задача автозапуска текущей учётной записи: проверенная часть обработана.") ||
+		strings.Contains(report, "Штатная копия XProxy для автозапуска: проверенная часть обработана.") {
+		t.Fatalf("incorrect partial report or error: %q, %v", report, err)
+	}
+}
+
+func TestAppLegacyCleanupStartupCopyRetainedLabelsDoNotClaimRemoval(t *testing.T) {
+	const generic = "Копия XProxy для автозапуска: подлинность файла не подтверждена"
+	const details = "Копия XProxy для автозапуска сохранена: официальная подпись не подтверждена."
+	const unrelated = "Другие данные сохранены."
+	core := []string{generic, unrelated, "Профили, пароли и настройки текущей учётной записи"}
+	for _, tc := range []struct {
+		name string
+		copy appLegacyCleanupStartupCopyPlan
+		want []string
+	}{
+		{"shared-or-unexamined-keeps-core-warning", appLegacyCleanupStartupCopyPlan{}, []string{generic, unrelated}},
+		{"copy-retained-with-reason", appLegacyCleanupStartupCopyPlan{Retain: []string{details}}, []string{unrelated, details}},
+		{"copy-only-planned", appLegacyCleanupStartupCopyPlan{Remove: []string{"Копия запланирована к удалению"}}, []string{unrelated}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := appLegacyCleanupCoreDisplayRetain(core, tc.copy); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+			if core[0] != generic || core[1] != unrelated {
+				t.Fatal("presentation must not change the original reference inventory")
 			}
 		})
 	}

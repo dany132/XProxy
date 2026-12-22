@@ -55,6 +55,7 @@ type appLegacyCleanupPlanState struct {
 	filter         appFullUninstallFilterPlanState
 	filterAllowed  bool
 	startupProof   string
+	startupCopy    appLegacyCleanupStartupCopyPlan
 	vendor         appLegacyCleanupVendorStep
 	remove, retain []string
 }
@@ -235,7 +236,7 @@ func appLegacyCleanupRemoveSetup(p appLegacyCleanupSetupPlan, stage string) erro
 	return nil
 }
 
-func appLegacyCleanupPrepare(base, sid string) (appLegacyCleanupPlanState, error) {
+func appLegacyCleanupPrepare(base, stage, sid string) (appLegacyCleanupPlanState, error) {
 	p := appLegacyCleanupPlanState{sid: sid}
 	var err error
 	p.setup, err = appLegacyCleanupSetupSnapshot(base)
@@ -266,11 +267,6 @@ func appLegacyCleanupPrepare(base, sid string) (appLegacyCleanupPlanState, error
 		p.retain = append(p.retain, "Запись в реестре не подтверждена как XProxy.")
 	}
 	p.remove = append(p.remove, p.core.Remove...)
-	for _, retained := range p.core.Retain {
-		if retained != "Профили, пароли и настройки текущей учётной записи" {
-			p.retain = append(p.retain, retained)
-		}
-	}
 	var startupRetained bool
 	p.startupProof, startupRetained = appLegacyCleanupStartupProof(sid)
 	if p.startupProof != "" {
@@ -278,6 +274,15 @@ func appLegacyCleanupPrepare(base, sid string) (appLegacyCleanupPlanState, error
 	} else if startupRetained {
 		p.retain = append(p.retain, "Задача автозапуска: удаление не подтверждено; доказанная задача может быть только отключена.")
 	}
+	if !p.core.sharedMachine {
+		var installedProof appSetupProof
+		if p.setup.mode == "installed" {
+			installedProof = p.setup.proof
+		}
+		p.startupCopy = appLegacyCleanupPlanStartupCopy(base, stage, sid, p.startupProof, installedProof)
+	}
+	p.remove = append(p.remove, p.startupCopy.Remove...)
+	p.retain = append(p.retain, appLegacyCleanupCoreDisplayRetain(p.core.Retain, p.startupCopy)...)
 	p.filterAllowed = !p.core.sharedMachine
 	if p.filterAllowed {
 		p.filter, err = appFullUninstallFilterPlan()
@@ -297,12 +302,29 @@ func appLegacyCleanupPrepare(base, sid string) (appLegacyCleanupPlanState, error
 	return p, err
 }
 
+// Presentation only: keep the original core inventory for change detection.
+// Replace its generic launcher note only when the special proof inspected
+// the copy and gives a more useful, specific decision of its own.
+func appLegacyCleanupCoreDisplayRetain(core []string, startupCopy appLegacyCleanupStartupCopyPlan) []string {
+	var retained []string
+	for _, note := range core {
+		if note == "Профили, пароли и настройки текущей учётной записи" ||
+			note == "Копия XProxy для автозапуска: подлинность файла не подтверждена" &&
+				(len(startupCopy.Remove) != 0 || len(startupCopy.Retain) != 0) {
+			continue
+		}
+		retained = append(retained, note)
+	}
+	return append(retained, startupCopy.Retain...)
+}
+
 type appLegacyCleanupSteps struct {
 	identity     func() error
 	machineScope func() error
 	filter       func() error
 	core         func() error
 	startup      func() error
+	startupCopy  func() error
 	setup        func() error
 }
 
@@ -313,7 +335,9 @@ func appLegacyCleanupRunSteps(steps appLegacyCleanupSteps, vendor appLegacyClean
 		run     func() error
 		machine bool
 	}{{"Встроенный сетевой фильтр", steps.filter, true}, {"Локальные данные и компоненты XProxy", steps.core, false},
-		{"Задача автозапуска текущей учётной записи", steps.startup, false}, {"Установка и отдельная запись XProxy", steps.setup, true}} {
+		{"Задача автозапуска текущей учётной записи", steps.startup, false},
+		{"Штатная копия XProxy для автозапуска", steps.startupCopy, true},
+		{"Установка и отдельная запись XProxy", steps.setup, true}} {
 		if s.run == nil {
 			continue
 		}
@@ -409,7 +433,7 @@ func appLegacyCleanupApply(base, stage string, planOnly bool) (text string, err 
 		if err != nil {
 			return "", err
 		}
-		p, err := appLegacyCleanupPrepare(base, sid)
+		p, err := appLegacyCleanupPrepare(base, stage, sid)
 		if err != nil {
 			return "", err
 		}
@@ -435,7 +459,7 @@ func appLegacyCleanupApply(base, stage string, planOnly bool) (text string, err 
 }
 
 func appLegacyCleanupApplyMachine(base, stage, sid string) (string, error) {
-	p, err := appLegacyCleanupPrepare(base, sid)
+	p, err := appLegacyCleanupPrepare(base, stage, sid)
 	if err != nil {
 		return "", err
 	}
@@ -479,6 +503,9 @@ func appLegacyCleanupApplyMachine(base, stage, sid string) (string, error) {
 	}
 	if p.startupProof != "" {
 		steps.startup = func() error { return appLegacyCleanupRemoveStartup(sid, p.startupProof) }
+	}
+	if !p.core.sharedMachine && p.startupCopy.Ready() {
+		steps.startupCopy = func() error { return appLegacyCleanupExecuteStartupCopy(p.startupCopy) }
 	}
 	vendor, cleanup, err := appLegacyCleanupPrepareVendorForApply(steps, p.vendor)
 	if cleanup != nil {
