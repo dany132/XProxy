@@ -218,18 +218,17 @@ func settingsMenuItems() []menuItem {
 	}
 	minimized := checked(idStartupTray, "При автозапуске сворачивать в трей", prefs.StartInTray)
 	connect := checked(idAutoConnect, "Подключаться при автозапуске", prefs.AutoConnect)
-	importer := item(idImport, "Импорт настроек…")
+	importer := item(idImport, "Импорт настроек")
 	if active != nil || hasJournal() || unavailable {
 		importer.flags |= 3
 	}
-	exporter := item(idExport, "Экспорт…")
-	fullExporter := item(idExportFull, "Экспорт для переноса…")
+	exporter := item(idExport, "Экспорт настроек")
 	dns := checked(idDNSSettings, "DNS через прокси…", state.DNS.Enabled)
 	route := checked(idCheckRoute, "Проверять маршрут в фоне…", prefs.CheckRoute)
 	subscriptions := item(idSubscriptionsDialog, "Подписки…")
 	sites := checked(idSiteRules, "Правила сайтов (GeoSite)…", state.Sites.Enabled)
 	if unavailable {
-		for _, row := range []*menuItem{&exporter, &fullExporter, &dns, &route, &subscriptions, &sites} {
+		for _, row := range []*menuItem{&exporter, &dns, &route, &subscriptions, &sites} {
 			row.flags |= 3
 		}
 	}
@@ -237,7 +236,7 @@ func settingsMenuItems() []menuItem {
 	items := []menuItem{
 		auto, minimized, connect, sep,
 		subscriptions, dns, sites, sep,
-		importer, exporter, fullExporter, sep,
+		importer, exporter, sep,
 		item(idCheckComponents, "Проверить компоненты"), item(idComponentUpdates, componentUpdateMenuLabel()),
 	}
 	if _, _, ok := selectedCoreUpdate(); ok {
@@ -299,7 +298,7 @@ func settingsMenu() {
 		openEditor(true)
 	case idSiteRules:
 		openSiteRules()
-	case idImport, idExport, idExportFull, idHelp:
+	case idImport, idExport, idHelp:
 		handle(id)
 	case idCheckComponents:
 		checkComponentsInJournal()

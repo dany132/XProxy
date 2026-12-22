@@ -82,8 +82,8 @@ func TestAutoGeoSiteHTTPSWithAppRules(t *testing.T) {
 		Sites: SiteRules{Enabled: true, AutoBrowser: true, Categories: []string{"test-fixture"}},
 		Rules: []Rule{{Path: `C:\Fixture\AnotherApp.exe`, ProfileID: profile.ID}},
 	}
-	transfer := filepath.Join(t.TempDir(), "XProxy-transfer.xproxy")
-	if err := exportFullSettingsFile(transfer, s); err != nil {
+	transfer := filepath.Join(t.TempDir(), "XProxy-settings.xproxy")
+	if err := exportSettingsFile(transfer, s); err != nil {
 		t.Fatal(err)
 	}
 	imported := importSettingsFile(transfer, State{})

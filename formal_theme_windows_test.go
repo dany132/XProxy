@@ -74,7 +74,7 @@ func TestSettingsMenuGroupOrderAndExportLabel(t *testing.T) {
 	want := []int{
 		idAutoStart, idStartupTray, idAutoConnect, 0,
 		idSubscriptionsDialog, idDNSSettings, idSiteRules, 0,
-		idImport, idExport, idExportFull, 0,
+		idImport, idExport, 0,
 		idCheckComponents, idComponentUpdates, 0,
 		idAppUpdate, 0, idDiagnostics, idCheckRoute, idHelp,
 	}
@@ -85,14 +85,62 @@ func TestSettingsMenuGroupOrderAndExportLabel(t *testing.T) {
 		if items[i].id != id || id == 0 && items[i].flags != menuSeparatorFlag {
 			t.Fatalf("row %d: %+v, want command %d", i, items[i], id)
 		}
-		if id == idExport && items[i].label != "Экспорт…" {
-			t.Fatalf("unexpected export label %q", items[i].label)
+		switch id {
+		case idImport:
+			if items[i].label != "Импорт настроек" {
+				t.Fatalf("unexpected import label %q", items[i].label)
+			}
+		case idExport:
+			if items[i].label != "Экспорт настроек" {
+				t.Fatalf("unexpected export label %q", items[i].label)
+			}
 		}
 	}
 }
 
+func TestSettingsMenuTransferAvailabilityMatchesNativeCommands(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	t.Setenv("ProgramFiles", t.TempDir())
+	oldActive, oldBusy, oldLocked := active, busy, locked
+	defer func() { active, busy, locked = oldActive, oldBusy, oldLocked }()
+	for _, tt := range []struct {
+		name                         string
+		active, busy, locked         bool
+		importEnabled, exportEnabled bool
+	}{
+		{"idle", false, false, false, true, true},
+		{"connected", true, false, false, false, true},
+		{"busy", false, true, false, false, false},
+		{"locked", false, false, true, false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			active, busy, locked = nil, tt.busy, tt.locked
+			if tt.active {
+				active = &coreRun{}
+			}
+			menu, drawn := makeOwnerDrawnPopup(settingsMenuItems())
+			if menu == 0 {
+				t.Fatal("native settings menu was not created")
+			}
+			defer call("DestroyMenu", menu)
+			for id, enabled := range map[int]bool{idImport: tt.importEnabled, idExport: tt.exportEnabled} {
+				label, ok := drawn[id]
+				if !ok || (label.flags&3 == 0) != enabled {
+					t.Fatalf("incorrect availability for command %d: %+v", id, label)
+				}
+				row := nativeMenuItem{mask: 0x02 | 0x01}
+				row.size = uint32(unsafe.Sizeof(row))
+				if call("GetMenuItemInfoW", menu, uintptr(id), 0, uintptr(unsafe.Pointer(&row))) == 0 ||
+					row.id != uint32(id) || (row.state&3 == 0) != enabled {
+					t.Fatalf("native availability does not match command %d: %+v", id, row)
+				}
+			}
+		})
+	}
+}
+
 func TestSettingsOwnerDrawnMenuHasNativeSeparators(t *testing.T) {
-	items := []menuItem{checked(idAutoStart, "Запуск", true), {flags: menuSeparatorFlag}, item(idExport, "Экспорт…")}
+	items := []menuItem{checked(idAutoStart, "Запуск", true), {flags: menuSeparatorFlag}, item(idExport, "Экспорт настроек")}
 	h, drawn := makeOwnerDrawnPopup(items)
 	if h == 0 {
 		t.Fatal("settings popup was not created")

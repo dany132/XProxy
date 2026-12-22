@@ -350,7 +350,7 @@ func TestPortableSettingsFileAcrossWindowsRoots(t *testing.T) {
 	s := State{Profiles: []Profile{p}, Rules: []Rule{{Path: oldPath, ProfileID: p.ID}}, SelectedProfileID: p.ID, Subscriptions: []Subscription{sub}}
 	path := filepath.Join(testDir, "XProxy-settings-portable.xproxy")
 	// Write a fixture in the old credential-bearing format to exercise the
-	// existing importer independently of the new inventory export command.
+	// existing importer independently of the current export command.
 	if err := writeLegacySettingsFixture(path, s); err != nil {
 		t.Fatal(err)
 	}
@@ -517,21 +517,25 @@ func writeLegacySettingsFixture(path string, s State) error {
 	return atomicWrite(path, b)
 }
 
-func TestSettingsInventoryFileUsesSafeJSONExport(t *testing.T) {
+func TestSettingsFileExportsOnlyFullBackup(t *testing.T) {
 	p, err := parseProfile("socks5://synthetic-user:synthetic-test-secret@example.test:1080#Demo")
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := State{Profiles: []Profile{p}, SelectedProfileID: p.ID}
-	path := filepath.Join(t.TempDir(), "XProxy-list.json")
-	if redacted, err := exportSettingsFile(path, s); err != nil || redacted != 0 {
-		t.Fatalf("inventory export: %d %v", redacted, err)
+	path := filepath.Join(t.TempDir(), "XProxy-settings.xproxy")
+	if err := exportSettingsFile(path, s); err != nil {
+		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(path)
-	if err != nil || !bytes.Contains(raw, []byte("xproxy-inventory")) || bytes.Contains(raw, []byte("synthetic-test-secret")) {
-		t.Fatal("the Windows export entry point did not write the safe JSON inventory", err)
+	if err != nil || !bytes.HasPrefix(raw, []byte(fullBackupHeader)) || !bytes.Contains(raw, []byte("synthetic-test-secret")) {
+		t.Fatal("the Windows export entry point did not preserve the full credentials-bearing backup", err)
 	}
-	if _, err := exportSettingsFile(filepath.Join(t.TempDir(), "old.xproxy"), s); err == nil {
-		t.Fatal("the Windows export entry point accepted a legacy backup extension")
+	jsonFile := filepath.Join(t.TempDir(), "XProxy-list.json")
+	if err := exportSettingsFile(jsonFile, s); err == nil {
+		t.Fatal("the Windows export entry point still accepts JSON")
+	}
+	if _, err := os.Lstat(jsonFile); !os.IsNotExist(err) {
+		t.Fatal("the rejected file was created", err)
 	}
 }

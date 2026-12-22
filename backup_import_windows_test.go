@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,14 +13,140 @@ import (
 	"unicode/utf16"
 )
 
-func TestSettingsInventoryDialogFilter(t *testing.T) {
-	got := strings.Split(string(utf16.Decode(backupFileFilter(false))), "\x00")
-	if len(got) != 4 || got[1] != "*.json;*.xproxy" || got[2] != "" || got[3] != "" {
-		t.Fatalf("Windows dialog filters do not include both supported formats: %q", got)
+func TestSettingsFileDialogFilters(t *testing.T) {
+	for saving, extensions := range map[bool]string{true: "*.xproxy", false: "*.json;*.xproxy"} {
+		got := strings.Split(string(utf16.Decode(backupFileFilter(saving))), "\x00")
+		if len(got) != 4 || got[1] != extensions || got[2] != "" || got[3] != "" {
+			t.Fatalf("wrong Windows dialog extensions for saving=%v: %q", saving, got)
+		}
 	}
 }
 
-func TestSettingsInventoryImportExport(t *testing.T) {
+func TestSettingsExportAndImportCommandsRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	sourceRoot := filepath.Join(dir, "Source")
+	destinationRoot := filepath.Join(dir, "Destination")
+	t.Setenv("LOCALAPPDATA", sourceRoot)
+	sub, err := newSubscription("DE", "https://subscriptions.example.invalid/list?fixture=test-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	socks, err := parseProfile("socks5://fixture-user:fixture-password@example.test:1080#Office")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vless, err := parseProfile("vless://be69f2de-6c77-43c6-bfb5-cd138ccd2037@edge.example.test:443?security=tls&sni=edge.example.test&type=ws&path=%2Ffixture#DE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vless.SubscriptionID = sub.ID
+	src := State{
+		Profiles: []Profile{socks, vless}, SelectedProfileID: vless.ID, Subscriptions: []Subscription{sub},
+		Rules: []Rule{{Path: filepath.Join(sourceRoot, "Fixture", "app.exe"), ProfileID: vless.ID}},
+		DNS:   DNSSettings{Enabled: true, DoHURL: "https://dns.example.test/dns-query"},
+		Sites: SiteRules{Enabled: true, AutoBrowser: true, Categories: []string{"youtube"},
+			Domains: []string{"fixture.example"}, IPGroups: []string{"de"}},
+	}
+	destination := filepath.Join(dir, "XProxy-settings.xproxy")
+	step := 0
+	var result taskResult
+	transferSettingsWith(true, func(warning string, flags uintptr) uintptr {
+		step++
+		if step != 1 || flags != 0x134 || !strings.Contains(warning, "без шифрования") || !strings.Contains(warning, "ссылки подписок") {
+			t.Fatalf("plaintext credentials warning: step=%d flags=%#x text=%q", step, flags, warning)
+		}
+		return 6
+	}, func(saving bool) string {
+		step++
+		if !saving || step != 2 {
+			t.Fatal("export invoked the incorrect native-dialog workflow")
+		}
+		return destination
+	}, func() State {
+		step++
+		return src
+	}, func(run func() taskResult) {
+		step++
+		result = run()
+	})
+	if step != 4 || result.err != nil || result.newState != nil {
+		t.Fatalf("settings export did not finish: step=%d err=%v", step, result.err)
+	}
+	raw, err := os.ReadFile(destination)
+	if err != nil || !bytes.HasPrefix(raw, []byte(fullBackupHeader)) ||
+		!bytes.Contains(raw, []byte("fixture-password")) || !bytes.Contains(raw, []byte("test-token")) ||
+		!bytes.Contains(raw, []byte("%LOCALAPPDATA%")) {
+		t.Fatal("settings export did not preserve the v3 backup, credentials, subscription and portable EXE path", err)
+	}
+	if src.Rules[0].Path != filepath.Join(sourceRoot, "Fixture", "app.exe") {
+		t.Fatal("export mutated source program paths")
+	}
+
+	t.Setenv("LOCALAPPDATA", destinationRoot)
+	transferSettingsWith(false, func(string, uintptr) uintptr {
+		t.Fatal("settings import must not display an export warning")
+		return 0
+	}, func(saving bool) string {
+		if saving {
+			t.Fatal("import opened a save dialog")
+		}
+		return destination
+	}, func() State { return State{} }, func(run func() taskResult) { result = run() })
+	if result.err != nil || result.newState == nil {
+		t.Fatalf("settings import failed: %v", result.err)
+	}
+	saved, err := loadState()
+	if err != nil || len(saved.Profiles) != 2 || len(saved.Subscriptions) != 1 || len(saved.Rules) != 1 {
+		t.Fatalf("settings were not persisted by the import command: %v", err)
+	}
+	if saved.Subscriptions[0].Name != sub.Name || saved.Subscriptions[0].URL != sub.URL ||
+		saved.Profiles[1].SubscriptionID != saved.Subscriptions[0].ID || globalServer(saved) != saved.Profiles[1].ID ||
+		saved.Rules[0].Path != filepath.Join(destinationRoot, "Fixture", "app.exe") || saved.Rules[0].ProfileID != globalServer(saved) {
+		t.Fatal("settings import lost subscription identity, the selected connection or the program rule")
+	}
+	for i, p := range saved.Profiles {
+		if p.Host != src.Profiles[i].Host || p.Port != src.Profiles[i].Port || p.Name != src.Profiles[i].Name ||
+			!bytes.Equal(jsonBytes(p.Outbound), jsonBytes(src.Profiles[i].Outbound)) {
+			t.Fatalf("settings import changed saved connection %d", i)
+		}
+	}
+	if saved.DNS != src.DNS || saved.Sites.Enabled != src.Sites.Enabled || saved.Sites.AutoBrowser != src.Sites.AutoBrowser ||
+		!reflect.DeepEqual(saved.Sites.Categories, src.Sites.Categories) ||
+		!reflect.DeepEqual(saved.Sites.Domains, src.Sites.Domains) ||
+		!reflect.DeepEqual(saved.Sites.IPGroups, src.Sites.IPGroups) ||
+		!strings.Contains(result.msg, "нажимать «Сохранить» не нужно") {
+		t.Fatal("DNS or site routing did not restore immediately without an additional Save")
+	}
+}
+
+func TestSettingsExportDoesNotReadStateBeforeConsentAndDestination(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		consent    uintptr
+		wantPicker bool
+	}{
+		{"default-no", 7, false},
+		{"cancel-save-dialog", 6, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			picked := false
+			transferSettingsWith(true, func(string, uintptr) uintptr { return tc.consent }, func(bool) string {
+				picked = true
+				return ""
+			}, func() State {
+				t.Fatal("export read settings before consent and a destination")
+				return State{}
+			}, func(func() taskResult) {
+				t.Fatal("export task ran without consent and a destination")
+			})
+			if picked != tc.wantPicker {
+				t.Fatalf("save dialog choice: got %t, want %t", picked, tc.wantPicker)
+			}
+		})
+	}
+}
+
+func TestLegacySettingsInventoryImport(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("LOCALAPPDATA", dir)
 	p, err := parseProfile("socks5://test-user:test-password@proxy.example.test:1080#Office")
@@ -32,12 +159,12 @@ func TestSettingsInventoryImportExport(t *testing.T) {
 		Sites: SiteRules{Enabled: true, AutoBrowser: true, Domains: []string{"fixture.example"}},
 	}
 	destination := filepath.Join(dir, "XProxy-list.json")
-	if _, err := exportSettingsFile(destination, src); err != nil {
-		t.Fatal(err)
-	}
-	b, err := os.ReadFile(destination)
+	b, _, err := encodeSettingsInventory(src)
 	if err != nil || strings.Contains(string(b), "test-password") {
-		t.Fatalf("export error or leaked fixture secret: %v", err)
+		t.Fatalf("invalid legacy fixture: %v", err)
+	}
+	if err := os.WriteFile(destination, b, 0600); err != nil {
+		t.Fatal(err)
 	}
 	existing := State{Sites: SiteRules{Domains: []string{"existing.example"}, Port: 34000}}
 	result := importSettingsFile(destination, existing)
@@ -105,7 +232,7 @@ func TestFullTransferRebasesPathsAndRegeneratesLocalPassword(t *testing.T) {
 		Sites: SiteRules{Enabled: true, Domains: []string{"fixture.example"}, Password: oldPassword, Port: 34726},
 	}
 	file := filepath.Join(dir, "transfer.xproxy")
-	if err := exportFullSettingsFile(file, source); err != nil {
+	if err := exportSettingsFile(file, source); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("USERPROFILE", targetHome)

@@ -16,7 +16,7 @@ import (
 func backupFileFilter(saving bool) []uint16 {
 	label, pattern := "Настройки XProxy (*.json; *.xproxy)", "*.json;*.xproxy"
 	if saving {
-		label, pattern = "Список серверов и правил (*.json)", "*.json"
+		label, pattern = "Настройки XProxy (*.xproxy)", "*.xproxy"
 	}
 	return backupDialogFilter(label, pattern)
 }
@@ -27,23 +27,18 @@ func backupDialogFilter(label, pattern string) []uint16 {
 	return append(append(filter, p...), 0)
 }
 
-func chooseBackup(saving, full bool) string {
+func chooseBackup(saving bool) string {
 	f := make([]uint16, 32768)
 	filter := backupFileFilter(saving)
-	ext := "json"
+	ext := "xproxy"
 	name := "GetOpenFileNameW"
 	title := "Импорт настроек из доверенного файла"
 	flags := uint32(0x80000 | 0x800 | 0x8 | 0x1000)
 	if saving {
-		filename := "XProxy-list.json"
+		filename := "XProxy-settings.xproxy"
 		name = "GetSaveFileNameW"
-		title = "Экспорт списка без данных доступа"
+		title = "Экспорт настроек"
 		flags = 0x80000 | 0x800 | 0x8 | 2
-		if full {
-			ext, filename = "xproxy", "XProxy-transfer.xproxy"
-			filter = backupDialogFilter("Полный перенос XProxy (*.xproxy)", "*.xproxy")
-			title = "Экспорт для переноса на другой ПК"
-		}
 		initial, _ := syscall.UTF16FromString(filename)
 		copy(f, initial)
 	}
@@ -280,9 +275,9 @@ func mergeFullSettings(current, imported State) (State, int, error) {
 	return next, skipped, nil
 }
 
-func exportFullSettingsFile(path string, s State) error {
+func exportSettingsFile(path string, s State) error {
 	if !strings.EqualFold(filepath.Ext(path), ".xproxy") {
-		return fmt.Errorf("Для полного переноса используйте расширение .xproxy")
+		return fmt.Errorf("Для экспорта настроек используйте расширение .xproxy")
 	}
 	s = withGlobalServer(s, globalServer(s))
 	for i := range s.Rules {
@@ -294,17 +289,6 @@ func exportFullSettingsFile(path string, s State) error {
 	}
 	defer clear(b)
 	return atomicWrite(path, b)
-}
-
-func exportSettingsFile(path string, s State) (int, error) {
-	if !strings.EqualFold(filepath.Ext(path), ".json") {
-		return 0, fmt.Errorf("Для списка серверов и правил используйте расширение .json")
-	}
-	b, redacted, err := encodeSettingsInventory(s)
-	if err != nil {
-		return 0, err
-	}
-	return redacted, atomicWrite(path, b)
 }
 
 func importSettingsFile(path string, s State) taskResult {
@@ -380,34 +364,27 @@ func importSettingsFile(path string, s State) taskResult {
 	return taskResult{msg: msg, newState: &next}
 }
 
-func transferSettings(saving, full bool) {
+func transferSettings(saving bool) {
+	transferSettingsWith(saving, message, chooseBackup, cloneState, task)
+}
+
+func transferSettingsWith(saving bool, confirm func(string, uintptr) uintptr, pick func(bool) string, snapshot func() State, run func(func() taskResult)) {
 	const yes = 6
 	const yesNoWarningDefaultNo = 0x134
-	if full && message("Файл полного переноса будет содержать пароли и ключи серверов, а также ссылки подписок без шифрования. Храните его как пароль и не отправляйте посторонним. Продолжить?", yesNoWarningDefaultNo) != yes {
+	if saving && confirm("Файл настроек будет содержать пароли и ключи серверов, а также ссылки подписок без шифрования. Храните его как пароль и не отправляйте посторонним. Продолжить?", yesNoWarningDefaultNo) != yes {
 		return
 	}
-	path := chooseBackup(saving, full)
+	path := pick(saving)
 	if path == "" {
 		return
 	}
-	s := cloneState()
-	task(func() taskResult {
-		if full {
-			if err := exportFullSettingsFile(path, s); err != nil {
-				return taskResult{err: err}
-			}
-			return taskResult{msg: "Файл полного переноса сохранён. Не передавайте его посторонним."}
-		}
+	s := snapshot()
+	run(func() taskResult {
 		if saving {
-			redacted, err := exportSettingsFile(path, s)
-			if err != nil {
+			if err := exportSettingsFile(path, s); err != nil {
 				return taskResult{err: err}
 			}
-			msg := "Список серверов и правил сохранён в JSON. Это не резервная копия."
-			if redacted > 0 {
-				msg += fmt.Sprintf(" Скрыто полей: %d. Проверьте пометки в файле.", redacted)
-			}
-			return taskResult{msg: msg}
+			return taskResult{msg: "Настройки экспортированы. Не передавайте файл посторонним."}
 		}
 		return importSettingsFile(path, s)
 	})
