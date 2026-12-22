@@ -101,30 +101,83 @@ func forwardAppUpdateStartup() bool {
 	if err != nil {
 		return false
 	}
-	source := appUpdateScheduledCopy(base)
-	if !strings.EqualFold(ownExe, source) {
-		return false
-	}
-	startup := filepath.Dir(source)
-	for _, p := range []string{startup, filepath.Dir(startup)} {
-		if appUpdatePathCheck(p, true) != nil {
+	return forwardAppUpdateStartupWith(base, ownExe, restorePortableStartupOrigin, func() bool {
+		if !admin() || appUpdateProtectedDir(base, false) != nil {
 			return false
 		}
-	}
-	if appUpdatePathCheck(source, false) != nil || appUpdateProtectedDir(base, false) != nil {
+		trust, err := configuredAppUpdate()
+		if err != nil {
+			return false
+		}
+		installedProof, _ := appSetupReadBinaryProof()
+		proofs := append([]appSetupProof{installedProof}, appLegacyCleanupHistoricalStartupProofs()...)
+		return forwardVerifiedLegacyStartup(base, appVersion, trust, proofs, appLegacyCleanupOpenStartupCopy,
+			appUpdateOpenProtectedLegacyTarget, func(target string) bool {
+				cmd := exec.Command(target, "--startup")
+				cmd.Dir = base
+				if err := cmd.Start(); err != nil {
+					return false
+				}
+				_ = cmd.Process.Release()
+				return true
+			})
+	})
+}
+
+func forwardAppUpdateStartupWith(base, source string, restorePortable func() bool, forwardLegacy func() bool) bool {
+	if !strings.EqualFold(source, appUpdateScheduledCopy(base)) {
 		return false
 	}
-	target := filepath.Join(base, appUpdateInstalledName)
-	if appUpdatePathCheck(target, false) != nil {
+	// A valid portable receipt sets the restricted-token update origin.
+	// An invalid receipt also suppresses legacy forwarding; keep running
+	// this scheduled copy rather than silently starting an older product.
+	if restorePortable() {
 		return false
 	}
-	cmd := exec.Command(target, "--startup")
-	cmd.Dir = base
-	if err := cmd.Start(); err != nil {
+	return forwardLegacy()
+}
+
+func appUpdateOpenProtectedLegacyTarget(path string, deleting bool) (syscall.Handle, syscall.ByHandleFileInformation, func(), error) {
+	h, info, closeAll, err := appFullUninstallCoreOpenAccess(path, false, deleting, true, true)
+	if err != nil {
+		return 0, info, nil, err
+	}
+	if !appFullUninstallCorePrivateHandle(h) {
+		closeAll()
+		return 0, info, nil, errors.New("Исполняемый файл XProxy для автозапуска не защищён")
+	}
+	return h, appFullUninstallCoreIdentity(info, false), closeAll, nil
+}
+
+// Only the canonical protected legacy target with EXACTLY the same signed
+// current-release bytes may be executed elevated. Hold both leaf and ancestor
+// handles without write/delete sharing through process creation. If no proof
+// is available, simply run the scheduled copy already started by Windows.
+func forwardVerifiedLegacyStartup(base, version string, trust appUpdateTrust, proofs []appSetupProof,
+	openSource, openTarget func(string, bool) (syscall.Handle, syscall.ByHandleFileInformation, func(), error),
+	start func(string) bool) bool {
+	source, target := appUpdateScheduledCopy(base), filepath.Join(base, appUpdateInstalledName)
+	s, si, closeSource, err := openSource(source, false)
+	if err != nil {
 		return false
 	}
-	_ = cmd.Process.Release()
-	return true
+	defer closeSource()
+	d, di, closeTarget, err := openTarget(target, false)
+	if err != nil {
+		return false
+	}
+	defer closeTarget()
+	if si.FileSizeHigh != di.FileSizeHigh || si.FileSizeLow != di.FileSizeLow {
+		return false
+	}
+	for _, proof := range proofs {
+		m, err := verifyAppRelease(trust, proof.manifest, proof.signature)
+		if err == nil && m.Version == version && appLegacyCleanupStartupFileMatches(s, si, m) &&
+			appLegacyCleanupStartupFileMatches(d, di, m) {
+			return start(target)
+		}
+	}
+	return false
 }
 
 func appUpdateSDDL() (uintptr, error) {

@@ -419,3 +419,102 @@ func TestAppUpdateNonAdjacentPeer(t *testing.T) {
 	}
 	signalAppUpdateReady(h)
 }
+
+func TestAppUpdateStartupPortableRestorePrecedesLegacyForward(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "XProxyApp")
+	for _, tc := range []struct {
+		name      string
+		scheduled bool
+		receipt   bool
+		legacy    bool
+	}{
+		{"ordinary-manual-launch", false, false, false},
+		{"verified-portable-receipt", true, true, false},
+		{"rejected-portable-receipt", true, true, false},
+		{"no-receipt-legacy-forward", true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := filepath.Join(base, appUpdateInstalledName)
+			if tc.scheduled {
+				source = appUpdateScheduledCopy(base)
+			}
+			checks, launches := 0, 0
+			forwarded := forwardAppUpdateStartupWith(base, source, func() bool {
+				checks++
+				return tc.receipt
+			}, func() bool {
+				launches++
+				if checks != 1 {
+					t.Fatal("legacy launch before receipt check")
+				}
+				return true
+			})
+			if (checks == 1) != tc.scheduled || (launches == 1) != tc.legacy || forwarded != tc.legacy {
+				t.Fatalf("checks=%d legacy=%d forwarded=%v", checks, launches, forwarded)
+			}
+		})
+	}
+}
+
+func TestAppUpdateLegacyStartupRequiresIdenticalProtectedSignedBytes(t *testing.T) {
+	for _, name := range []string{"confirmed", "stale-same-length", "missing-proof", "wrong-version", "untrusted-source", "untrusted-target", "hard-linked-target"} {
+		t.Run(name, func(t *testing.T) {
+			source := appLegacyStartupTestPath(t)
+			base := filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(source))), appUpdateInstalledDir)
+			target := filepath.Join(base, appUpdateInstalledName)
+			if err := os.Mkdir(base, 0700); err != nil {
+				t.Fatal(err)
+			}
+			body := bytes.Repeat([]byte{7}, 2048)
+			trust, _, m, raw, sig := appUpdateTestSigned(t, body)
+			if err := os.WriteFile(source, body, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if name == "stale-same-length" {
+				body[0] ^= 1
+			}
+			if err := os.WriteFile(target, body, 0600); err != nil {
+				t.Fatal(err)
+			}
+			version := m.Version
+			proofs := []appSetupProof{{raw, sig}}
+			openSource, openTarget := appLegacyStartupTestOpen, appLegacyStartupTestOpen
+			switch name {
+			case "missing-proof":
+				proofs = nil
+			case "wrong-version":
+				version = "9.9.9"
+			case "untrusted-source":
+				openSource = func(path string, deleting bool) (syscall.Handle, syscall.ByHandleFileInformation, func(), error) {
+					return appLegacyCleanupOpenStartupCopyWith(path, deleting, func(_ syscall.Handle) bool { return false })
+				}
+			case "untrusted-target":
+				openTarget = func(path string, deleting bool) (syscall.Handle, syscall.ByHandleFileInformation, func(), error) {
+					return appLegacyCleanupOpenStartupCopyWith(path, deleting, func(_ syscall.Handle) bool { return false })
+				}
+			case "hard-linked-target":
+				if err := os.Link(target, target+".sentinel"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			calls := 0
+			forwarded := forwardVerifiedLegacyStartup(base, version, trust, proofs, openSource, openTarget, func(path string) bool {
+				calls++
+				if path != target {
+					t.Fatalf("arbitrary launch path: %q", path)
+				}
+				// Neither verified object may be swapped before the native
+				// process creation callback uses the canonical path.
+				if os.Rename(source, source+".swapped") == nil || os.Rename(target, target+".swapped") == nil {
+					t.Fatal("startup source/target not held against rename during forwarding")
+				}
+				// Do not actually launch any process in the fixture.
+				return true
+			})
+			want := name == "confirmed"
+			if forwarded != want || (calls == 1) != want {
+				t.Fatalf("forward=%v calls=%d want=%v", forwarded, calls, want)
+			}
+		})
+	}
+}
