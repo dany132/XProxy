@@ -240,3 +240,49 @@ func TestAppLegacyVendorCannotApplyIfRequiredAssetUnreachable(t *testing.T) {
 		t.Fatalf("partial preparation did not fail closed: %v %v", trace, err)
 	}
 }
+
+func TestAppLegacyVendorOnlyBlocksCompletionForProvenRetainedItems(t *testing.T) {
+	absent := appLegacyVendorObservation{absent: true}
+	knownProxi := appLegacyVendorObservation{key: "exact published", eligible: true}
+	busyProxi := appLegacyVendorObservation{key: "exact published", reason: "still busy"}
+	knownNDIS := appLegacyVendorObservation{key: "pinned driver", eligible: true}
+	foreign := appLegacyVendorObservation{reason: "an unrelated product"}
+	for _, tc := range []struct {
+		name                      string
+		proxi, driver             appLegacyVendorObservation
+		reboot, residual, partial bool
+	}{
+		{"foreign untouched", foreign, foreign, false, false, false},
+		{"proven vendor installer still busy", busyProxi, absent, false, false, true},
+		{"unrelated vendor blocks a proved driver", foreign, knownNDIS, false, false, true},
+		{"vendor requires reboot", knownProxi, absent, true, false, true},
+		{"proved driver retains binding", absent, knownNDIS, false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var removeProxi, removeDriver int
+			ops := appLegacyVendorOperations{
+				guard:       func() error { return nil },
+				proxi:       func() (appLegacyVendorObservation, error) { return tc.proxi, nil },
+				driver:      func() (appLegacyVendorObservation, error) { return tc.driver, nil },
+				sameDriver:  func(a, b appLegacyVendorObservation) bool { return a.key != "" && a.key == b.key },
+				removeProxi: func(context.Context, string) (bool, []string, error) { removeProxi++; return tc.reboot, nil, nil },
+				removeDriver: func(context.Context, appLegacyVendorObservation) (bool, bool, []string, error) {
+					removeDriver++
+					return !tc.residual, false, []string{"binding retained"}, nil
+				},
+			}
+			plan, err := appLegacyVendorPlanWith(ops)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := appLegacyVendorExecuteWith(context.Background(), plan, ops)
+			if err != nil || out.Partial != tc.partial {
+				t.Fatalf("unexpected result %+v; err=%v", out, err)
+			}
+			if !tc.proxi.eligible && removeProxi != 0 || !tc.driver.eligible && removeDriver != 0 ||
+				tc.proxi.reason == foreign.reason && removeDriver != 0 {
+				t.Fatal("partial status changed the deletion allowlist")
+			}
+		})
+	}
+}

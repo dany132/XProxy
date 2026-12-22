@@ -49,15 +49,16 @@ type appLegacyCleanupSetupPlan struct {
 }
 
 type appLegacyCleanupPlanState struct {
-	sid            string
-	setup          appLegacyCleanupSetupPlan
-	core           appFullUninstallCorePlanState
-	filter         appFullUninstallFilterPlanState
-	filterAllowed  bool
-	startupProof   string
-	startupCopy    appLegacyCleanupStartupCopyPlan
-	vendor         appLegacyCleanupVendorStep
-	remove, retain []string
+	sid             string
+	setup           appLegacyCleanupSetupPlan
+	core            appFullUninstallCorePlanState
+	filter          appFullUninstallFilterPlanState
+	filterAllowed   bool
+	startupProof    string
+	startupRetained bool
+	startupCopy     appLegacyCleanupStartupCopyPlan
+	vendor          appLegacyCleanupVendorStep
+	remove, retain  []string
 }
 
 func appLegacyCleanupOnlyPlan(args []string) (bool, error) {
@@ -267,11 +268,10 @@ func appLegacyCleanupPrepare(base, stage, sid string) (appLegacyCleanupPlanState
 		p.retain = append(p.retain, "Запись в реестре не подтверждена как XProxy.")
 	}
 	p.remove = append(p.remove, p.core.Remove...)
-	var startupRetained bool
-	p.startupProof, startupRetained = appLegacyCleanupStartupProof(sid)
+	p.startupProof, p.startupRetained = appLegacyCleanupStartupProof(sid)
 	if p.startupProof != "" {
 		p.remove = append(p.remove, "Подтверждённая задача автозапуска текущей учётной записи после штатного отключения.")
-	} else if startupRetained {
+	} else if p.startupRetained {
 		p.retain = append(p.retain, "Задача автозапуска: удаление не подтверждено; доказанная задача может быть только отключена.")
 	}
 	if !p.core.sharedMachine {
@@ -293,7 +293,7 @@ func appLegacyCleanupPrepare(base, stage, sid string) (appLegacyCleanupPlanState
 	} else {
 		p.retain = append(p.retain, "Встроенный фильтр может использоваться другой учётной записью; он сохранён.")
 	}
-	p.retain = append(p.retain, "Другие учётные записи, ручные архивы и не подтверждённые переносные файлы.")
+	p.retain = append(p.retain, "Данные других учётных записей, ручные резервные копии и скачанный переносимый EXE в любой отдельной папке не удаляются автоматически.")
 	if p.core.sharedMachine {
 		p.vendor.Retain = append(p.vendor.Retain, "Общие пакеты сохранены: область других учётных записей не подтверждена.")
 		return p, nil
@@ -515,7 +515,32 @@ func appLegacyCleanupApplyMachine(base, stage, sid string) (string, error) {
 		return text + "\nОчистка общих компонентов не началась; на этом этапе установленные файлы не изменены.\n", err
 	}
 	done, err := appLegacyCleanupRunSteps(steps, vendor)
-	return text + "\nРезультат:\n" + done, err
+	return appLegacyCleanupMachineResult(p, text+"\nРезультат:\n"+done, err)
+}
+
+func appLegacyCleanupMachineResult(p appLegacyCleanupPlanState, text string, err error) (string, error) {
+	var incomplete []string
+	if p.startupRetained {
+		incomplete = append(incomplete, "Удаление задачи автозапуска текущей учётной записи не подтверждено.")
+	}
+	if p.startupCopy.keptKnown {
+		incomplete = append(incomplete, "Штатная копия XProxy для автозапуска осталась или не была проверена.")
+	}
+	if p.setup.unsafeKey {
+		incomplete = append(incomplete, "Удаление записи установки XProxy в Windows не подтверждено.")
+	}
+	if p.core.keptKnown {
+		incomplete = append(incomplete, "Часть штатных файлов XProxy в системной папке осталась или не была проверена.")
+	}
+	if p.filter.keptKnown {
+		incomplete = append(incomplete, "Удаление подтверждённого окружения встроенного ProxiFyre не завершено.")
+	}
+	if len(incomplete) == 0 {
+		return text, err
+	}
+	var details strings.Builder
+	appLegacyCleanupWriteList(&details, "Известные объекты оставлены или не проверены", incomplete)
+	return text + "\n" + details.String(), errors.Join(errLegacyCleanupComponentsRemaining, err)
 }
 
 func appLegacyCleanupPrepareVendorForApply(steps appLegacyCleanupSteps, vendor appLegacyCleanupVendorStep) (appLegacyCleanupVendorStep, func(), error) {

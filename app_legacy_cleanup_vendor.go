@@ -9,6 +9,8 @@ import (
 const appLegacyProxiLabel = "Официальный ProxiFyre"
 const appLegacyNDISLabel = "Windows Packet Filter (NDISRD)"
 
+var errLegacyCleanupComponentsRemaining = errors.New("Очистка подтверждённых компонентов не завершена")
+
 type appLegacyVendorObservation struct {
 	key, reason      string
 	proof            any
@@ -30,7 +32,7 @@ type appLegacyCleanupVendorPlanState struct {
 
 type appLegacyCleanupVendorOutcome struct {
 	Removed, Retained []string
-	Reboot            bool
+	Reboot, Partial   bool
 }
 
 func appLegacyObserve(label string, probe func() (appLegacyVendorObservation, error)) appLegacyVendorObservation {
@@ -76,6 +78,9 @@ func appLegacyVendorPlanWith(ops appLegacyVendorOperations) (appLegacyCleanupVen
 
 func appLegacyVendorExecuteWith(ctx context.Context, p appLegacyCleanupVendorPlanState, ops appLegacyVendorOperations) (appLegacyCleanupVendorOutcome, error) {
 	var out appLegacyCleanupVendorOutcome
+	// A key describes a known vendor package even when the approved
+	// cleanup cannot remove it right now. An unknown/foreign package
+	// still belongs in the report, not in the failure status.
 	if ops.guard == nil || ops.proxi == nil || ops.driver == nil || ops.removeProxi == nil || ops.removeDriver == nil || ops.sameDriver == nil {
 		return out, errors.New("Не подтверждён запуск проверок удаления")
 	}
@@ -85,6 +90,7 @@ func appLegacyVendorExecuteWith(ctx context.Context, p appLegacyCleanupVendorPla
 	proxi := appLegacyObserve(appLegacyProxiLabel, ops.proxi)
 	if !p.proxi.absent && !p.proxi.eligible && proxi.absent {
 		out.Retained = append(out.Retained, appLegacyNDISLabel+": при построении плана принадлежность ProxiFyre была неизвестна; повторите проверку.")
+		out.Partial = p.driver.key != ""
 		return out, nil
 	}
 	switch {
@@ -93,6 +99,7 @@ func appLegacyVendorExecuteWith(ctx context.Context, p appLegacyCleanupVendorPla
 		out.Retained = append(out.Retained, notes...)
 		out.Reboot = reboot
 		if err != nil || reboot {
+			out.Partial = true
 			out.Retained = append(out.Retained, appLegacyNDISLabel+": ProxiFyre ещё не подтверждён как удалённый.")
 			return out, err
 		}
@@ -107,6 +114,7 @@ func appLegacyVendorExecuteWith(ctx context.Context, p appLegacyCleanupVendorPla
 			proxi.reason = appLegacyProxiLabel + ": состав установки изменился после проверки; оставлено."
 		}
 		out.Retained = append(out.Retained, proxi.reason, appLegacyNDISLabel+": не подтверждено отсутствие другого ProxiFyre.")
+		out.Partial = p.proxi.key != "" || proxi.key != "" || p.driver.key != ""
 		return out, nil
 	}
 	if err := ops.guard(); err != nil {
@@ -121,12 +129,14 @@ func appLegacyVendorExecuteWith(ctx context.Context, p appLegacyCleanupVendorPla
 			driver.reason = appLegacyNDISLabel + ": пакет изменился после проверки или ещё используется; оставлено."
 		}
 		out.Retained = append(out.Retained, driver.reason)
+		out.Partial = p.driver.key != "" || driver.key != ""
 		return out, nil
 	}
 	removed, reboot, notes, err := ops.removeDriver(ctx, driver)
 	out.Retained = append(out.Retained, notes...)
 	out.Reboot = reboot
 	if err != nil || reboot || !removed {
+		out.Partial = true
 		return out, err
 	}
 	if current := appLegacyObserve(appLegacyNDISLabel, ops.driver); !current.absent {

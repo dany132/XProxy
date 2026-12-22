@@ -17,6 +17,7 @@ type appLegacyCleanupStartupCopyPlan struct {
 	base, path, sid string
 	identity        syscall.ByHandleFileInformation
 	proof           appSetupProof
+	keptKnown       bool
 }
 
 func (p appLegacyCleanupStartupCopyPlan) Ready() bool { return len(p.proof.manifest) != 0 }
@@ -170,21 +171,23 @@ func appLegacyCleanupPlanStartupCopy(base, stage, sid, ownTaskProof string, inst
 		return p
 	}
 	if err != nil {
+		p.keptKnown = true // An expected canonical location could not be checked.
 		p.Retain = []string{"Копия XProxy для автозапуска сохранена: её защищённый путь или права не подтверждены."}
 		return p
 	}
 	defer closeAll()
-	actualSID, err := startupUser()
-	if err != nil || actualSID != sid || !appLegacyCleanupStartupCopyTaskSafe(sid, ownTaskProof) {
-		p.Retain = []string{"Копия XProxy для автозапуска сохранена: отсутствие чужих или неподтверждённых задач не доказано."}
-		return p
-	}
 	trust, err := configuredAppUpdate()
 	if err == nil {
 		current := appLegacyCleanupCurrentStartupProof(base, stage)
 		for _, proof := range append([]appSetupProof{installedProof, current}, appLegacyCleanupHistoricalStartupProofs()...) {
 			m, err := verifyAppRelease(trust, proof.manifest, proof.signature)
 			if err == nil && appLegacyCleanupStartupFileMatches(h, info, m) {
+				actualSID, err := startupUser()
+				if err != nil || actualSID != sid || !appLegacyCleanupStartupCopyTaskSafe(sid, ownTaskProof) {
+					p.keptKnown = true // The protected file matched a signed XProxy release.
+					p.Retain = []string{"Копия XProxy для автозапуска сохранена: отсутствие чужих или неподтверждённых задач не доказано."}
+					return p
+				}
 				p.identity, p.proof = info, proof
 				p.Remove = []string{"Подписанная копия XProxy для автозапуска (после подтверждения, что задач запуска нет)."}
 				return p

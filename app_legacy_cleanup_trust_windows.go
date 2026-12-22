@@ -97,6 +97,8 @@ func appLegacyCleanupSafeFailure(err error) string {
 	// output that may contain profile names or legacy proxy credentials.
 	s := strings.ToLower(err.Error())
 	switch {
+	case errors.Is(err, errLegacyCleanupComponentsRemaining):
+		return "Часть объектов очистки сохранена или не подтверждена. Подробности в отчёте; данные не удалялись принудительно."
 	case errors.Is(err, errLegacyCleanupRegistryPath):
 		return "Не подтверждён путь записи XProxy в реестре Windows. Запись оставлена."
 	case errors.Is(err, errLegacyCleanupRegistryParent):

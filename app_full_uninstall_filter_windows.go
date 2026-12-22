@@ -97,6 +97,7 @@ type fullFilterUninstallProof struct {
 type appFullUninstallFilterPlanState struct {
 	Remove, Retain []string
 	proof          *fullFilterUninstallProof
+	keptKnown      bool
 }
 
 type fullFilterUninstallStore struct {
@@ -161,7 +162,9 @@ func fullFilterObserve() (appFullUninstallFilterPlanState, error) {
 		"Драйвер Windows Packet Filter (NDISRD): общий компонент; другой клиент может пользоваться им без службы-зависимости.",
 		"Microsoft Visual C++, .NET и системные библиотеки: общие компоненты Windows.",
 	}}
+	var known bool
 	retain := func(reason string) (appFullUninstallFilterPlanState, error) {
+		r.keptKnown = known
 		r.Retain = append(r.Retain, "ProxiFyre и его правила/файлы: "+reason+".")
 		return r, nil
 	}
@@ -180,6 +183,7 @@ func fullFilterObserve() (appFullUninstallFilterPlanState, error) {
 	if s != nil && !fullFilterServiceLayout(root, *s) {
 		return retain("служба принадлежит отдельной или изменённой установке")
 	}
+	known = s != nil
 	if _, err := os.Lstat(root); os.IsNotExist(err) && s == nil {
 		return r, nil
 	}
@@ -189,8 +193,10 @@ func fullFilterObserve() (appFullUninstallFilterPlanState, error) {
 	}
 	receipt, err := fullFilterReadReceipt(root)
 	if err != nil {
+		known = true // The expected receipt could not be read or verified.
 		return retain("запись установки повреждена или доступ к ней не подтверждён")
 	}
+	known = known || receipt != nil
 	if s == nil && receipt == nil {
 		if _, e := os.Lstat(filepath.Join(root, managedFilterDirName)); !os.IsNotExist(e) {
 			return retain("нет службы или защищённой записи, подтверждающей принадлежность файлов")
@@ -251,6 +257,7 @@ func fullFilterObserve() (appFullUninstallFilterPlanState, error) {
 		}
 	}
 	if p.KeepReceipt {
+		r.keptKnown = true
 		r.Retain = append(r.Retain, "Защищённая запись установки: не все подтверждённые ранее правила можно удалить.")
 	}
 	r.proof = p

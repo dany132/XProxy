@@ -37,10 +37,10 @@ type appFullUninstallCoreStartup struct {
 }
 
 type appFullUninstallCoreInventory struct {
-	startup           appFullUninstallCoreStartup
-	launcher, runtime bool
-	core, local       []appFullUninstallCoreItem
-	retain            []string
+	startup                      appFullUninstallCoreStartup
+	launcher, runtime, keptKnown bool
+	core, local                  []appFullUninstallCoreItem
+	retain                       []string
 }
 
 type appFullUninstallCoreOps struct {
@@ -50,11 +50,11 @@ type appFullUninstallCoreOps struct {
 }
 
 type appFullUninstallCorePlanState struct {
-	Remove, Retain []string
-	paths          appFullUninstallCorePaths
-	stopStartup    bool
-	sharedMachine  bool
-	items          []appFullUninstallCoreItem
+	Remove, Retain           []string
+	paths                    appFullUninstallCorePaths
+	stopStartup              bool
+	sharedMachine, keptKnown bool
+	items                    []appFullUninstallCoreItem
 }
 
 func appFullUninstallCorePlanWith(paths appFullUninstallCorePaths, ops appFullUninstallCoreOps) (appFullUninstallCorePlanState, error) {
@@ -64,6 +64,7 @@ func appFullUninstallCorePlanWith(paths appFullUninstallCorePaths, ops appFullUn
 		return p, err
 	}
 	p.Retain = append(p.Retain, i.retain...)
+	p.keptKnown = i.keptKnown || i.runtime
 	if i.startup.unknown {
 		p.Retain = append(p.Retain, "Неподтверждённая задача автозапуска")
 	} else if i.startup.on {
@@ -409,8 +410,10 @@ func appFullUninstallCoreScan(p appFullUninstallCorePaths, readStartup func(stri
 	if !i.startup.unknown && !i.startup.other {
 		_, roots, e := appFullUninstallCoreEntries(p.root)
 		if e != nil && !os.IsNotExist(e) {
+			i.keptKnown = true
 			retain("Неподтверждённая системная папка XProxy")
 		} else if e == nil && rootACL(p.root) != nil {
+			i.keptKnown = true
 			retain("Штатные файлы в системной папке с неподтверждёнными правами")
 		} else if e == nil {
 			proven := map[string]bool{}
@@ -431,13 +434,15 @@ func appFullUninstallCoreScan(p appFullUninstallCorePaths, readStartup func(stri
 						proven[name] = true
 						i.core = append(i.core, x...)
 					} else {
+						i.keptKnown = true
 						retain("Неподтверждённая версия Xray или изменённые базы GeoIP/GeoSite")
 					}
 				case name == "runtime":
 					// Never parse a connection config for provenance. A
 					// crash-era directory name is not an ownership receipt,
 					// and the retained files can contain credentials.
-					i.runtime = true
+					_, files, readErr := appFullUninstallCoreEntries(path)
+					i.runtime = len(files) != 0 || readErr != nil && !os.IsNotExist(readErr)
 				case strings.HasPrefix(name, "core-") || strings.HasPrefix(name, "update-stage-"):
 					retain("Неподтверждённые или незаконченные пакеты Xray")
 				}
@@ -452,6 +457,7 @@ func appFullUninstallCoreScan(p appFullUninstallCorePaths, readStartup func(stri
 					}
 				}
 				if selector != "" {
+					i.keptKnown = true
 					retain("Выбор сохранённой или неподтверждённой версии Xray")
 				}
 			}

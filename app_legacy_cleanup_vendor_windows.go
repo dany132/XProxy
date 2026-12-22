@@ -64,21 +64,19 @@ func legacyProxiObserve() (appLegacyVendorObservation, error) {
 	if s.hasService != (f != nil) {
 		return appLegacyVendorObservation{}, errors.New("Состояние службы ProxiFyre изменилось")
 	}
-	if s.facts.ProxiFyreGUI || s.facts.EngineProcess || s.facts.Installer {
-		return appLegacyVendorObservation{reason: appLegacyProxiLabel + ": работает процесс или установщик; оставлено."}, nil
-	}
+	busy := s.facts.ProxiFyreGUI || s.facts.EngineProcess || s.facts.Installer
 	_, e := os.Lstat(filepath.Join(u.dir, "ProxiFyre.exe"))
 	engineAbsent := os.IsNotExist(e)
 	if e != nil && !engineAbsent {
 		return appLegacyVendorObservation{}, e
 	}
 	productOld, productNew := u.msiProductState(externalFilterFrom.product), u.msiProductState(externalFilterTo.product)
-	if len(s.facts.Entries) == 0 && engineAbsent && productOld == -1 && productNew == -1 &&
+	if !busy && len(s.facts.Entries) == 0 && engineAbsent && productOld == -1 && productNew == -1 &&
 		(f == nil || fullFilterServiceLayout(u.root, *f)) {
 		return appLegacyVendorObservation{absent: true}, nil
 	}
 	deny := appLegacyVendorObservation{reason: appLegacyProxiLabel + ": это не точная x64-установка из поддерживаемого комплекта 2.10.1/2.11.0, либо служба изменена, занята или имеет зависимости; оставлено."}
-	if f == nil || f.State != 1 || f.Dependents || f.Start != 3 || f.Kind != 0x10 ||
+	if f == nil || f.Start != 3 || f.Kind != 0x10 ||
 		f.Display != "ProxiFyre Service" || f.Description != "Routes selected Windows applications through configured SOCKS5 proxies." ||
 		!strings.EqualFold(f.Account, "LocalSystem") || !strings.EqualFold(f.Dependency, driverName) ||
 		!strings.EqualFold(f.Image, `"`+filepath.Join(u.dir, "ProxiFyre.exe")+`"`) ||
@@ -92,6 +90,10 @@ func legacyProxiObserve() (appLegacyVendorObservation, error) {
 	p, err := u.registeredInstallation(s)
 	if err != nil || !(p == externalFilterFrom || p == externalFilterTo) || !legacyProxiMSIMachineOnly(u.sys, p) {
 		return deny, nil // No cache, uninstall string, or version supplied by ARP is executed.
+	}
+	if busy || f.State != 1 || f.Dependents {
+		deny.key = p.bundle // Evidenced package, but still not eligible for removal.
+		return deny, nil
 	}
 	return appLegacyVendorObservation{eligible: true, key: p.bundle}, nil
 }
@@ -464,6 +466,9 @@ func init() {
 				}
 				return func() ([]string, []string, bool, error) {
 					result, err := run()
+					if result.Partial {
+						err = errors.Join(errLegacyCleanupComponentsRemaining, err)
+					}
 					return result.Removed, result.Retained, result.Reboot, err
 				}, cleanup, nil
 			},

@@ -359,3 +359,28 @@ func TestAppLegacyCleanupReportKeepsRawErrorsAndPathsOut(t *testing.T) {
 		}
 	}
 }
+
+func TestAppLegacyCleanupKnownRetainedSeparatesPartialFromIntentionalKeeps(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		plan    appLegacyCleanupPlanState
+		partial bool
+		want    string
+	}{
+		{"own startup task", appLegacyCleanupPlanState{startupRetained: true}, true, "Задачи"},
+		{"own canonical startup copy", appLegacyCleanupPlanState{startupCopy: appLegacyCleanupStartupCopyPlan{keptKnown: true}}, true, "копия XProxy"},
+		{"unconfirmed canonical ARP", appLegacyCleanupPlanState{setup: appLegacyCleanupSetupPlan{unsafeKey: true}}, true, "записи установки"},
+		{"known core", appLegacyCleanupPlanState{core: appFullUninstallCorePlanState{keptKnown: true}}, true, "системной папке"},
+		{"known filter", appLegacyCleanupPlanState{filter: appFullUninstallFilterPlanState{keptKnown: true}}, true, "ProxiFyre"},
+		{"foreign or manually copied files", appLegacyCleanupPlanState{retain: []string{"Другая учётная запись", "Отдельный portable EXE"}, vendor: appLegacyCleanupVendorStep{Retain: []string{"Иная установка"}}}, false, ""},
+		{"other-user protected scope", appLegacyCleanupPlanState{core: appFullUninstallCorePlanState{sharedMachine: true}}, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text, err := appLegacyCleanupMachineResult(tc.plan, "Профили XProxy: удалены.", nil)
+			if errors.Is(err, errLegacyCleanupComponentsRemaining) != tc.partial || !strings.Contains(text, "Профили XProxy: удалены.") ||
+				tc.partial && !strings.Contains(strings.ToLower(text), strings.ToLower(tc.want)) {
+				t.Fatalf("wrong partial cleanup report: %q, err=%v", text, err)
+			}
+		})
+	}
+}
