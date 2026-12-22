@@ -79,7 +79,8 @@ func journalTableColumns(width int32) (c journalColumns) {
 }
 
 type journalTableView struct {
-	h, font              uintptr
+	h                    uintptr
+	textFont             journalTextFont
 	cols                 journalColumns
 	entries              []journalEntry
 	bytes                int
@@ -155,7 +156,7 @@ func fitJournalCell(dc uintptr, text string, width int32) string {
 				return ext.x
 			}
 		}
-		return int32((len(utf16) - 1) * max(1, scaleMain(7)))
+		return int32((len(utf16) - 1) * max(1, scaleMain(16)))
 	}
 	if measure(text) <= width {
 		return text
@@ -192,18 +193,73 @@ func journalTableLine(e journalEntry, dc uintptr, cols journalColumns) string {
 	return strings.Join(cells[:], separator)
 }
 
+type journalTextFont struct {
+	height         int32
+	bold, italic   bool
+	charset, pitch byte
+	face           [32]uint16
+}
+
+func journalNativeTextFont(h uintptr) journalTextFont {
+	cf := journalFormat{size: uint32(unsafe.Sizeof(journalFormat{}))}
+	send(h, 0x43a, 0, uintptr(unsafe.Pointer(&cf))) // EM_GETCHARFORMAT, SCF_DEFAULT
+	if cf.height <= 0 || cf.height > 5760 || cf.face[0] == 0 {
+		return journalTextFont{}
+	}
+	cf.face[len(cf.face)-1] = 0
+	return journalTextFont{cf.height, cf.effects&1 != 0, cf.effects&2 != 0, cf.charset, cf.pitch, cf.face}
+}
+
+func (f journalTextFont) create(dc uintptr) uintptr {
+	if f.height <= 0 || f.face[0] == 0 {
+		return 0
+	}
+	dpi, _, _ := journalGetDeviceCaps.Call(dc, 90) // LOGPIXELSY
+	if dpi == 0 {
+		dpi = 96
+	}
+	size := (int64(f.height)*int64(dpi) + 720) / 1440 // twips → pixels
+	if size < 1 || size > 1000 {
+		return 0
+	}
+	weight, italic := uintptr(400), uintptr(0)
+	if f.bold {
+		weight = 700
+	}
+	if f.italic {
+		italic = 1
+	}
+	font, _, _ := gdi.NewProc("CreateFontW").Call(uintptr(-size), 0, 0, 0, weight,
+		italic, 0, 0, uintptr(f.charset), 0, 0, 5, uintptr(f.pitch), uintptr(unsafe.Pointer(&f.face[0])))
+	return font
+}
+
 func withJournalDC(h uintptr, run func(uintptr)) {
 	dc := call("GetDC", h)
-	if dc != 0 {
-		defer call("ReleaseDC", h, dc)
-		f := send(h, 0x31, 0, 0)
-		if f != 0 {
-			prev, _, _ := journalSelectObject.Call(dc, f)
-			if prev != 0 {
-				defer journalSelectObject.Call(dc, prev)
-			}
-		}
+	if dc == 0 {
+		run(0)
+		return
 	}
+	defer call("ReleaseDC", h, dc)
+	// RICHEDIT50W can return zero to WM_GETFONT even after WM_SETFONT,
+	// leaving the DC's stock System font selected. Measure with the font
+	// RichEdit actually uses, including its Windows fallback and size.
+	f := journalNativeTextFont(h).create(dc)
+	if f != 0 {
+		defer gdi.NewProc("DeleteObject").Call(f)
+	} else {
+		f = send(h, 0x31, 0, 0) // WM_GETFONT; if provided, it is not ours to delete.
+	}
+	if f == 0 {
+		run(0)
+		return
+	}
+	prev, _, _ := journalSelectObject.Call(dc, f)
+	if prev == 0 || prev == ^uintptr(0) {
+		run(0)
+		return
+	}
+	defer journalSelectObject.Call(dc, prev)
 	run(dc)
 }
 
@@ -226,11 +282,14 @@ func journalLength(h uintptr) uintptr { return call("GetWindowTextLengthW", h) }
 func (v *journalTableView) visible(e journalEntry) bool { return !v.errorsOnly || e.failed }
 
 func (v *journalTableView) updateWidth(h uintptr, cols journalColumns) {
-	f := send(h, 0x31, 0, 0)
-	if v.h != h || f == v.font && v.cols == cols || cols[4] <= 0 {
+	f := journalNativeTextFont(h)
+	if v.h != h || f == v.textFont && v.cols == cols || cols[4] <= 0 {
 		return
 	}
-	v.font, v.cols = f, cols
+	if f != v.textFont {
+		journalLineMetric.height = 0
+	}
+	v.textFont, v.cols = f, cols
 	if journalLength(h) != v.nativeLength {
 		// Native callers may set replacement text (including window test
 		// fixtures). Do not discard text that this journal did not originate.

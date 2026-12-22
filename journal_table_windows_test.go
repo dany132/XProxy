@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"unicode/utf16"
 	"unsafe"
@@ -73,12 +74,74 @@ func TestJournalCopyAllRequiresExplicitConfirmation(t *testing.T) {
 	}
 }
 
+func journalTestNativeRaw(t *testing.T, h uintptr) []uint16 {
+	t.Helper()
+	buffer := make([]uint16, journalLength(h)+32)
+	// GT_RAWTEXT returns the internal UTF-16 stream without adding CRLF
+	// characters which would shift subsequent native character offsets.
+	op := struct {
+		size, flags, codepage uint32
+		def, used             uintptr
+	}{size: uint32(len(buffer) * 2), flags: 4, codepage: 1200}
+	n := send(h, 0x45e, uintptr(unsafe.Pointer(&op)), uintptr(unsafe.Pointer(&buffer[0]))) // EM_GETTEXTEX
+	if n == 0 || n >= uintptr(len(buffer)) {
+		t.Fatalf("cannot read native RichEdit text: %d / %d", n, len(buffer))
+	}
+	return buffer[:n]
+}
+
+func fmtJournalGeometryDiagnostic(t *testing.T, h uintptr, row, off uintptr) string {
+	t.Helper()
+	raw := journalTestNativeRaw(t, h)
+	line := send(h, 0xbb, row, 0)
+	probes := make([]string, 0, 7)
+	for p := line + off - 3; p <= line+off+3 && p < uintptr(len(raw)); p++ {
+		var point point
+		send(h, 0xd6, uintptr(unsafe.Pointer(&point)), p)
+		probes = append(probes, fmt.Sprintf("cp=%d %U @%+v", p, raw[p], point))
+	}
+	paragraphs := strings.Split(string(utf16.Decode(raw)), "\r")
+	var bounds windowRect
+	send(h, 0xb2, 0, uintptr(unsafe.Pointer(&bounds))) // EM_GETRECT
+	return fmt.Sprintf("native lines=%d, lineIndex=%d, bound=%+v, raw paragraphs=%q, probes=%v",
+		send(h, 0xba, 0, 0), line, bounds, paragraphs, probes)
+}
+
+func findJournalNativeRow(t *testing.T, h uintptr, raw []uint16, row uintptr) (uintptr, []uint16) {
+	t.Helper()
+	start := send(h, 0xbb, row, 0) // EM_LINEINDEX, index into native UTF-16.
+	if start >= uintptr(len(raw)) || (start > 0 && raw[start-1] != '\r' && raw[start-1] != '\n') {
+		t.Fatalf("row=%d is not a native logical row boundary: start=%d, native units=%d", row, start, len(raw))
+	}
+	end := start
+	for end < uintptr(len(raw)) && raw[end] != '\r' && raw[end] != '\n' {
+		end++
+	}
+	return start, raw[start:end]
+}
+
 func TestJournalStructuredNative(t *testing.T) {
+	t.Run("default", func(t *testing.T) { testJournalStructuredNative(t, "") })
+	t.Run("Courier fallback", func(t *testing.T) { testJournalStructuredNative(t, "Courier New") })
+}
+
+func testJournalStructuredNative(t *testing.T, face string) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	before := journalTable
 	h, cleanup := nativeJournalFixture(t, 1000)
 	defer func() { cleanup(); journalTable = before }()
+	if face != "" {
+		cf := journalFormat{size: uint32(unsafe.Sizeof(journalFormat{})), mask: 0x20000000}
+		copy(cf.face[:], utf16.Encode([]rune(face))) // CFM_FACE on default native text.
+		if send(h, 0x444, 0, uintptr(unsafe.Pointer(&cf))) == 0 {
+			t.Fatalf("can't set fallback font %q", face)
+		}
+		actual := journalNativeTextFont(h)
+		if got := syscall.UTF16ToString(actual.face[:]); got != face {
+			t.Fatalf("native fallback test requested %q, got %q", face, got)
+		}
+	}
 	long := "Подробная информация: " + strings.Repeat("длинная запись не должна вытеснять компонент ", 50)
 	journalLine("Готово к настройке.", false)
 	journalLine("Ошибка: "+long, true)
@@ -88,42 +151,44 @@ func TestJournalStructuredNative(t *testing.T) {
 		call("SetWindowPos", h, 0, 0, 0, uintptr(width), 160, 0x14)
 		resizeJournalInset()
 		restoreJournalResize(saved)
-		first := strings.SplitN(textOf(h), "\r", 2)[0]
-		first = strings.SplitN(first, "\n", 2)[0]
-		fields := strings.Split(strings.TrimSpace(first), "\t")
-		if len(fields) != 4 || fields[1] != "Запуск" || fields[3] != "XProxy" {
-			t.Fatalf("width=%d unexpected native structured row: %q", width, first)
-		}
-		padding := journalTextBounds(windowRect{}).left
-		for i := 1; i < 4; i++ {
-			off := len(utf16.Encode([]rune(strings.Join(fields[:i], "\t") + "\t")))
-			var pos point
-			send(h, 0xd6, uintptr(unsafe.Pointer(&pos)), uintptr(off))
-			want := padding + journalTable.cols[i]
-			if delta := pos.X - want; delta < -2 || delta > 2 {
-				t.Fatalf("width=%d col=%d native tab begins %d, want %d", width, i, pos.X, want)
-			}
-		}
-		for row := uintptr(0); row < 3; row++ {
-			// Check the component after long ellipsized text too: a row
-			// that overruns a custom tab jumps to RichEdit's default tabs.
-			lineIndex := send(h, 0xbb, row, 0)
-			line := strings.Split(strings.ReplaceAll(textOf(h), "\r\n", "\n"), "\n")[row]
-			cells := strings.Split(strings.TrimSpace(line), "\t")
-			if len(cells) != 4 {
-				t.Fatalf("width=%d row=%d invalid native row: %q", width, row, line)
-			}
-			off := len(utf16.Encode([]rune(strings.Join(cells[:3], "\t") + "\t")))
-			var pos point
-			send(h, 0xd6, uintptr(unsafe.Pointer(&pos)), lineIndex+uintptr(off))
-			want := padding + journalTable.cols[3]
-			if delta := pos.X - want; delta < -2 || delta > 2 {
-				t.Fatalf("width=%d row=%d component starts at %d, want %d", width, row, pos.X, want)
-			}
-		}
 		if n := send(h, 0xba, 0, 0); n != 3 {
-			t.Fatalf("width=%d table row wrapped: %d", width, n)
+			t.Fatalf("width=%d table row wrapped: %d; %s", width, n, fmtJournalGeometryDiagnostic(t, h, 0, 8))
 		}
+		raw := journalTestNativeRaw(t, h)
+		padding := journalTextBounds(windowRect{}).left
+		for row := uintptr(0); row < 3; row++ {
+			// Use tab character offsets from the same native UTF-16 stream
+			// as EM_LINEINDEX and EM_POSFROMCHAR. WM_GETTEXT may expand
+			// paragraph separators; do not combine separate index systems.
+			start, line := findJournalNativeRow(t, h, raw, row)
+			if row == 0 {
+				first := strings.Split(string(utf16.Decode(line)), "\t")
+				if len(first) != 4 || first[1] != "Запуск" || first[3] != "XProxy" {
+					t.Fatalf("width=%d unexpected native structured row: %q", width, first)
+				}
+			}
+			col := 0
+			for i, unit := range line {
+				if unit != '\t' {
+					continue
+				}
+				col++
+				if col > 3 || i+1 >= len(line) {
+					t.Fatalf("width=%d row=%d invalid native columns: %q", width, row, string(utf16.Decode(line)))
+				}
+				var pos point
+				send(h, 0xd6, uintptr(unsafe.Pointer(&pos)), start+uintptr(i+1))
+				want := padding + journalTable.cols[col]
+				if delta := pos.X - want; delta < -2 || delta > 2 {
+					t.Fatalf("width=%d row=%d column=%d starts at %d, want %d; %s",
+						width, row, col, pos.X, want, fmtJournalGeometryDiagnostic(t, h, row, uintptr(i+1)))
+				}
+			}
+			if col != 3 {
+				t.Fatalf("width=%d row=%d only %d tab columns", width, row, col)
+			}
+		}
+
 	}
 	setJournalErrorsOnly(true)
 	if v := textOf(h); strings.Contains(v, "Запуск") || !strings.Contains(v, "Ошибка") || strings.Contains(v, "Telegram") || !strings.Contains(v, "…") {
