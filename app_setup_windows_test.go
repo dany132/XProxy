@@ -3,10 +3,15 @@
 package main
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // Native shell-link entry in a temp dir: no real Start menu, registry,
@@ -124,5 +129,187 @@ func TestAppSetupRegistrationClassUsesPreparedIntent(t *testing.T) {
 		if appSetupRegistrationClassMatches(got, foreign) {
 			t.Fatalf("adopted mismatched empty/foreign registration %q", foreign)
 		}
+	}
+}
+
+func TestAppSetupRemovalImageAliasRequiresSameFile(t *testing.T) {
+	root := finalBootstrapFixturePath(t, t.TempDir())
+	path := filepath.Join(root, "XProxy fixture long.exe")
+	other := filepath.Join(root, "foreign duplicate.exe")
+	for _, p := range []string{path, other} {
+		if err := os.WriteFile(p, []byte("identical fixture bytes"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !appSetupSameRemovalImage("\\\\?\\"+path, path) {
+		t.Fatal("verified alias of the same file rejected")
+	}
+	if appSetupSameRemovalImage(other, path) {
+		t.Fatal("different file with the same bytes accepted")
+	}
+}
+
+const testSetupRemovalRole = "XPROXY_TEST_SETUP_REMOVE_ROLE"
+const testSetupRemovalMode = "XPROXY_TEST_SETUP_REMOVE_MODE"
+const testSetupRemovalDir = "XPROXY_TEST_SETUP_REMOVE_DIR"
+
+// Run the same queries and two-event channel as Setup, with only private
+// test executables and a sentinel under TempDir. Neither peer invokes an
+// installer/uninstaller, changes system settings, or queries actual XProxy.
+func TestAppSetupNativeRemovalHandoff(t *testing.T) {
+	role, mode, dir := os.Getenv(testSetupRemovalRole), os.Getenv(testSetupRemovalMode), os.Getenv(testSetupRemovalDir)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe = finalBootstrapFixturePath(t, exe)
+	const arg = "-test.run=^TestAppSetupNativeRemovalHandoff$"
+	sentinel := filepath.Join(dir, "fixture-only")
+	result := filepath.Join(dir, "worker-result")
+	writeResult := func(s string) {
+		t.Helper()
+		if e := os.WriteFile(result, []byte(s), 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	switch role {
+	case "worker":
+		getHandle := func(name string) syscall.Handle {
+			t.Helper()
+			h, e := parseAppUpdateHandle(os.Getenv(name))
+			if e != nil {
+				t.Fatal(e)
+			}
+			return h
+		}
+		parent := getHandle("XPROXY_TEST_SETUP_PARENT")
+		ready := getHandle("XPROXY_TEST_SETUP_READY")
+		proceed := getHandle("XPROXY_TEST_SETUP_PROCEED")
+		defer syscall.CloseHandle(parent)
+		defer syscall.CloseHandle(ready)
+		defer syscall.CloseHandle(proceed)
+		pid, err := strconv.ParseUint(os.Getenv("XPROXY_TEST_SETUP_PID"), 10, 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected := exe
+		if mode == "wrong-parent" {
+			expected = filepath.Join(dir, "not-the-parent.exe")
+		}
+		if mode == "wrong-pid" {
+			pid++
+		}
+		// Model scheduling the helper after the old code would have
+		// exited. The acknowledged parent must still be alive here.
+		time.Sleep(50 * time.Millisecond)
+		if e := appSetupProveRemovalParent(parent, pid, expected); e != nil {
+			writeResult("refused")
+			return
+		}
+		if e := appSetupAcceptRemovalHandoff(ready, proceed, 1_000); e != nil {
+			if mode == "no-commit" && errors.Is(e, errAppSetupRemovalHandoff) {
+				writeResult("not-committed")
+				return
+			}
+			t.Fatal(e)
+		}
+		if wait, e := syscall.WaitForSingleObject(parent, 5_000); e != nil || wait != 0 {
+			t.Fatalf("parent did not exit: %v / %d", e, wait)
+		}
+		if e := os.Remove(sentinel); e != nil {
+			t.Fatal(e)
+		}
+		writeResult("confirmed-after-exit")
+		return
+	case "parent":
+		self, e := syscall.GetCurrentProcess()
+		if e != nil {
+			t.Fatal(e)
+		}
+		parent, e := inheritedAppUpdateHandle(self, appUpdateSynchronize|0x1000)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer syscall.CloseHandle(parent)
+		ready, send, e := appSetupCreateRemovalEvent(2)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer syscall.CloseHandle(ready)
+		defer syscall.CloseHandle(send)
+		proceed, receive, e := appSetupCreateRemovalEvent(appUpdateSynchronize)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer syscall.CloseHandle(proceed)
+		defer syscall.CloseHandle(receive)
+		cmd := exec.Command(exe, arg)
+		cmd.Env = append(os.Environ(), testSetupRemovalRole+"=worker",
+			"XPROXY_TEST_SETUP_PARENT="+strconv.FormatUint(uint64(parent), 10),
+			"XPROXY_TEST_SETUP_READY="+strconv.FormatUint(uint64(send), 10),
+			"XPROXY_TEST_SETUP_PROCEED="+strconv.FormatUint(uint64(receive), 10),
+			"XPROXY_TEST_SETUP_PID="+strconv.Itoa(os.Getpid()))
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000, AdditionalInheritedHandles: []syscall.Handle{parent, send, receive}}
+		if e := cmd.Start(); e != nil {
+			t.Fatal(e)
+		}
+		defer cmd.Process.Release()
+		switch mode {
+		case "no-commit":
+			if e := appSetupWaitRemovalEvent(ready, 5_000); e != nil {
+				t.Fatal(e)
+			}
+			// Leave without granting commit even though the child was ready.
+		case "wrong-parent", "wrong-pid":
+			if e := appSetupConfirmRemovalHandoff(ready, proceed, 1_000); !errors.Is(e, errAppSetupRemovalHandoff) {
+				t.Fatalf("wrong process accepted: %v", e)
+			}
+		default:
+			if e := appSetupConfirmRemovalHandoff(ready, proceed, 5_000); e != nil {
+				t.Fatal(e)
+			}
+			if _, e := os.Stat(sentinel); e != nil {
+				t.Fatalf("helper acted while original process was still alive: %v", e)
+			}
+		}
+		return
+	}
+	for _, tc := range []struct{ mode, want string }{
+		{"allowed", "confirmed-after-exit"}, {"no-commit", "not-committed"}, {"wrong-parent", "refused"}, {"wrong-pid", "refused"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			dir := finalBootstrapFixturePath(t, t.TempDir())
+			sentinel := filepath.Join(dir, "fixture-only")
+			if e := os.WriteFile(sentinel, []byte("test data only"), 0600); e != nil {
+				t.Fatal(e)
+			}
+			cmd := exec.Command(exe, arg)
+			cmd.Env = append(os.Environ(), testSetupRemovalRole+"=parent", testSetupRemovalMode+"="+tc.mode, testSetupRemovalDir+"="+dir)
+			cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+			if output, e := cmd.CombinedOutput(); e != nil {
+				t.Fatalf("parent: %v: %s", e, output)
+			}
+			var got []byte
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				var readErr error
+				got, readErr = os.ReadFile(filepath.Join(dir, "worker-result"))
+				if readErr == nil {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("worker result %q; expected %q", got, tc.want)
+			}
+			_, e := os.Stat(sentinel)
+			if tc.mode == "allowed" {
+				if !os.IsNotExist(e) {
+					t.Fatalf("worker did not remove temporary sentinel: %v", e)
+				}
+			} else if e != nil {
+				t.Fatalf("unconfirmed request removed the sentinel: %v", e)
+			}
+		})
 	}
 }

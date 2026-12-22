@@ -953,19 +953,147 @@ func appSetupBeginRemoval() error {
 		return err
 	}
 	defer syscall.CloseHandle(handle)
-	cmd := exec.Command(helper, appSetupRemoveWorker, strconv.FormatUint(uint64(handle), 10), strconv.Itoa(os.Getpid()))
+	ready, signalReady, err := appSetupCreateRemovalEvent(2) // EVENT_MODIFY_STATE
+	if err != nil {
+		return err
+	}
+	defer syscall.CloseHandle(ready)
+	defer syscall.CloseHandle(signalReady)
+	proceed, waitProceed, err := appSetupCreateRemovalEvent(appUpdateSynchronize)
+	if err != nil {
+		return err
+	}
+	defer syscall.CloseHandle(proceed)
+	defer syscall.CloseHandle(waitProceed)
+	cmd := exec.Command(helper, appSetupRemoveWorker, strconv.FormatUint(uint64(handle), 10), strconv.Itoa(os.Getpid()),
+		strconv.FormatUint(uint64(signalReady), 10), strconv.FormatUint(uint64(waitProceed), 10))
 	cmd.Dir = stage
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000, AdditionalInheritedHandles: []syscall.Handle{handle}}
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000,
+		AdditionalInheritedHandles: []syscall.Handle{handle, signalReady, waitProceed}}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	defer cmd.Process.Release()
+	// Keep the verified installed process alive until the helper has
+	// inspected its image. A second event is required: after a time-out
+	// a delayed helper must never proceed based only on our process exit.
+	if err := appSetupConfirmRemovalHandoff(ready, proceed, 15_000); err != nil {
+		return err
+	}
 	success = true
-	_ = cmd.Process.Release()
 	return nil
 }
 
+func appSetupCreateRemovalEvent(childAccess uint32) (syscall.Handle, syscall.Handle, error) {
+	e, _, err := kernel.NewProc("CreateEventW").Call(0, 1, 0, 0)
+	if e == 0 {
+		return 0, 0, err
+	}
+	local := syscall.Handle(e)
+	child, err := inheritedAppUpdateHandle(local, childAccess)
+	if err != nil {
+		syscall.CloseHandle(local)
+		return 0, 0, err
+	}
+	return local, child, nil
+}
+
+func appSetupSetRemovalEvent(h syscall.Handle) error {
+	ok, _, err := kernel.NewProc("SetEvent").Call(uintptr(h))
+	if ok == 0 {
+		return err
+	}
+	return nil
+}
+
+var errAppSetupRemovalHandoff = errors.New("Удаление XProxy не подтверждено. Программа не удалена")
+
+func appSetupWaitRemovalEvent(h syscall.Handle, timeout uint32) error {
+	state, err := syscall.WaitForSingleObject(h, timeout)
+	if err != nil {
+		return err
+	}
+	if state != 0 {
+		return errAppSetupRemovalHandoff
+	}
+	return nil
+}
+
+func appSetupConfirmRemovalHandoff(ready, proceed syscall.Handle, timeout uint32) error {
+	if err := appSetupWaitRemovalEvent(ready, timeout); err != nil {
+		return err
+	}
+	return appSetupSetRemovalEvent(proceed)
+}
+
+func appSetupAcceptRemovalHandoff(ready, proceed syscall.Handle, timeout uint32) error {
+	if err := appSetupSetRemovalEvent(ready); err != nil {
+		return err
+	}
+	return appSetupWaitRemovalEvent(proceed, timeout)
+}
+
+// For an operating-system short/long path alias only, compare both final
+// paths and the physical identity of the open file handles. Refuse a
+// reparse file, extra links or a different executable with identical bytes.
+func appSetupRemovalFileIdentity(path string) (string, syscall.ByHandleFileInformation, error) {
+	var info syscall.ByHandleFileInformation
+	path = strings.TrimPrefix(path, "\\\\?\\")
+	if !filepath.IsAbs(path) || len(filepath.VolumeName(path)) != 2 {
+		return "", info, errors.New("не локальный путь XProxy")
+	}
+	const readAttrs = 0x80
+	const openReparse = 0x00200000
+	h, err := syscall.CreateFile(utf(path), readAttrs, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+		nil, syscall.OPEN_EXISTING, openReparse, 0)
+	if err != nil {
+		return "", info, err
+	}
+	defer syscall.CloseHandle(h)
+	if err := syscall.GetFileInformationByHandle(h, &info); err != nil {
+		return "", info, err
+	}
+	if info.NumberOfLinks != 1 || info.FileAttributes&(syscall.FILE_ATTRIBUTE_DIRECTORY|syscall.FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+		return "", info, errors.New("не подтверждён файл XProxy")
+	}
+	var out [32768]uint16
+	n, _, err := kernel.NewProc("GetFinalPathNameByHandleW").Call(uintptr(h), uintptr(unsafe.Pointer(&out[0])), uintptr(len(out)), 0)
+	if n == 0 || n >= uintptr(len(out)) {
+		return "", info, fmt.Errorf("не удалось подтвердить конечный путь XProxy: %v", err)
+	}
+	return syscall.UTF16ToString(out[:n]), info, nil
+}
+
+func appSetupSameRemovalImage(image, expected string) bool {
+	if strings.EqualFold(image, expected) {
+		return true
+	}
+	// The expected path is below the verified protected installation.
+	// An alias never grants a different parent access to removal.
+	i, iInfo, e1 := appSetupRemovalFileIdentity(image)
+	e, eInfo, e2 := appSetupRemovalFileIdentity(expected)
+	return e1 == nil && e2 == nil && strings.EqualFold(i, e) &&
+		iInfo.VolumeSerialNumber == eInfo.VolumeSerialNumber && iInfo.FileIndexHigh == eInfo.FileIndexHigh && iInfo.FileIndexLow == eInfo.FileIndexLow
+}
+
+func appSetupProveRemovalParent(h syscall.Handle, pid uint64, expected string) error {
+	hpid, _, _ := kernel.NewProc("GetProcessId").Call(uintptr(h))
+	if pid == 0 || uint64(hpid) != pid || int(pid) == os.Getpid() {
+		return errors.New("Не подтверждён запустивший процесс XProxy")
+	}
+	if state, e := syscall.WaitForSingleObject(h, 0); e != nil || state != 258 {
+		return errors.New("Запустивший процесс XProxy уже завершился")
+	}
+	var image [32768]uint16
+	sz := uint32(len(image))
+	r, _, _ := kernel.NewProc("QueryFullProcessImageNameW").Call(uintptr(h), 0, uintptr(unsafe.Pointer(&image[0])), uintptr(unsafe.Pointer(&sz)))
+	if r == 0 || sz == 0 || sz >= uint32(len(image)) || !appSetupSameRemovalImage(syscall.UTF16ToString(image[:sz]), expected) {
+		return errors.New("Удаление вызвано не установленным приложением XProxy")
+	}
+	return nil
+}
 func appSetupFinishRemoval(args []string) error {
-	if !admin() || len(args) != 2 {
+	if !admin() || len(args) != 4 {
 		return errors.New("недопустимый запуск удаления XProxy")
 	}
 	base, err := appUpdateBasePath()
@@ -983,15 +1111,28 @@ func appSetupFinishRemoval(args []string) error {
 	}
 	defer syscall.CloseHandle(h)
 	pid, err := strconv.ParseUint(args[1], 10, 32)
-	hpid, _, _ := kernel.NewProc("GetProcessId").Call(uintptr(h))
-	if err != nil || pid == 0 || uint64(hpid) != pid || int(pid) == os.Getpid() {
-		return errors.New("Не подтверждён запустивший процесс XProxy")
+	if err != nil {
+		return err
 	}
-	var image [32768]uint16
-	sz := uint32(len(image))
-	r, _, _ := kernel.NewProc("QueryFullProcessImageNameW").Call(uintptr(h), 0, uintptr(unsafe.Pointer(&image[0])), uintptr(unsafe.Pointer(&sz)))
-	if r == 0 || !strings.EqualFold(syscall.UTF16ToString(image[:]), filepath.Join(base, appUpdateInstalledName)) {
-		return errors.New("Удаление вызвано не установленным приложением XProxy")
+	ready, err := parseAppUpdateHandle(args[2])
+	if err != nil || ready == h {
+		return errAppSetupRemovalHandoff
+	}
+	defer syscall.CloseHandle(ready)
+	proceed, err := parseAppUpdateHandle(args[3])
+	if err != nil || proceed == h || proceed == ready {
+		return errAppSetupRemovalHandoff
+	}
+	defer syscall.CloseHandle(proceed)
+	if err := appSetupProveRemovalParent(h, pid, filepath.Join(base, appUpdateInstalledName)); err != nil {
+		return err
+	}
+	if err := appSetupAcceptRemovalHandoff(ready, proceed, 15_000); err != nil {
+		// The parent reports a timed-out/cancelled handoff. No effects.
+		if errors.Is(err, errAppSetupRemovalHandoff) {
+			return nil
+		}
+		return err
 	}
 	done, err := syscall.WaitForSingleObject(h, 30_000)
 	if err != nil || done != 0 {
