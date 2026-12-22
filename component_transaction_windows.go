@@ -33,15 +33,24 @@ func anyFilterComponentUpdatePending() bool {
 
 func recoverPendingFilterComponentUpdates() error {
 	managed, external := filterComponentUpdatePending(), externalFilterComponentUpdatePending()
+	if !managed && !external {
+		return nil
+	}
+	observe := newComponentLifecycleObserver(recordComponentUpdateDiagnostic)
 	switch {
 	case managed && external:
+		observe.emit(diagUpdateTransaction, diagUpdateRecovery, diagUpdateDeferred)
 		return errors.New("обнаружены два незавершённых обновления ProxiFyre; автоматическое восстановление остановлено")
 	case external:
-		return recoverExternalFilterComponentUpdate()
-	case managed:
-		return recoverFilterComponentUpdate()
+		// In the external branch the updater deliberately does not run
+		// another installer on an unverified journal.
+		err := recoverExternalFilterComponentUpdate()
+		if err != nil {
+			observe.emit(diagUpdateExternalFilter, diagUpdateRecovery, diagUpdateDeferred)
+		}
+		return err
 	default:
-		return nil
+		return observe.perform(diagUpdateManagedFilter, diagUpdateRecovery, diagUpdateSucceeded, recoverFilterComponentUpdate)
 	}
 }
 
@@ -111,11 +120,20 @@ func cancelComponentInstallFromOverview() {
 }
 
 func runComponentInstall(ctx context.Context, current *coreRun, saved State, gate *componentPreparationGate, target uintptr, plan componentInstallPlan) taskResult {
+	observe := newComponentLifecycleObserver(recordComponentUpdateDiagnostic)
+	ctx = withComponentLifecycle(ctx, observe)
+	observe.emit(diagUpdateTransaction, diagUpdatePreflight, diagUpdateStarted)
+	outcome := diagUpdateFailed
+	defer func() { observe.emit(diagUpdateTransaction, diagUpdateCompleted, outcome) }()
+	cancelResult := func() taskResult {
+		outcome = diagUpdateCancelled
+		return taskResult{msg: "Обновление компонентов отменено."}
+	}
 	cancelled := func() bool {
 		return ctx.Err() != nil || browserProxyShuttingDown.Load() || gate.phase.Load() == componentPhaseCancelled
 	}
 	if cancelled() {
-		return taskResult{msg: "Обновление компонентов отменено."}
+		return cancelResult()
 	}
 	var baseline siteRuleBaseline
 	routeDigest, err := appUpdateRouteDigest("component-update", saved, nil, nil)
@@ -163,8 +181,10 @@ func runComponentInstall(ctx context.Context, current *coreRun, saved State, gat
 	if !plan.available() || xray.Found && !verifiedComponentCoreOffer(xray) ||
 		filter.Found && (!validFilterZipMetadata(filter) || !filterSession || externalFilter.Found) ||
 		externalFilter.Found && (!externalFilterOffer(externalFilter) || !filterSession || !externalFilterBundleEligible()) {
+		observe.emit(diagUpdateTransaction, diagUpdatePreflight, diagUpdateBlocked)
 		return taskResult{err: errors.New("предложение или сеанс изменились; повторите проверку компонентов")}
 	}
+	observe.emit(diagUpdateTransaction, diagUpdatePreflight, diagUpdateVerified)
 
 	var steps []componentUpdateStep
 	defer func() {
@@ -183,7 +203,7 @@ func runComponentInstall(ctx context.Context, current *coreRun, saved State, gat
 			if candidate != nil {
 				candidate.Discard()
 			}
-			return taskResult{msg: "Обновление компонентов отменено."}
+			return cancelResult()
 		}
 		if err != nil {
 			return taskResult{err: fmt.Errorf("Xray, GeoSite и GeoIP не подготовлены; подключение не менялось: %w", err)}
@@ -192,7 +212,7 @@ func runComponentInstall(ctx context.Context, current *coreRun, saved State, gat
 			return taskResult{err: errors.New("Xray не подготовлен; подключение не менялось")}
 		}
 		steps = append(steps, componentUpdateStep{
-			name:     "Xray " + xray.Latest + " (GeoSite и GeoIP)",
+			name: "Xray " + xray.Latest + " (GeoSite и GeoIP)", component: diagUpdateCore,
 			activate: candidate.Activate, rollback: candidate.Rollback,
 			commit: candidate.Commit, discard: candidate.Discard,
 			verify: func() error { return candidate.Verify(live) },
@@ -204,7 +224,7 @@ func runComponentInstall(ctx context.Context, current *coreRun, saved State, gat
 			if candidate != nil {
 				candidate.discard()
 			}
-			return taskResult{msg: "Обновление компонентов отменено."}
+			return cancelResult()
 		}
 		if err != nil {
 			return taskResult{err: fmt.Errorf("ProxiFyre не подготовлен; подключение не менялось: %w", err)}
@@ -215,7 +235,7 @@ func runComponentInstall(ctx context.Context, current *coreRun, saved State, gat
 		// Commit ProxiFyre last. The earlier, durable Xray selection is
 		// still reversible if the final commit fails.
 		steps = append(steps, componentUpdateStep{
-			name: "ProxiFyre " + filter.Latest, activate: candidate.activate,
+			name: "ProxiFyre " + filter.Latest, component: diagUpdateManagedFilter, activate: candidate.activate,
 			rollback: candidate.rollback, commit: candidate.commit, discard: candidate.discard,
 		})
 	}
@@ -225,7 +245,7 @@ func runComponentInstall(ctx context.Context, current *coreRun, saved State, gat
 			if candidate != nil {
 				candidate.discard()
 			}
-			return taskResult{msg: "Обновление компонентов отменено."}
+			return cancelResult()
 		}
 		if err != nil {
 			return taskResult{err: fmt.Errorf("установщик ProxiFyre не подготовлен; подключение не менялось: %w", err)}
@@ -234,21 +254,23 @@ func runComponentInstall(ctx context.Context, current *coreRun, saved State, gat
 			return taskResult{err: errors.New("установщик ProxiFyre не подготовлен; подключение не менялось")}
 		}
 		steps = append(steps, componentUpdateStep{
-			name:     "ProxiFyre " + externalFilter.Latest + " (установщик издателя)",
+			name: "ProxiFyre " + externalFilter.Latest + " (установщик издателя)", component: diagUpdateExternalFilter,
 			activate: candidate.activate, rollback: candidate.rollback, commit: candidate.commit, discard: candidate.discard,
 		})
 	}
 	hooks := componentTransactionHooks{
 		cancelled: cancelled,
+		observe:   observe,
 		preflight: func() error {
 			if anyFilterComponentUpdatePending() {
 				return errors.New("сначала восстановите незавершённое обновление ProxiFyre")
 			}
 			if externalFilter.Found && !externalFilterBundleEligible() {
+				observe.emit(diagUpdateExternalFilter, diagUpdateCompatibility, diagUpdateBlocked)
 				return errors.New("отдельная установка ProxiFyre изменилась во время подготовки")
 			}
 			if filter.Found {
-				if err := checkManagedFilterCompatibility(filter.Latest); err != nil {
+				if err := checkManagedFilterCompatibilityContext(ctx, filter.Latest); err != nil {
 					return err
 				}
 			}
@@ -325,7 +347,7 @@ func runComponentInstall(ctx context.Context, current *coreRun, saved State, gat
 		},
 	}
 	if !gate.beginSwitch() || cancelled() {
-		return taskResult{msg: "Обновление компонентов отменено."}
+		return cancelResult()
 	}
 	call("PostMessageW", target, wmComponentInstallPhase, 0, 0)
 	err = applyComponentTransaction(steps, current != nil, hooks)
@@ -336,12 +358,19 @@ func runComponentInstall(ctx context.Context, current *coreRun, saved State, gat
 	result.componentResumeReady = stopped && sessionVerified && !recoveryNeeded
 	if err != nil {
 		if err == errComponentUpdateCancelled {
+			outcome = diagUpdateCancelled
 			result.msg = "Обновление компонентов отменено."
 		} else {
+			// A joined cancellation and failed recovery is not a successful
+			// cancellation. Individual stages describe the actual causes.
+			if errors.Is(err, errExternalFilterReboot) {
+				outcome = diagUpdateRebootRequired
+			}
 			result.err = err
 		}
 		return result
 	}
+	outcome = diagUpdateSucceeded
 	names := make([]string, 0, len(steps))
 	for _, step := range steps {
 		names = append(names, step.name)

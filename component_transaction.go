@@ -31,12 +31,13 @@ func (g *componentPreparationGate) beginSwitch() bool {
 // errors must leave rollback possible. Put irreversible cleanup last and do
 // not report harmless cleanup failures as a failed commit.
 type componentUpdateStep struct {
-	name     string
-	activate func() error
-	rollback func() error
-	commit   func() error
-	verify   func() error
-	discard  func()
+	name      string
+	component diagUpdateComponent
+	activate  func() error
+	rollback  func() error
+	commit    func() error
+	verify    func() error
+	discard   func()
 }
 
 type componentTransactionHooks struct {
@@ -45,6 +46,7 @@ type componentTransactionHooks struct {
 	start     func() error
 	verify    func() error
 	cancelled func() bool
+	observe   componentLifecycleObserver
 }
 
 // This stage is intentionally independent of Windows, files, downloads and
@@ -52,6 +54,10 @@ type componentTransactionHooks struct {
 // be restored or the candidate may still own live system settings.
 func applyComponentTransaction(steps []componentUpdateStep, wasActive bool, hooks componentTransactionHooks) error {
 	cancelled := func() bool { return hooks.cancelled != nil && hooks.cancelled() }
+	observe := hooks.observe
+	session := func(stage diagUpdateStage, success diagUpdateResult, fn func() error) error {
+		return observe.perform(diagUpdateTransaction, stage, success, fn)
+	}
 	if cancelled() {
 		return errComponentUpdateCancelled
 	}
@@ -67,7 +73,7 @@ func applyComponentTransaction(steps []componentUpdateStep, wasActive bool, hook
 		}
 	}
 	if hooks.preflight != nil {
-		if err := hooks.preflight(); err != nil {
+		if err := session(diagUpdatePreflight, diagUpdateVerified, hooks.preflight); err != nil {
 			return fmt.Errorf("прежний сеанс не изменён: %w", err)
 		}
 	}
@@ -75,7 +81,7 @@ func applyComponentTransaction(steps []componentUpdateStep, wasActive bool, hook
 		return errComponentUpdateCancelled
 	}
 	if wasActive {
-		if err := hooks.stop(); err != nil {
+		if err := session(diagUpdateStopPrevious, diagUpdateSucceeded, hooks.stop); err != nil {
 			return fmt.Errorf("компоненты не установлены: не удалось штатно отключить прежний сеанс: %w", err)
 		}
 	}
@@ -84,13 +90,14 @@ func applyComponentTransaction(steps []componentUpdateStep, wasActive bool, hook
 	startAttempted := false
 	recover := func(cause error) error {
 		if startAttempted {
-			if err := hooks.stop(); err != nil {
+			if err := session(diagUpdateStopCandidate, diagUpdateSucceeded, hooks.stop); err != nil {
+				observe.emit(diagUpdateTransaction, diagUpdateRollback, diagUpdateDeferred)
 				return errors.Join(cause, fmt.Errorf("пробный сеанс не удалось штатно остановить; откат отложен: %w", err))
 			}
 		}
 		var failed error
 		for i := applied - 1; i >= 0; i-- {
-			if err := steps[i].rollback(); err != nil {
+			if err := observe.perform(steps[i].component, diagUpdateRollback, diagUpdateSucceeded, steps[i].rollback); err != nil {
 				failed = errors.Join(failed, fmt.Errorf("%s: %w", steps[i].name, err))
 			}
 		}
@@ -106,22 +113,22 @@ func applyComponentTransaction(steps []componentUpdateStep, wasActive bool, hook
 			}
 			return cause
 		}
-		if err := hooks.start(); err != nil {
-			stopErr := hooks.stop()
+		if err := session(diagUpdateReconnectPrevious, diagUpdateSucceeded, hooks.start); err != nil {
+			stopErr := session(diagUpdateStopPrevious, diagUpdateSucceeded, hooks.stop)
 			if stopErr != nil {
 				err = errors.Join(err, fmt.Errorf("не удалось завершить восстановление сеанса: %w", stopErr))
 			}
 			return errors.Join(cause, fmt.Errorf("прежние компоненты восстановлены, но подключение не восстановилось: %w", err))
 		}
 		if cancelled() {
-			if err := hooks.stop(); err != nil {
+			if err := session(diagUpdateStopPrevious, diagUpdateSucceeded, hooks.stop); err != nil {
 				return errors.Join(errComponentUpdateCancelled, fmt.Errorf("не удалось завершить отключение: %w", err))
 			}
 			return errComponentUpdateCancelled
 		}
 		if hooks.verify != nil {
-			if err := hooks.verify(); err != nil {
-				stopErr := hooks.stop()
+			if err := session(diagUpdateVerifyPrevious, diagUpdateVerified, hooks.verify); err != nil {
+				stopErr := session(diagUpdateStopPrevious, diagUpdateSucceeded, hooks.stop)
 				if stopErr != nil {
 					err = errors.Join(err, stopErr)
 				}
@@ -129,7 +136,7 @@ func applyComponentTransaction(steps []componentUpdateStep, wasActive bool, hook
 			}
 		}
 		if cancelled() {
-			if err := hooks.stop(); err != nil {
+			if err := session(diagUpdateStopPrevious, diagUpdateSucceeded, hooks.stop); err != nil {
 				return errors.Join(errComponentUpdateCancelled, fmt.Errorf("не удалось завершить отключение: %w", err))
 			}
 			return errComponentUpdateCancelled
@@ -141,7 +148,7 @@ func applyComponentTransaction(steps []componentUpdateStep, wasActive bool, hook
 			return recover(errComponentUpdateCancelled)
 		}
 		applied++
-		if err := step.activate(); err != nil {
+		if err := observe.perform(step.component, diagUpdateActivate, diagUpdateSucceeded, step.activate); err != nil {
 			return recover(fmt.Errorf("не удалось установить %s: %w", step.name, err))
 		}
 	}
@@ -150,14 +157,14 @@ func applyComponentTransaction(steps []componentUpdateStep, wasActive bool, hook
 	}
 	if wasActive {
 		startAttempted = true
-		if err := hooks.start(); err != nil {
+		if err := session(diagUpdateReconnectCandidate, diagUpdateSucceeded, hooks.start); err != nil {
 			return recover(fmt.Errorf("новый сеанс не запустился: %w", err))
 		}
 		if cancelled() {
 			return recover(errComponentUpdateCancelled)
 		}
 		if hooks.verify != nil {
-			if err := hooks.verify(); err != nil {
+			if err := session(diagUpdateVerifyCandidate, diagUpdateVerified, hooks.verify); err != nil {
 				return recover(fmt.Errorf("новый сеанс не прошёл проверку: %w", err))
 			}
 		}
@@ -166,7 +173,7 @@ func applyComponentTransaction(steps []componentUpdateStep, wasActive bool, hook
 				return recover(errComponentUpdateCancelled)
 			}
 			if step.verify != nil {
-				if err := step.verify(); err != nil {
+				if err := observe.perform(step.component, diagUpdateVerifyCandidate, diagUpdateVerified, step.verify); err != nil {
 					return recover(fmt.Errorf("проверка %s не прошла: %w", step.name, err))
 				}
 			}
@@ -177,7 +184,7 @@ func applyComponentTransaction(steps []componentUpdateStep, wasActive bool, hook
 			return recover(errComponentUpdateCancelled)
 		}
 		if step.commit != nil {
-			if err := step.commit(); err != nil {
+			if err := observe.perform(step.component, diagUpdateCommit, diagUpdateSucceeded, step.commit); err != nil {
 				return recover(fmt.Errorf("не удалось закрепить обновление %s: %w", step.name, err))
 			}
 		}

@@ -106,9 +106,19 @@ func startComponentUpdateCheck(manual bool) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
+		observe := newComponentLifecycleObserver(recordComponentUpdateDiagnostic)
+		ctx = withComponentLifecycle(ctx, observe)
 		c := githubComponentClient(false)
 		xout := make(chan componentUpdate, 1)
-		go func() { xout <- getComponentUpdate(ctx, c, xrayRepo, coreVersionForUpdate()) }()
+		go func() {
+			u := getComponentUpdate(ctx, c, xrayRepo, coreVersionForUpdate())
+			outcome := componentCheckOutcome(u, verifiedComponentCoreOffer(u))
+			if u.Issue != "" && ctx.Err() != nil {
+				outcome = componentLifecycleFailure(ctx.Err())
+			}
+			observe.emit(diagUpdateCore, diagUpdateCheck, outcome)
+			xout <- u
+		}()
 		f, owned, external := readComponentFilterOffer(ctx, c)
 		componentChecks <- componentCheckResult{xray: <-xout, filter: f, local: readComponentLocalOverview(runningBinary, f.Current), startup: !manual, filterOwned: owned, filterExternal: external}
 		call("PostMessageW", target, wmComponentUpdate, 0, 0)
@@ -116,8 +126,12 @@ func startComponentUpdateCheck(manual bool) {
 }
 
 func readComponentFilterOffer(ctx context.Context, c *http.Client) (offer componentUpdate, owned, external bool) {
+	observe := componentLifecycle(ctx)
+	kind, outcome := diagUpdateUnclassifiedFilter, diagUpdateUnavailable
+	defer func() { observe.emit(kind, diagUpdateCheck, outcome) }()
 	service, present, err := inspectService(svcName)
 	if err != nil {
+		outcome = diagUpdateFailed
 		return componentUpdate{Issue: "не удалось прочитать состояние службы"}, false, false
 	}
 	if !present {
@@ -128,29 +142,58 @@ func readComponentFilterOffer(ctx context.Context, c *http.Client) (offer compon
 		installed, blocker := readExternalFilterOverview(service)
 		switch {
 		case installed == "":
+			outcome = diagUpdatePackageUnproven
 			return componentUpdate{Current: filterVersionForUpdate(), Issue: "отдельная установка не подтверждена для автоматического обновления"}, false, false
 		case externalFilterComponentUpdatePending() || filterComponentUpdatePending():
+			kind, outcome = diagUpdateExternalFilter, diagUpdateDeferred
 			return componentUpdate{Current: installed, Issue: "требуется восстановление прерванного обновления"}, false, true
 		case installed == externalFilterToVersion:
+			kind, outcome = diagUpdateExternalFilter, diagUpdateCurrent
 			return componentUpdate{Current: installed}, false, true
 		case blocker != nil:
+			kind, outcome = diagUpdateExternalFilter, diagUpdateBlocked
+			reason := componentLifecycleFailure(blocker)
+			if reason == diagUpdateFailed {
+				reason = diagUpdateBlocked
+			}
+			observe.emit(kind, diagUpdateCompatibility, reason)
 			return componentUpdate{Current: installed, Issue: blocker.Error()}, false, true
 		}
+		kind = diagUpdateExternalFilter
+		observe.emit(kind, diagUpdateCompatibility, diagUpdateVerified)
 		offer = getComponentUpdate(ctx, c, filterRepo, externalFilterFromVersion)
+		outcome = componentCheckOutcome(offer, externalFilterOffer(offer))
 		if offer.Issue == "" && !externalFilterOffer(offer) {
+			outcome = diagUpdatePackageUnproven
 			offer.Issue = "установщик для этой пары версий не прошёл проверку"
+		} else if offer.Issue != "" && ctx.Err() != nil {
+			outcome = componentLifecycleFailure(ctx.Err())
 		}
 		return offer, false, true
 	}
+	kind = diagUpdateManagedFilter
 	if version == "" {
+		outcome = diagUpdatePackageUnproven
 		if filterComponentUpdatePending() {
+			outcome = diagUpdateDeferred
 			return componentUpdate{Issue: "завершите восстановление прерванного обновления ProxiFyre"}, true, false
 		}
 		return componentUpdate{Issue: "не удалось подтвердить файлы штатного ProxiFyre; пакет не изменён"}, true, false
 	}
 	offer, err = officialFilterZip(ctx, c, version)
-	if err == nil && offer.Found {
-		err = checkManagedFilterCompatibility(offer.Latest)
+	if err != nil {
+		outcome = componentLifecycleFailure(err)
+		if offer.Found && !validFilterZipMetadata(offer) {
+			outcome = diagUpdatePackageUnproven
+		}
+	} else {
+		outcome = componentCheckOutcome(offer, validFilterZipMetadata(offer))
+		if offer.Found {
+			err = checkManagedFilterCompatibilityContext(ctx, offer.Latest)
+			if err != nil {
+				outcome = diagUpdateBlocked
+			}
+		}
 	}
 	if err != nil {
 		offer.Issue = err.Error()

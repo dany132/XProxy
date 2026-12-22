@@ -196,27 +196,32 @@ func extFilterWinVersion(value string) ([4]uint32, bool) {
 }
 
 func externalFilterPrerequisiteIssue(f externalFilterFacts) string {
+	issue, _ := externalFilterPrerequisiteResult(f)
+	return issue
+}
+
+func externalFilterPrerequisiteResult(f externalFilterFacts) (string, diagUpdateResult) {
 	driverVersion, ok := extFilterWinVersion(f.DriverVersion)
 	if !ok {
 		driverVersion = [4]uint32{}
 	}
 	if issue := filter211DriverIssue(driverVersion); issue != "" {
-		return issue
+		return issue, diagUpdateDriverBlocked
 	}
 	if f.Net < 533320 {
-		return "для автоматического обновления отдельной установки нужна .NET Framework 4.8.1"
+		return "для автоматического обновления отдельной установки нужна .NET Framework 4.8.1", diagUpdateRuntimeBlocked
 	}
 	const vcIssue = "не найден полный комплект Microsoft Visual C++ x64 14.44.35211 или новее"
 	if !f.UCRT || len(f.VC) != 4 {
-		return vcIssue
+		return vcIssue, diagUpdateRuntimeBlocked
 	}
 	for _, dll := range f.VC {
 		v, ok := extFilterWinVersion(dll)
 		if !ok || !filterVersionAtLeast(v, [4]uint32{14, 44, 35211, 0}) {
-			return vcIssue
+			return vcIssue, diagUpdateRuntimeBlocked
 		}
 	}
-	return ""
+	return "", diagUpdateVerified
 }
 
 func (u *externalFilterComponentUpdate) msiProductState(id string) int32 {
@@ -236,8 +241,8 @@ func (u *externalFilterComponentUpdate) classify(s externalFilterStatus) (extern
 	if s.facts.ProxiFyreGUI || s.facts.Installer {
 		return externalFilterPackage{}, fmt.Errorf("закройте окно ProxiFyre и его установщик")
 	}
-	if issue := externalFilterPrerequisiteIssue(s.facts); issue != "" {
-		return externalFilterPackage{}, fmt.Errorf("%s", issue)
+	if issue, reason := externalFilterPrerequisiteResult(s.facts); issue != "" {
+		return externalFilterPackage{}, componentLifecycleProblem{message: issue, reason: reason}
 	}
 	if len(s.facts.Entries) == 0 && !s.hasService && !s.facts.EngineProcess &&
 		u.msiProductState(externalFilterFrom.product) == -1 && u.msiProductState(externalFilterTo.product) == -1 {
@@ -311,7 +316,7 @@ func readExternalFilterOverview(svc service) (version string, blocker error) {
 	}
 	s, err = readExternalFilterDriverStatus(s)
 	if err != nil {
-		return p.version, err
+		return p.version, componentLifecycleProblem{message: err.Error(), reason: diagUpdateDriverBlocked}
 	}
 	checked, err := u.classify(s)
 	if err == nil && checked != externalFilterFrom {
@@ -388,7 +393,8 @@ func (u *externalFilterComponentUpdate) verifyBundle(p externalFilterPackage) (s
 	return path, nil
 }
 
-func stageExternalFilterComponentUpdate(ctx context.Context, offer componentUpdate) (*externalFilterComponentUpdate, error) {
+func stageExternalFilterComponentUpdate(ctx context.Context, offer componentUpdate) (_ *externalFilterComponentUpdate, preparationErr error) {
+	observe := componentLifecycle(ctx)
 	if !externalFilterOffer(offer) || externalFilterComponentUpdatePending() || filterComponentUpdatePending() {
 		return nil, fmt.Errorf("нет одобренной пары пакетов ProxiFyre или предыдущее обновление не завершено")
 	}
@@ -398,11 +404,18 @@ func stageExternalFilterComponentUpdate(ctx context.Context, offer componentUpda
 	}
 	p, s, err := u.observation(false)
 	if err != nil {
+		reason := componentLifecycleFailure(err)
+		if reason == diagUpdateFailed {
+			reason = diagUpdateBlocked
+		}
+		observe.emit(diagUpdateExternalFilter, diagUpdateCompatibility, reason)
 		return nil, err
 	}
 	if p != externalFilterFrom {
+		observe.emit(diagUpdateExternalFilter, diagUpdateCompatibility, diagUpdatePackageUnproven)
 		return nil, fmt.Errorf("не подтверждён исходный ProxiFyre 2.10.1 x64")
 	}
+	observe.emit(diagUpdateExternalFilter, diagUpdateCompatibility, diagUpdateVerified)
 	u.baseline = s.baseline()
 	u.token = id()
 
@@ -411,15 +424,22 @@ func stageExternalFilterComponentUpdate(ctx context.Context, offer componentUpda
 	c := githubComponentClient(true)
 	var packages [2][]byte
 	for i, p := range [...]externalFilterPackage{externalFilterFrom, externalFilterTo} {
+		observe.emit(diagUpdateExternalFilter, diagUpdateDownload, diagUpdateStarted)
 		b, err := readComponentResponse(ctx, c, p.url(), p.size, false)
+		observe.finish(diagUpdateExternalFilter, diagUpdateDownload, diagUpdateSucceeded, err)
 		if err != nil {
 			return nil, fmt.Errorf("не удалось подготовить официальный ProxiFyre %s: %w", p.version, err)
 		}
 		if int64(len(b)) != p.size || filterFingerprintBytes(b) != p.digest {
+			observe.emit(diagUpdateExternalFilter, diagUpdatePackageVerify, diagUpdatePackageUnproven)
 			return nil, fmt.Errorf("ProxiFyre %s не прошёл проверку размера и SHA-256", p.version)
 		}
 		packages[i] = b
 	}
+	observe.emit(diagUpdateExternalFilter, diagUpdatePackageVerify, diagUpdateStarted)
+	defer func() {
+		observe.finish(diagUpdateExternalFilter, diagUpdatePackageVerify, diagUpdateVerified, preparationErr)
+	}()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

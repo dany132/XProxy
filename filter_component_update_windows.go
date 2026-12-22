@@ -127,6 +127,23 @@ func managedFilterVersionForUpdate(s service) (string, bool) {
 }
 
 func checkManagedFilterCompatibility(target string) error {
+	return checkManagedFilterCompatibilityContext(context.Background(), target)
+}
+
+func checkManagedFilterCompatibilityContext(ctx context.Context, target string) (err error) {
+	observe := componentLifecycle(ctx)
+	reason := diagUpdateDriverBlocked
+	defer func() {
+		if err == nil {
+			if target == externalFilterToVersion {
+				reason = diagUpdateVerified
+			} else {
+				// A known driver is not certification of an unknown release.
+				reason = diagUpdateUnavailable
+			}
+		}
+		observe.emit(diagUpdateManagedFilter, diagUpdateCompatibility, reason)
+	}()
 	// The driver is managed separately. Never silently uninstall or alter it.
 	driver, present, err := inspectService(driverName)
 	if err != nil {
@@ -159,6 +176,7 @@ func checkManagedFilterCompatibility(target string) error {
 	if issue := filter211DriverIssue(version); issue != "" {
 		return fmt.Errorf("%s", issue)
 	}
+	reason = diagUpdateRuntimeBlocked
 	net, found, err := browserProxyPolicyDWORD(syscall.HKEY_LOCAL_MACHINE, `SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full`, "Release")
 	if err != nil || !found || net < 461808 {
 		return fmt.Errorf("для ProxiFyre 2.11.0 нужна .NET Framework 4.7.2 или новее")
@@ -180,7 +198,7 @@ func stageFilterComponentUpdate(u componentUpdate) (*filterComponentUpdate, erro
 	return stageFilterComponentUpdateContext(context.Background(), u)
 }
 
-func stageFilterComponentUpdateContext(ctx context.Context, u componentUpdate) (*filterComponentUpdate, error) {
+func stageFilterComponentUpdateContext(ctx context.Context, u componentUpdate) (_ *filterComponentUpdate, preparationErr error) {
 	root, err := managedFilterRoot()
 	if err != nil {
 		return nil, err
@@ -192,7 +210,7 @@ func stageFilterComponentUpdateContext(ctx context.Context, u componentUpdate) (
 	if err := tx.ready(false); err != nil {
 		return nil, err
 	}
-	if err := checkManagedFilterCompatibility(u.Latest); err != nil {
+	if err := checkManagedFilterCompatibilityContext(ctx, u.Latest); err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
@@ -238,6 +256,11 @@ func stageFilterComponentUpdateContext(ctx context.Context, u componentUpdate) (
 	if err != nil {
 		return nil, err
 	}
+	observe := componentLifecycle(ctx)
+	observe.emit(diagUpdateManagedFilter, diagUpdatePackageVerify, diagUpdateStarted)
+	defer func() {
+		observe.finish(diagUpdateManagedFilter, diagUpdatePackageVerify, diagUpdateVerified, preparationErr)
+	}()
 	files, err := readManagedFilterZIP(b)
 	if err != nil {
 		return nil, err

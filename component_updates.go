@@ -157,7 +157,7 @@ func readComponentResponse(ctx context.Context, c *http.Client, address string, 
 	}
 	rsp, e := c.Do(req)
 	if e != nil {
-		return nil, fmt.Errorf("GitHub недоступен или истекло время ожидания")
+		return nil, componentLifecycleProblem{"GitHub недоступен или истекло время ожидания", componentLifecycleFailure(e)}
 	}
 	defer rsp.Body.Close()
 	switch rsp.StatusCode {
@@ -171,7 +171,10 @@ func readComponentResponse(ctx context.Context, c *http.Client, address string, 
 		return nil, fmt.Errorf("ответ превышает допустимый размер")
 	}
 	b, e := io.ReadAll(io.LimitReader(rsp.Body, limit+1))
-	if e != nil || int64(len(b)) > limit {
+	if e != nil {
+		return nil, componentLifecycleProblem{"не удалось прочитать ответ в допустимом размере", componentLifecycleFailure(e)}
+	}
+	if int64(len(b)) > limit {
 		return nil, fmt.Errorf("не удалось прочитать ответ в допустимом размере")
 	}
 	return b, nil
@@ -236,6 +239,7 @@ func getComponentUpdate(ctx context.Context, c *http.Client, repo, current strin
 }
 
 func fetchVerifiedCore(ctx context.Context, c *http.Client, u componentUpdate) ([]byte, error) {
+	observe := componentLifecycle(ctx)
 	// Recheck invariants here so even another caller cannot stage an untrusted URL.
 	expected, ok := u.Package.sha256()
 	version, versionOK := parseReleaseVersion(u.Latest)
@@ -243,13 +247,17 @@ func fetchVerifiedCore(ctx context.Context, c *http.Client, u componentUpdate) (
 	if !ok || !u.installable() || !versionOK || !prevOK || !version.newerThan(prev) ||
 		(!releaseURL(u.Package.URL, xrayRepo, "/releases/download/v"+u.Latest+"/"+xrayWindowsAsset) &&
 			!releaseURL(u.Package.URL, xrayRepo, "/releases/download/"+u.Latest+"/"+xrayWindowsAsset)) {
+		observe.emit(diagUpdateCore, diagUpdatePackageVerify, diagUpdatePackageUnproven)
 		return nil, fmt.Errorf("в официальных метаданных нет допустимого архива с SHA-256")
 	}
+	observe.emit(diagUpdateCore, diagUpdateDownload, diagUpdateStarted)
 	b, e := readComponentResponse(ctx, c, u.Package.URL, u.Package.Size, false)
+	observe.finish(diagUpdateCore, diagUpdateDownload, diagUpdateSucceeded, e)
 	if e != nil {
 		return nil, e
 	}
 	if int64(len(b)) != u.Package.Size || sha256.Sum256(b) != expected {
+		observe.emit(diagUpdateCore, diagUpdatePackageVerify, diagUpdatePackageUnproven)
 		return nil, fmt.Errorf("архив не прошёл проверку размера и SHA-256")
 	}
 	return b, nil

@@ -406,7 +406,7 @@ func (t *componentCoreTransaction) Discard() {
 	componentCoreOverride.CompareAndSwap(t, nil)
 }
 
-func prepareComponentCore(ctx context.Context, u componentUpdate, sites SiteRules) (*componentCoreTransaction, error) {
+func prepareComponentCore(ctx context.Context, u componentUpdate, sites SiteRules) (_ *componentCoreTransaction, preparationErr error) {
 	root, e := trustedComponentRoot()
 	if e != nil {
 		return nil, e
@@ -428,6 +428,9 @@ func prepareComponentCore(ctx context.Context, u componentUpdate, sites SiteRule
 	if e != nil {
 		return nil, e
 	}
+	observe := componentLifecycle(ctx)
+	observe.emit(diagUpdateCore, diagUpdatePackageVerify, diagUpdateStarted)
+	defer func() { observe.finish(diagUpdateCore, diagUpdatePackageVerify, diagUpdateVerified, preparationErr) }()
 	digest, ok := u.Package.sha256()
 	if !ok {
 		return nil, fmt.Errorf("не удалось подтвердить контрольную сумму")

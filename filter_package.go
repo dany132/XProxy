@@ -72,18 +72,24 @@ func validFilterZipMetadata(u componentUpdate) bool {
 			releaseURL(u.Package.URL, filterRepo, "/releases/download/"+u.Latest+"/"+u.Package.Name))
 }
 func fetchVerifiedFilterZip(ctx context.Context, c *http.Client, u componentUpdate) ([]byte, error) {
+	observe := componentLifecycle(ctx)
 	if !validFilterZipMetadata(u) {
+		observe.emit(diagUpdateManagedFilter, diagUpdatePackageVerify, diagUpdatePackageUnproven)
 		return nil, fmt.Errorf("ZIP ProxiFyre не подтверждён метаданными официального релиза")
 	}
 	expected, _ := u.Package.sha256()
+	observe.emit(diagUpdateManagedFilter, diagUpdateDownload, diagUpdateStarted)
 	b, e := readComponentResponse(ctx, c, u.Package.URL, u.Package.Size, false)
+	observe.finish(diagUpdateManagedFilter, diagUpdateDownload, diagUpdateSucceeded, e)
 	if e != nil {
 		return nil, e
 	}
 	if int64(len(b)) != u.Package.Size || sha256.Sum256(b) != expected {
+		observe.emit(diagUpdateManagedFilter, diagUpdatePackageVerify, diagUpdatePackageUnproven)
 		return nil, fmt.Errorf("архив ProxiFyre не прошёл проверку размера и SHA-256")
 	}
 	if e = verifyFilterZip(b); e != nil {
+		observe.emit(diagUpdateManagedFilter, diagUpdatePackageVerify, diagUpdatePackageUnproven)
 		return nil, e
 	}
 	return b, nil
