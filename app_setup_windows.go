@@ -621,6 +621,7 @@ type appSetupStore struct {
 	flushRegistration         func() error
 	ownedLauncherPaths        func(base string) (launcher, receipt string)
 	removeDesktopShortcut     func(base string) error
+	retainedDesktopShortcut   func()
 }
 
 func appSetupWindowsStore() appSetupStore {
@@ -1479,7 +1480,10 @@ func appSetupFinishRemoval(args []string) error {
 	if err := appSetupRemoveOwnDirectStartup(); err != nil {
 		return err
 	}
-	detached, err := appSetupRemoveOwned(base, stage, appSetupWindowsStore())
+	store := appSetupWindowsStore()
+	desktopShortcutRetained := false
+	store.retainedDesktopShortcut = func() { desktopShortcutRetained = true }
+	detached, err := appSetupRemoveOwned(base, stage, store)
 	// Only the unique disposable helper path is scheduled for deletion.
 	// Never queue deletion of the canonical exe or the installation folder:
 	// the user may reinstall before reboot.
@@ -1490,11 +1494,14 @@ func appSetupFinishRemoval(args []string) error {
 	if !detached {
 		return errors.New("Не удалось подтвердить удаление XProxy")
 	}
+	text := "XProxy удалён. Настройки и профили сохранены."
 	if full {
-		message("XProxy удалён.\n\nОбщие и неподтверждённые компоненты из показанного списка не удалялись. Общий драйвер NDIS, библиотеки Visual C++ и внешний ProxiFyre не затрагивались. Личные настройки обработаны согласно вашему выбору.", 0x40)
-	} else {
-		message("XProxy удалён. Настройки и профили сохранены.", 0x40)
+		text = "XProxy удалён.\n\nОбщие и неподтверждённые компоненты из показанного списка не удалялись. Общий драйвер NDIS, библиотеки Visual C++ и внешний ProxiFyre не затрагивались. Личные настройки обработаны согласно вашему выбору."
 	}
+	if desktopShortcutRetained {
+		text += "\n\nЯрлык на рабочем столе не подтверждён и не удалён."
+	}
+	message(text, 0x40)
 	return cleanErr
 }
 
@@ -1609,9 +1616,11 @@ func appSetupRemoveOwned(base, stage string, store appSetupStore) (bool, error) 
 		return false, fmt.Errorf("XProxy ещё доступен в Program Files. Запустите его, чтобы повторить удаление: %w", err)
 	}
 	err = appSetupClearRemovalIntent(base)
+	// An unrelated/changed shortcut is preserved, but doesn't undo a
+	// committed application uninstall or prevent further BAT vendor work.
 	if store.removeDesktopShortcut != nil {
-		if linkErr := store.removeDesktopShortcut(base); linkErr != nil {
-			err = errors.Join(err, errors.New("XProxy удалён. Ярлык в папке текущего пользователя не подтверждён и не удалён."))
+		if linkErr := store.removeDesktopShortcut(base); linkErr != nil && store.retainedDesktopShortcut != nil {
+			store.retainedDesktopShortcut()
 		}
 	}
 	for _, x := range moved {

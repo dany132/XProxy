@@ -221,7 +221,7 @@ func appLegacyCleanupSetupSnapshot(base string) (appLegacyCleanupSetupPlan, erro
 	return p, nil
 }
 
-func appLegacyCleanupRemoveSetup(p appLegacyCleanupSetupPlan, stage string) error {
+func appLegacyCleanupRemoveSetup(p appLegacyCleanupSetupPlan, stage string, retainedDesktopShortcut func()) error {
 	if !p.ready() {
 		return nil
 	}
@@ -257,6 +257,7 @@ func appLegacyCleanupRemoveSetup(p appLegacyCleanupSetupPlan, stage string) erro
 		// The verified special helper already owns the idle guard. Preserve
 		// the existing worker's durable intent and exact registration proof.
 		store := appSetupWindowsStore()
+		store.retainedDesktopShortcut = retainedDesktopShortcut
 		store.ownership = func(base string) (string, error) {
 			got, err := appLegacyCleanupReadRegistration(base, true)
 			if err != nil {
@@ -591,8 +592,11 @@ func appLegacyCleanupApplyMachine(base, stage, sid string) (string, error) {
 		},
 		core: func() error { return appLegacyCleanupCoreExecute(p.core) },
 	}
+	desktopShortcutRetained := false
 	if !p.core.sharedMachine && p.setup.ready() {
-		steps.setup = func() error { return appLegacyCleanupRemoveSetup(p.setup, stage) }
+		steps.setup = func() error {
+			return appLegacyCleanupRemoveSetup(p.setup, stage, func() { desktopShortcutRetained = true })
+		}
 	}
 	if p.filterAllowed && p.filter.proof != nil {
 		steps.filter = func() error {
@@ -622,6 +626,10 @@ func appLegacyCleanupApplyMachine(base, stage, sid string) (string, error) {
 		return text + "\nОчистка общих компонентов не началась; на этом этапе установленные файлы не изменены.\n", err
 	}
 	done, err := appLegacyCleanupRunSteps(steps, vendor)
+	if desktopShortcutRetained {
+		done += "Ярлык на рабочем столе не подтверждён и не удалён.\n"
+		err = errors.Join(err, errLegacyCleanupComponentsRemaining)
+	}
 	return appLegacyCleanupMachineResult(p, text+"\nРезультат:\n"+done, err)
 }
 
