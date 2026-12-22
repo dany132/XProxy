@@ -238,6 +238,17 @@ const (
 	startupDisable
 )
 
+// The prelude has just read and validated the exact task. Disable it in place;
+// unregistering by name would reopen that name and could delete a replacement.
+const startupPSDisable = `
+$stage = 'remove'
+if ($task) { $task.Enabled = $false }
+$stage = 'verify'
+$task = ReadExactTask
+ConfirmTask $task
+if ($task -and $task.Enabled) { throw 'Task is still enabled.' }
+`
+
 func runStartupTask(sid string, op startupOperation) (bool, error) {
 	if len(sid) > 184 || !startupSIDPattern.MatchString(sid) {
 		return false, errStartupIdentityUnknown
@@ -265,13 +276,7 @@ ConfirmTask $task
 if (!$task -or !$task.Enabled) { throw 'Task did not become enabled.' }
 `
 	case startupDisable:
-		mutation = `
-$stage = 'remove'
-if ($task) { Unregister-ScheduledTask -TaskPath '\' -TaskName $taskName -Confirm:$false }
-$stage = 'verify'
-$task = ReadExactTask
-if ($task) { throw 'Task is still registered.' }
-`
+		mutation = startupPSDisable
 	default:
 		return false, errors.New("Неизвестная операция автозапуска")
 	}

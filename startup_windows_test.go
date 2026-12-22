@@ -356,6 +356,37 @@ $task.Name = $taskName
 	}
 }
 
+func TestStartupDisableKeepsConfirmedTaskRegistered(t *testing.T) {
+	const fixture = `
+$task = [pscustomobject] @{ Enabled = $true }
+$original = $task
+$script:readCount = 0
+$script:validationCount = 0
+function ReadExactTask {
+    $script:readCount++
+    return $original
+}
+function ConfirmTask($candidate) {
+    if (![object]::ReferenceEquals($original, $candidate)) { throw 'Verification inspected a different object.' }
+    $script:validationCount++
+}
+# These test-local guards cannot change the actual scheduler even if a future
+# regression reintroduces name-based unregistration.
+function Unregister-ScheduledTask { throw 'Disabling must not unregister.' }
+$root = [pscustomobject] @{}
+$root | Add-Member -MemberType ScriptMethod -Name DeleteTask -Value { throw 'Disabling must not delete.' }
+`
+	out, err := ps(startupPowerShellEnvelope(fixture + startupPSDisable + `
+if (!$task -or $task.Enabled -or $script:readCount -ne 1 -or $script:validationCount -ne 1) {
+    throw 'Task did not remain registered and verified disabled.'
+}
+'OK'
+`))
+	if err != nil || strings.TrimSpace(string(out)) != "OK" {
+		t.Fatalf("disable must keep the same verified task, got %q: %v", out, startupPowerShellError(err))
+	}
+}
+
 func TestStartupRecoveryCreatesMissingCopyOnlyForConfirmedTask(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
