@@ -109,8 +109,33 @@ func appSetupRepairInitialRegistration(base, proof string) error {
 		}
 		found++
 	}
+	metadataComplete := found == uint32(len(expected))
+	// BinaryProof is committed after the base metadata. A power loss
+	// after that commit but before the journal was cleared must preserve
+	// the verified registration rather than delete it and rebuild.
+	if encoded, err := appSetupReadString(h, "BinaryProof"); err == nil {
+		proof, err := appSetupDecodeProof(encoded)
+		if err != nil {
+			return err
+		}
+		trust, err := configuredAppUpdate()
+		if err != nil {
+			return err
+		}
+		m, err := verifyAppRelease(trust, proof.manifest, proof.signature)
+		state, stateErr := appSetupReadIntent(base)
+		if err != nil || stateErr != nil || state == nil || m.Version != state.Version || m.SHA256 != state.Digest {
+			return errors.New("Подпись прерванной записи XProxy не подтверждается")
+		}
+		found++
+	} else if !errors.Is(err, syscall.ERROR_FILE_NOT_FOUND) {
+		return err
+	}
 	if found != values {
 		return errors.New("Обнаружена чужая запись удаления. Установщик её не изменил")
+	}
+	if metadataComplete {
+		return nil
 	}
 	return appSetupRemoveRegistration()
 }

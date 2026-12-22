@@ -501,28 +501,6 @@ func appSetupInstall(base string, c setupbundle.Contents, m appReleaseManifest, 
 		return err
 	}
 	dest := filepath.Join(base, appUpdateInstalledName)
-	removeProof, removing, err := appSetupReadRemovalIntent(base)
-	if err != nil {
-		return err
-	}
-	if removing {
-		// If there was a power loss between deleting registration and
-		// removing the exe, only accept that verified pre-removal binary.
-		present, err := appSetupIsOrdinary(dest)
-		if err != nil {
-			return err
-		}
-		if present {
-			old, e := appSetupVerifyFileProof(dest, removeProof)
-			if e != nil {
-				return e
-			}
-			if appIsNewer(old.Version, m.Version) {
-				return errors.New("Установка не понизит версию XProxy после прерванного удаления")
-			}
-		}
-	}
-
 	intent, err := appSetupReadIntent(base)
 	if err != nil {
 		return err
@@ -530,8 +508,56 @@ func appSetupInstall(base string, c setupbundle.Contents, m appReleaseManifest, 
 	if intent != nil && (intent.Version != m.Version || intent.Digest != m.SHA256) {
 		return fmt.Errorf("Установка XProxy %s была прервана. Сначала повторно запустите Setup этой версии", intent.Version)
 	}
+	removeProof, removing, err := appSetupReadRemovalIntent(base)
+	if err != nil {
+		return err
+	}
+	if removing {
+		trust, e := configuredAppUpdate()
+		if e != nil {
+			return e
+		}
+		old, e := verifyAppRelease(trust, removeProof.manifest, removeProof.signature)
+		if e != nil {
+			return e
+		}
+		if appIsNewer(old.Version, m.Version) || (old.Version == m.Version && old.SHA256 != m.SHA256) {
+			return errors.New("Установка не понизит версию XProxy после прерванного удаления")
+		}
+		present, e := appSetupIsOrdinary(dest)
+		if e != nil {
+			return e
+		}
+		if present {
+			// A prior removal can still be open when the same authenticated
+			// Setup already replaced its EXE. Accept the new exact bytes
+			// only when its matching protected installation intent exists.
+			resumedInstall := false
+			if intent != nil {
+				if store.checkExecutable != nil {
+					if e := store.checkExecutable(dest); e != nil {
+						return e
+					}
+				}
+				f, e := os.Open(dest)
+				if e != nil {
+					return e
+				}
+				resumedInstall = validateAppUpdateFile(f, m) == nil
+				f.Close()
+			}
+			if !resumedInstall {
+				if _, e := appSetupVerifyFileProof(dest, removeProof); e != nil {
+					return e
+				}
+			}
+		}
+	}
 	installed, err := store.ownership(base)
-	if err != nil && intent != nil && !intent.HadRegistration && store.repairInitialRegistration != nil {
+	// An ARP entry may already have the identity and DisplayVersion,
+	// but be missing StartLinkProof, Publisher or Icon. Validate every
+	// field of an interrupted first registration before reading its link.
+	if (err != nil || installed != "") && intent != nil && !intent.HadRegistration && store.repairInitialRegistration != nil {
 		if repairErr := store.repairInitialRegistration(base, intent.LinkProof); repairErr != nil {
 			return errors.Join(err, repairErr)
 		}
@@ -734,6 +760,12 @@ func appSetupInstall(base string, c setupbundle.Contents, m appReleaseManifest, 
 		}
 	}
 	if installed == "" {
+		if intent.LinkProof != linkProof {
+			intent.LinkProof = linkProof
+			if err := appSetupWriteIntent(base, intent); err != nil {
+				return err
+			}
+		}
 		if err := store.createRegistration(base, linkProof); err != nil {
 			return err
 		}

@@ -16,7 +16,8 @@ func TestAppSetupNativeShellLink(temp *testing.T) {
 	if err != nil {
 		temp.Fatal(err)
 	}
-	link := filepath.Join(temp.TempDir(), "XProxy.lnk")
+	exe = finalBootstrapFixturePath(temp, exe)
+	link := filepath.Join(finalBootstrapFixturePath(temp, temp.TempDir()), "XProxy.lnk")
 	if proof, err := appSetupLinkProof(link); err != nil || proof != "" {
 		temp.Fatalf("missing shortcut: %q, %v", proof, err)
 	}
@@ -61,7 +62,7 @@ func TestAppSetupUninstallRegistrationCommand(t *testing.T) {
 }
 
 func TestAppSetupIntentStore(t *testing.T) {
-	base := t.TempDir()
+	base := finalBootstrapFixturePath(t, t.TempDir())
 	if s, err := appSetupReadIntent(base); s != nil || err != nil {
 		t.Fatalf("missing journal: %+v %v", s, err)
 	}
@@ -87,7 +88,7 @@ func TestAppSetupIntentStore(t *testing.T) {
 }
 
 func TestAppSetupRemovalIntentStore(t *testing.T) {
-	base := t.TempDir()
+	base := finalBootstrapFixturePath(t, t.TempDir())
 	if _, ok, err := appSetupReadRemovalIntent(base); ok || err != nil {
 		t.Fatalf("missing journal: %t %v", ok, err)
 	}
@@ -107,7 +108,7 @@ func TestAppSetupRemovalIntentStore(t *testing.T) {
 }
 
 func TestAppSetupRegistrationClassUsesPreparedIntent(t *testing.T) {
-	base := t.TempDir()
+	base := finalBootstrapFixturePath(t, t.TempDir())
 	if _, err := appSetupRegistrationClass(base); err == nil {
 		t.Fatal("registration creation without authenticated intent allowed")
 	}

@@ -91,7 +91,7 @@ func TestAppSetupFixtureProductionPayload(t *testing.T) {
 	raw, sig := appSetupFixtureProof(t, priv, m)
 	genuine := appSetupFixtureBundle(t, stub, exe, raw, sig)
 
-	dir := t.TempDir()
+	dir := finalBootstrapFixturePath(t, t.TempDir())
 	path := filepath.Join(dir, "Установка XProxy – fixture.exe")
 	write := func(t *testing.T, data []byte) {
 		t.Helper()
@@ -214,7 +214,7 @@ func appSetupFixtureSetLinkArgs(t *testing.T, path, args string) {
 }
 
 func TestAppSetupFixtureNativeShortcutOwnership(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "Папка XProxy 'fixture'")
+	dir := filepath.Join(finalBootstrapFixturePath(t, t.TempDir()), "Папка XProxy 'fixture'")
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -222,6 +222,7 @@ func TestAppSetupFixtureNativeShortcutOwnership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	exe = finalBootstrapFixturePath(t, exe)
 	link := filepath.Join(dir, "XProxy.lnk")
 	if ok, err := appSetupShellLink(link, exe, true); !ok || err != nil {
 		t.Fatalf("create fixture link: %t %v", ok, err)
@@ -266,18 +267,18 @@ func TestAppSetupFixtureNativeShortcutOwnership(t *testing.T) {
 // file moves, temporary executable verification and COM links are real;
 // no registration wrapper or SCM function is called by any fixture.
 type appSetupFixtureStore struct {
-	root, base, link, stage         string
-	version, proof                  string
-	createErr, removeErr, commitErr error
-	binary                          appSetupProof
-	foreign, partial                bool
-	repairCalls                     int
-	writes                          int
+	root, base, link, stage               string
+	version, proof                        string
+	createErr, removeErr, commitErr       error
+	binary                                appSetupProof
+	foreign, partial, missingLateMetadata bool
+	repairCalls                           int
+	writes                                int
 }
 
 func appSetupFixtureStoreNew(t *testing.T) *appSetupFixtureStore {
 	t.Helper()
-	root := t.TempDir()
+	root := finalBootstrapFixturePath(t, t.TempDir())
 	x := &appSetupFixtureStore{
 		root:  root,
 		base:  filepath.Join(root, "Program Files 'Прокси'", "XProxyApp"),
@@ -360,11 +361,24 @@ func (x *appSetupFixtureStore) ops() appSetupStore {
 		},
 		repairInitialRegistration: func(base, proof string) error {
 			x.repairCalls++
-			if base != x.base || x.foreign || !x.partial || proof == "" || x.proof != proof {
+			if base != x.base || x.foreign || proof == "" {
 				return errors.New("unconfirmed fake partial registration")
 			}
-			x.partial, x.proof = false, ""
-			return nil
+			if x.missingLateMetadata && x.version == appVersion && x.proof == "" {
+				x.version, x.missingLateMetadata = "", false
+				return nil
+			}
+			if x.proof != proof {
+				return errors.New("unconfirmed fake partial registration")
+			}
+			if x.partial {
+				x.partial, x.proof = false, ""
+				return nil
+			}
+			if x.version == appVersion {
+				return nil
+			}
+			return errors.New("unexpected fake registration state")
 		},
 		removeRegistration: func() error {
 			if x.removeErr != nil {
@@ -843,6 +857,77 @@ func TestAppSetupFixtureNativeFilesystemAndMemoryRegistration(t *testing.T) {
 		}
 	})
 
+	t.Run("journal_recovers_after_display_version_before_start_link_proof", func(t *testing.T) {
+		x := appSetupFixtureStoreNew(t)
+		firstReceipt := seedPublishedCandidate(t, x)
+		x.version, x.proof, x.missingLateMetadata = appVersion, "", true
+		if err := install(t, x, bundle); err != nil {
+			t.Fatalf("resume after DisplayVersion: %v", err)
+		}
+		checkInstall(t, x)
+		checkIntent(t, x, false)
+		if x.repairCalls != 1 || x.proof != firstReceipt || x.missingLateMetadata {
+			t.Fatal("late partial ARP was not rebuilt from the journal, or unchanged shortcut was replaced")
+		}
+	})
+
+	t.Run("journal_preserves_complete_registration_before_intent_clear", func(t *testing.T) {
+		x := appSetupFixtureStoreNew(t)
+		firstReceipt := seedPublishedCandidate(t, x)
+		x.version, x.proof, x.binary = appVersion, firstReceipt, appSetupProof{raw, proof}
+		if err := install(t, x, bundle); err != nil {
+			t.Fatalf("resume after full registration: %v", err)
+		}
+		checkInstall(t, x)
+		checkIntent(t, x, false)
+		if x.repairCalls != 1 || x.proof != firstReceipt || x.writes != 0 {
+			t.Fatalf("complete registration or link was changed: %d %d", x.repairCalls, x.writes)
+		}
+	})
+
+	t.Run("journal_recovers_interrupted_install_after_interrupted_removal", func(t *testing.T) {
+		x := appSetupFixtureStoreNew(t)
+		firstReceipt := seedPublishedCandidate(t, x)
+		oldExe := appSetupFixturePE(t, pe.IMAGE_FILE_MACHINE_AMD64, 12)
+		oldManifest := appSetupFixtureManifest(oldExe)
+		oldManifest.Version, oldManifest.Asset = "0.7.19", appReleaseAssetName("0.7.19")
+		oldRaw, oldSignature := appSetupFixtureProof(t, priv, oldManifest)
+		if err := appSetupWriteRemovalIntent(x.base, appSetupProof{oldRaw, oldSignature}); err != nil {
+			t.Fatal(err)
+		}
+		if err := install(t, x, bundle); err != nil {
+			t.Fatalf("resume after two interruptions: %v", err)
+		}
+		checkInstall(t, x)
+		checkIntent(t, x, false)
+		if x.proof != firstReceipt {
+			t.Fatal("owned shortcut was replaced on resume")
+		}
+		if _, pending, e := appSetupReadRemovalIntent(x.base); e != nil || pending {
+			t.Fatalf("old removal intent not closed: %t %v", pending, e)
+		}
+	})
+	t.Run("journal_cannot_resume_removal_without_matching_new_install_intent", func(t *testing.T) {
+		x := appSetupFixtureStoreNew(t)
+		seedPublishedCandidate(t, x)
+		if err := appSetupClearIntent(x.base); err != nil {
+			t.Fatal(err)
+		}
+		oldExe := appSetupFixturePE(t, pe.IMAGE_FILE_MACHINE_AMD64, 13)
+		oldManifest := appSetupFixtureManifest(oldExe)
+		oldManifest.Version, oldManifest.Asset = "0.7.19", appReleaseAssetName("0.7.19")
+		oldRaw, oldSignature := appSetupFixtureProof(t, priv, oldManifest)
+		if err := appSetupWriteRemovalIntent(x.base, appSetupProof{oldRaw, oldSignature}); err != nil {
+			t.Fatal(err)
+		}
+		if err := install(t, x, bundle); err == nil {
+			t.Fatal("unrelated canonical binary adopted without matching install intent")
+		}
+		file(t, dest(x), exe)
+		if x.version != "" || x.writes != 0 {
+			t.Fatal("foreign interrupted state changed registration")
+		}
+	})
 	t.Run("journal_does_not_declare_foreign_registration_owned", func(t *testing.T) {
 		x := appSetupFixtureStoreNew(t)
 		seedPublishedCandidate(t, x)
