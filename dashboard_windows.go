@@ -284,7 +284,7 @@ func resizeDashboardLogo() {
 func serverCheckItems() []menuItem {
 	return []menuItem{
 		item(idTCP, "TCP-пинг"),
-		item(idTest, "HTTPS-пинг"),
+		item(idTest, "GET-пинг"),
 		item(idSpeed, "Скорость загрузки"),
 		item(idCheckAll, "Проверить всё"),
 	}

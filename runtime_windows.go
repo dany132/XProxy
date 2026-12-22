@@ -20,7 +20,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1312,39 +1311,29 @@ func pingResponseWithCause(client *http.Client, target string) (int, error) {
 	return int(time.Since(start).Milliseconds()), nil
 }
 
-func webDelay(p int, scheme string) (string, string, error) {
-	if scheme != "http" && scheme != "https" {
-		return "", "", fmt.Errorf("неподдерживаемая проверка")
+func proxyGETDelay(port int) (string, string, error) {
+	transport, err := newRouteProbeTransport(port)
+	if err != nil {
+		return "", "", probeDiagnosticError{"локальный прокси для проверки не запущен", diagCoreNotReady}
 	}
-	var ms []int
-	var failure diagCode
-	label := strings.ToUpper(scheme)
-	for i := 0; i < 3; i++ {
-		u, _ := url.Parse(fmt.Sprintf("socks5h://127.0.0.1:%d", p))
-		t := &http.Transport{Proxy: http.ProxyURL(u), DisableKeepAlives: true, TLSHandshakeTimeout: 5 * time.Second}
-		c := &http.Client{Transport: t, Timeout: 7 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-		n, err := pingResponseWithCause(c, scheme+"://"+serverProbeHostPath)
-		if err == nil {
-			ms = append(ms, n)
-		} else if code := classifyProbeError(err); i == 0 || code != failure {
-			if i == 0 {
-				failure = code
-			} else {
-				// Different causes do not establish one common failure stage.
-				failure = diagUnknown
-			}
+	defer transport.CloseIdleConnections()
+	return measureProxyGETDelay(transport, "https://"+serverProbeHostPath)
+}
+
+// A fresh proxy transport establishes TCP/TLS for exactly one request. The
+// timer starts after the isolated core is ready, not during Xray startup.
+func measureProxyGETDelay(transport *http.Transport, target string) (string, string, error) {
+	client := &http.Client{Transport: transport, Timeout: 7 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	n, err := pingResponseWithCause(client, target)
+	if err != nil {
+		code := classifyProbeError(err)
+		message := "не получен ответ HTTP 204"
+		if code > diagUnknown && int(code) < len(diagConnectionText) {
+			message += ": " + diagConnectionText[code]
 		}
-		t.CloseIdleConnections()
+		return "", "", probeDiagnosticError{message, code}
 	}
-	if len(ms) == 0 {
-		return "", "", probeDiagnosticError{"ни один из трёх запросов не вернул HTTP 204", failure}
-	}
-	sort.Ints(ms)
-	median := ms[len(ms)/2]
-	if len(ms) == 2 {
-		median = (ms[0] + ms[1]) / 2
-	}
-	return fmt.Sprintf("%d мс · %d/3", median, len(ms)), fmt.Sprintf("%s: %d мс, успех %d/3; диапазон %d–%d мс", label, median, len(ms), ms[0], ms[len(ms)-1]), nil
+	return fmt.Sprintf("%d мс", n), fmt.Sprintf("GET-пинг: %d мс (HTTP 204)", n), nil
 }
 func downloadSpeed(port int) (string, string, error) {
 	const warmupBytes = 2_000_000

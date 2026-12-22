@@ -19,7 +19,7 @@ const (
 	serverTitleX       = dashboardLeftEdge + 19
 )
 
-var serverTableHeadings = [1 + serverMetricCount]string{"Название", "TCP", "HTTPS", "Скорость"}
+var serverTableHeadings = [1 + serverMetricCount]string{"Название", "TCP", "GET", "Скорость"}
 
 // The header and the list's owner-drawn rows get the same geometry. Reserve
 // space for measurements even if they are blank, and give any extra width to
@@ -55,7 +55,7 @@ func serverMetricCell(row windowRect, i int) windowRect {
 }
 
 // Prefixes already appear in the table header. Keep the abbreviated
-// successful value; the journal still has the full HTTPS sample details.
+// successful value; the journal identifies the GET measurement and response code.
 func serverMetricText(value string) (string, uintptr) {
 	v, _, _ := strings.Cut(value, " · ")
 	switch v {

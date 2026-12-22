@@ -236,10 +236,10 @@ var diagDefinitions = [...]diagDefinition{
 	{"XProxy", "route_apply", "info", "route_apply_cancelled", "Применение настроек подключения отменено"},
 	{"XProxy", "route_restore", "info", "route_rollback_succeeded", "Предыдущий локальный сеанс восстановлен; сервер этим не проверен"},
 	{"XProxy", "route_restore", "error", "route_rollback_failed", "Не удалось полностью восстановить предыдущий сеанс"},
-	{"XProxy", "manual_tcp", "info", "tcp_probe_ok", "Ручная проверка: TCP до сервера подтверждён; HTTPS и правило EXE не проверены"},
+	{"XProxy", "manual_tcp", "info", "tcp_probe_ok", "Ручная проверка: TCP до сервера подтверждён; GET-пинг через прокси и правило EXE не проверены"},
 	{"XProxy", "manual_tcp", "error", "tcp_probe_failed", "Ручная проверка: TCP до сервера не подтверждён"},
-	{"XProxy", "manual_https", "info", "https_probe_ok", "Ручная проверка: тестовый HTTPS-запрос через прокси подтверждён; правило EXE не проверено"},
-	{"XProxy", "manual_https", "error", "https_probe_failed", "Ручная проверка: тестовый HTTPS-запрос через прокси не подтверждён"},
+	{"XProxy", "manual_https", "info", "https_probe_ok", "Ручная проверка: тестовый GET-запрос HTTPS через прокси подтверждён; правило EXE не проверено"},
+	{"XProxy", "manual_https", "error", "https_probe_failed", "Ручная проверка: тестовый GET-запрос HTTPS через прокси не подтверждён"},
 	{"ProxiFyre", "runtime", "error", "filter_error", "Ошибка сетевого фильтра"},
 	{"XProxy", "component_update", "info", "component_update", "Обновление компонентов"},
 }

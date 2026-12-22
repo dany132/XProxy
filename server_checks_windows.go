@@ -17,7 +17,7 @@ const idTCP = 310
 
 const (
 	serverMetricTCP = iota
-	serverMetricHTTPS
+	serverMetricGET
 	serverMetricSpeed
 	serverMetricCount
 )
@@ -40,7 +40,7 @@ type serverProbeStep struct {
 
 var serverProbeSteps = [...]serverProbeStep{
 	{idTCP, serverMetricTCP, "TCP"},
-	{idTest, serverMetricHTTPS, "HTTPS"},
+	{idTest, serverMetricGET, "GET-пинг"},
 	{idSpeed, serverMetricSpeed, "Скорость загрузки"},
 }
 
@@ -166,11 +166,9 @@ func probeServers(check int) {
 				postProbe(probeUpdate{id: p.ID, column: c.column, value: "…"})
 				value, details, err := probeServer(p, running, c.id)
 				if kind, code := manualProbeDiagnostic(c.id, err); kind != 0 {
-					var session [8]byte
-					if c.id == idTest && running != nil && running.alive() && running.ports[p.ID] != 0 {
-						session = running.diagnosticSession
-					}
-					recordSessionDiagnostic(kind, code, diagTCP, diagRouteUnknown, session, attempt)
+					// GET uses an isolated core with the saved profile, not the
+					// running application's session (which may be outdated).
+					recordSessionDiagnostic(kind, code, diagTCP, diagRouteUnknown, [8]byte{}, attempt)
 				}
 				if err != nil {
 					value, details = "Ошибка", c.label+": "+err.Error()
@@ -188,7 +186,9 @@ func probeServer(p Profile, active *coreRun, check int) (string, string, error) 
 	switch check {
 	case idTCP:
 		return tcpDelay(p)
-	case idTest, idSpeed:
+	case idTest:
+		return probeServerGET(p, startCore, proxyGETDelay)
+	case idSpeed:
 	default:
 		return "", "", fmt.Errorf("неподдерживаемая проверка")
 	}
@@ -199,16 +199,28 @@ func probeServer(p Profile, active *coreRun, check int) (string, string, error) 
 	if port == 0 {
 		temporary, _, err := startCore(State{Profiles: []Profile{p}}, []string{p.ID})
 		if err != nil {
-			if check == idTest {
-				return "", "", probeDiagnosticError{err.Error(), diagCoreNotReady}
-			}
 			return "", "", err
 		}
 		defer temporary.stop()
 		port = temporary.ports[p.ID]
 	}
-	if check == idSpeed {
-		return downloadSpeed(port)
+	return downloadSpeed(port)
+}
+
+// Never reuse an active session's port just because its profile ID matches:
+// a refreshed subscription can retain that ID while changing its connection.
+func probeServerGET(p Profile, start func(State, []string) (*coreRun, obj, error), measure func(int) (string, string, error)) (string, string, error) {
+	temporary, _, err := start(State{Profiles: []Profile{p}}, []string{p.ID})
+	if err != nil {
+		return "", "", probeDiagnosticError{err.Error(), diagCoreNotReady}
 	}
-	return webDelay(port, "https")
+	defer temporary.stop()
+	if temporary == nil || !temporary.alive() {
+		return "", "", probeDiagnosticError{"локальный прокси для проверки не запущен", diagCoreNotReady}
+	}
+	port := temporary.ports[p.ID]
+	if port < 1 || port > 65535 {
+		return "", "", probeDiagnosticError{"локальный прокси для проверки не запущен", diagCoreNotReady}
+	}
+	return measure(port)
 }

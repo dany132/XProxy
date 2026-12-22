@@ -6,13 +6,16 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"syscall"
 	"testing"
 )
 
-func TestServerProbeAllUsesTCPHTTPSAndSpeed(t *testing.T) {
+func TestServerProbeAllUsesTCPGETAndSpeed(t *testing.T) {
 	got := selectedServerProbeSteps(idCheckAll)
 	want := []int{idTCP, idTest, idSpeed}
 	if len(got) != len(want) {
@@ -22,6 +25,9 @@ func TestServerProbeAllUsesTCPHTTPSAndSpeed(t *testing.T) {
 		if got[i].id != id || got[i].column != i {
 			t.Fatalf("step %d: %+v", i, got[i])
 		}
+	}
+	if got[1].label != "GET-пинг" || serverTableHeadings[2] != "GET" || serverCheckItems()[1].label != "GET-пинг" {
+		t.Fatal("manual GET label mismatch")
 	}
 	if steps := selectedServerProbeSteps(207); len(steps) != 0 {
 		t.Fatal("obsolete plain HTTP check is still available")
@@ -131,5 +137,71 @@ func TestManualProbeDiagnosticUsesTypedCausesWithoutDestination(t *testing.T) {
 		if kind, code := manualProbeDiagnostic(tt.check, tt.err); kind != tt.kind || code != tt.code {
 			t.Errorf("%d: kind=%d code=%d; want %d/%d", tt.check, kind, code, tt.kind, tt.code)
 		}
+	}
+}
+
+func TestManualGETStartsFreshProfileAndClosesCore(t *testing.T) {
+	p, err := parseProfile("socks5://new-user:new-password@example.invalid:23456#Refreshed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.ID = "unchanged-subscription-id"
+	p.SubscriptionID = "subscription"
+	dir := filepath.Join(t.TempDir(), "synthetic-core")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	started, measured := 0, 0
+	start := func(s State, ids []string) (*coreRun, obj, error) {
+		started++
+		if len(s.Profiles) != 1 || len(s.Rules) != 0 || len(ids) != 1 || ids[0] != p.ID || s.Profiles[0].ID != p.ID ||
+			s.Profiles[0].Host != p.Host || s.Profiles[0].Port != 23456 || s.Profiles[0].SubscriptionID != p.SubscriptionID || !reflect.DeepEqual(s.Profiles[0].Outbound, p.Outbound) {
+			t.Fatal("GET did not receive the freshly saved profile")
+		}
+		return &coreRun{dir: dir, ports: map[string]int{p.ID: 19003}}, nil, nil
+	}
+	measure := func(port int) (string, string, error) {
+		measured++
+		if port != 19003 {
+			t.Fatalf("GET used the wrong loopback port: %d", port)
+		}
+		return "42 мс", "GET-пинг: 42 мс (HTTP 204)", nil
+	}
+	value, detail, err := probeServerGET(p, start, measure)
+	if err != nil || value != "42 мс" || !strings.Contains(detail, "HTTP 204") || started != 1 || measured != 1 {
+		t.Fatalf("unexpected GET outcome: %q, %q, %v; starts=%d measurements=%d", value, detail, err, started, measured)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("isolated core was not cleaned: %v", err)
+	}
+}
+
+func TestManualGETRejectsMissingCoreOrPort(t *testing.T) {
+	profile := Profile{ID: "fresh"}
+	for _, tc := range []struct {
+		name string
+		core *coreRun
+		err  error
+	}{
+		{name: "start failed", err: fmt.Errorf("synthetic core unavailable")},
+		{name: "nil core"},
+		{name: "missing port", core: &coreRun{}},
+		{name: "wrong profile", core: &coreRun{ports: map[string]int{"previous": 8080}}},
+		{name: "invalid port", core: &coreRun{ports: map[string]int{profile.ID: 65536}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.core != nil {
+				tc.core.dir = t.TempDir()
+			}
+			value, _, err := probeServerGET(profile, func(State, []string) (*coreRun, obj, error) {
+				return tc.core, nil, tc.err
+			}, func(int) (string, string, error) {
+				t.Fatal("invalid core/port must not issue a GET")
+				return "", "", nil
+			})
+			if value != "" || classifyProbeError(err) != diagCoreNotReady {
+				t.Fatalf("unexpected outcome: %q, %v", value, err)
+			}
+		})
 	}
 }
