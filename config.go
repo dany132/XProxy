@@ -391,7 +391,9 @@ func configsWithActivity(s State, ports map[string]int, activity map[string]acti
 	if err := s.DNS.validate(); err != nil {
 		return nil, nil, err
 	}
-	dnsEnabled := s.DNS.Enabled && len(s.Rules) != 0
+	dnsForPrograms := s.DNS.Enabled && len(s.Rules) != 0
+	dnsForSites := s.proxyDNSForSites()
+	dnsEnabled := dnsForPrograms || dnsForSites
 	seen := map[string]bool{}
 	excludes := append([]string(nil), filterProcessExclusions[:]...)
 	pm := map[string]Profile{}
@@ -428,7 +430,7 @@ func configsWithActivity(s State, ports map[string]int, activity map[string]acti
 		if a, ok := activity[activityKey(r.Path)]; ok {
 			port = a.port
 			inbound, outbound := socksInbound(a.tag, port), "out-"+r.ProfileID
-			if dnsEnabled && r.ProfileID == dnsProfile {
+			if dnsForPrograms && r.ProfileID == dnsProfile {
 				inbound, outbound = dnsAppInbound(a.tag, port), appDNSOutbound
 			}
 			in = append(in, inbound)
@@ -448,7 +450,7 @@ func configsWithActivity(s State, ports map[string]int, activity map[string]acti
 		used[port] = true
 		it, ot := "in-"+p.ID, "out-"+p.ID
 		inbound, target := socksInbound(it, port), ot
-		if dnsEnabled && p.ID == dnsProfile && len(activity) == 0 {
+		if dnsForPrograms && p.ID == dnsProfile && len(activity) == 0 {
 			inbound, target = dnsAppInbound(it, port), appDNSOutbound
 		}
 		in = append(in, inbound)
@@ -462,9 +464,18 @@ func configsWithActivity(s State, ports map[string]int, activity map[string]acti
 		if ports[dnsProfile] == 0 {
 			return nil, nil, fmt.Errorf("Нет активного сервера для DNS")
 		}
-		o := outboundFor(pm[dnsProfile], appDNSOutbound)
-		o["targetStrategy"] = "ForceIP"
-		out = append(out, o)
+		if dnsForPrograms {
+			o := outboundFor(pm[dnsProfile], appDNSOutbound)
+			o["targetStrategy"] = "ForceIP"
+			out = append(out, o)
+		}
+		if dnsForSites {
+			// This clone receives only destinations that already matched a
+			// site domain rule. Never send the resolver's own HTTPS to it.
+			o := outboundFor(pm[dnsProfile], siteDNSOutbound)
+			o["targetStrategy"] = "ForceIP"
+			out = append(out, o)
+		}
 		route = append(route, obj{"type": "field", "inboundTag": []string{dnsQueryTag}, "outboundTag": "out-" + dnsProfile})
 	}
 	level := "warning"

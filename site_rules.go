@@ -13,6 +13,7 @@ import (
 )
 
 const siteInboundTag = "xproxy-sites-http"
+const siteDNSOutbound = "xproxy-site-dns"
 const siteDirectTag = "xproxy-sites-direct"
 const siteAutoCheckTag = "xproxy-site-readiness"
 const siteLoopbackRuleTag = "xproxy-site-loopback-block"
@@ -165,6 +166,10 @@ func (s SiteRules) address() string {
 }
 func (s State) hasRoutes() bool { return len(s.Rules) > 0 || s.Sites.Enabled }
 
+func (s State) proxyDNSForSites() bool {
+	return s.DNS.SitesEnabled && s.Sites.Enabled && len(s.Sites.Domains)+len(s.Sites.Categories) != 0
+}
+
 func attachSiteRouting(s State, x obj) error {
 	if !s.Sites.Enabled {
 		return nil
@@ -221,7 +226,11 @@ func attachSiteRouting(s State, x obj) error {
 		obj{"type": "field", "inboundTag": []string{siteInboundTag}, "ruleTag": siteLoopbackRuleTag, "ip": []string{"127.0.0.0/8", "::1/128"}, "port": strconv.Itoa(sites.Port), "outboundTag": "blocked"},
 		obj{"type": "field", "inboundTag": []string{siteInboundTag}, "ruleTag": siteLocalhostRuleTag, "domain": []string{"full:localhost"}, "port": strconv.Itoa(sites.Port), "outboundTag": "blocked"})
 	if len(names) != 0 {
-		rules = append(rules, obj{"type": "field", "inboundTag": []string{siteInboundTag}, "ruleTag": siteDomainProxyRuleTag, "domain": names, "outboundTag": outTag})
+		domainOutTag := outTag
+		if s.proxyDNSForSites() {
+			domainOutTag = siteDNSOutbound
+		}
+		rules = append(rules, obj{"type": "field", "inboundTag": []string{siteInboundTag}, "ruleTag": siteDomainProxyRuleTag, "domain": names, "outboundTag": domainOutTag})
 	}
 	// Routing uses AsIs: GeoIP sees a destination already supplied as an IP.
 	// Do not introduce DNS queries or alter the independent app inbounds.

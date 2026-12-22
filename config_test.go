@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -233,5 +234,147 @@ func TestServerForNewProgramRuleKeepsGlobalSelection(t *testing.T) {
 				t.Fatalf("got %q, %t; want %q", p.ID, ok, tc.want)
 			}
 		})
+	}
+}
+
+func TestSiteDNSUsesSeparateOptInAndOrdinarySelectedResolverRoute(t *testing.T) {
+	for _, raw := range []string{
+		"socks5://proxy-fixture.invalid:1080",
+		vless + "type=tcp&security=tls&sni=proxy-fixture.invalid",
+		"https://proxy-fixture.invalid:8443",
+		"trojan://synthetic@proxy-fixture.invalid:443",
+	} {
+		p, err := parseProfile(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Run(p.Kind, func(t *testing.T) {
+			prefix := "out-" + p.ID
+			appPath := `C:\Fixture\Application.exe`
+			site := SiteRules{Enabled: true, AutoBrowser: true, Domains: []string{"page.fixture.invalid"}, Categories: []string{"youtube"}, IPGroups: []string{"private"}}
+			for _, m := range []struct {
+				name                     string
+				appRule, appDNS, siteDNS bool
+			}{
+				{"legacy sites-only", false, false, false},
+				{"sites opt-in only", false, false, true},
+				{"legacy app opt-in with sites", true, true, false},
+				{"both opt-ins", true, true, true},
+				{"site opt-in must not enable app DNS", true, false, true},
+				{"app opt-in inert without EXE rules", false, true, false},
+			} {
+				t.Run(m.name, func(t *testing.T) {
+					s := State{Profiles: []Profile{p}, SelectedProfileID: p.ID, Sites: site, DNS: DNSSettings{Enabled: m.appDNS, SitesEnabled: m.siteDNS, DoHURL: "https://192.0.2.15/dns-query"}}
+					var activity map[string]activityRoute
+					if m.appRule {
+						s.Rules = []Rule{{Path: appPath, ProfileID: p.ID}}
+						activity = map[string]activityRoute{activityKey(appPath): {port: 1086, tag: "xproxy-app-1"}}
+					}
+					ports := map[string]int{p.ID: 1085}
+					x, filter, err := configsWithActivity(s, ports, activity, "")
+					if err != nil {
+						t.Fatal(err)
+					}
+					disabled := s
+					disabled.DNS = DNSSettings{}
+					_, untouchedFilter, err := configsWithActivity(disabled, ports, activity, "")
+					if err != nil || !reflect.DeepEqual(filter, untouchedFilter) {
+						t.Fatalf("DNS opt-in modified Windows filter config: %v", err)
+					}
+					routing := x["routing"].(obj)
+					if routing["domainStrategy"] != "AsIs" {
+						t.Fatal("DNS opt-in changed global route matching")
+					}
+					rules := map[string]obj{}
+					dnsCount := 0
+					for _, rule := range routing["rules"].([]obj) {
+						if tag, _ := rule["ruleTag"].(string); tag != "" {
+							rules[tag] = rule
+						}
+						if reflect.DeepEqual(rule["inboundTag"], []string{dnsQueryTag}) {
+							dnsCount++
+							if rule["outboundTag"] != prefix {
+								t.Fatal("DoH connection must reach the ordinary selected proxy, not be re-resolved by the clone")
+							}
+						}
+					}
+					appActive := m.appDNS && m.appRule
+					if appActive || m.siteDNS {
+						dns, ok := x["dns"].(obj)
+						if !ok || dnsCount != 1 || dns["tag"] != dnsQueryTag || !reflect.DeepEqual(dns["servers"], []string{s.DNS.DoHURL}) {
+							t.Fatal("expected exactly one tagged HTTPS resolver, with no system fallback server")
+						}
+					} else if x["dns"] != nil || dnsCount != 0 {
+						t.Fatal("added an implicit resolver without matching scope")
+					}
+					domainOut := prefix
+					if m.siteDNS {
+						domainOut = siteDNSOutbound
+					}
+					if rules[siteDomainProxyRuleTag]["outboundTag"] != domainOut ||
+						!reflect.DeepEqual(rules[siteDomainProxyRuleTag]["domain"], []string{"geosite:youtube", "domain:page.fixture.invalid"}) ||
+						rules[siteIPProxyRuleTag]["outboundTag"] != prefix || rules[siteDirectTag]["outboundTag"] != siteDirectTag ||
+						rules[siteLoopbackRuleTag]["outboundTag"] != "blocked" || rules[siteAutoCheckTag]["outboundTag"] != siteAutoCheckTag {
+						t.Fatal("literal GeoIP, independent direct path, domain match, or local checks changed")
+					}
+					if m.appRule {
+						target := prefix
+						if appActive {
+							target = appDNSOutbound
+						}
+						if rules["xproxy-app-1"]["outboundTag"] != target {
+							t.Fatal("site opt-in altered the existing EXE route")
+						}
+					}
+					out := map[string]obj{}
+					for _, o := range x["outbounds"].([]obj) {
+						out[o["tag"].(string)] = o
+					}
+					if out[prefix]["targetStrategy"] != nil || out[siteDirectTag]["targetStrategy"] != nil {
+						t.Fatal("ordinary or direct connection was forced to use DNS")
+					}
+					if m.siteDNS {
+						clone := out[siteDNSOutbound]
+						if clone["targetStrategy"] != "ForceIP" || !reflect.DeepEqual(clone["settings"], p.Outbound["settings"]) ||
+							!reflect.DeepEqual(clone["streamSettings"], p.Outbound["streamSettings"]) || clone["protocol"] != p.Outbound["protocol"] {
+							t.Fatal("the site DNS clone changed underlying selected server or failed to resolve before dialing")
+						}
+					} else if out[siteDNSOutbound] != nil {
+						t.Fatal("created site DNS clone with opt-in off")
+					}
+					if (out[appDNSOutbound] != nil) != appActive {
+						t.Fatal("EXE DNS did not honor its own opt-in")
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestSiteDNSFlagIsInertWithoutActiveDomainRules(t *testing.T) {
+	p, err := parseProfile("socks5://proxy-fixture.invalid:1080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sites := range []SiteRules{
+		{Enabled: false, AutoBrowser: true, Domains: []string{"page.fixture.invalid"}},
+		{Enabled: true, AutoBrowser: true, IPGroups: []string{"private"}},
+	} {
+		for _, apps := range []bool{false, true} {
+			s := State{Profiles: []Profile{p}, SelectedProfileID: p.ID, Sites: sites, DNS: DNSSettings{Enabled: apps}}
+			if apps {
+				s.Rules = []Rule{{Path: `C:\Fixture\Application.exe`, ProfileID: p.ID}}
+			}
+			ports := map[string]int{p.ID: 1085}
+			base, baseFilter, e := configs(s, ports, "")
+			if e != nil {
+				t.Fatal(e)
+			}
+			s.DNS.SitesEnabled = true
+			got, filter, e := configs(s, ports, "")
+			if e != nil || !reflect.DeepEqual(got, base) || !reflect.DeepEqual(filter, baseFilter) {
+				t.Fatalf("inactive/GeoIP-only site changed config or prior program DNS: %v", e)
+			}
+		}
 	}
 }

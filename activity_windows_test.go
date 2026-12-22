@@ -584,3 +584,22 @@ func TestStructuredXrayInvalidProgramEndpointNeverEchoesCredentials(t *testing.T
 		t.Fatalf("program emitted an unsafe destination: %+v", got)
 	}
 }
+
+func TestSelectedSiteDNSOutboundKeepsExactSiteDiagnosticRoute(t *testing.T) {
+	cfg := obj{"routing": obj{"rules": []obj{
+		{"ruleTag": siteDomainProxyRuleTag, "outboundTag": siteDNSOutbound},
+		{"ruleTag": siteDirectTag, "outboundTag": siteDirectTag},
+		{"ruleTag": "xproxy-app-1", "outboundTag": siteDNSOutbound},
+	}}}
+	w := newActivityWriterWithConfig(map[string]activityRoute{"fixture": {tag: "xproxy-app-1", label: "App.exe"}}, cfg)
+	var got []diagRoute
+	w.outboundDiagnostic = func(_ diagCode, _ diagTransport, r diagRoute, _ diagPhase) { got = append(got, r) }
+	for i, row := range [][2]string{{siteDomainProxyRuleTag, siteDNSOutbound}, {siteDirectTag, siteDirectTag},
+		{siteDomainProxyRuleTag, "out-other"}, {siteDirectTag, siteDNSOutbound}, {"xproxy-app-1", siteDNSOutbound}} {
+		writeSiteJournalRoute(w, i+1, row[0], row[1], "tcp", "synthetic.example:443")
+		writeSiteJournalFailure(w, i+1, "connection refused")
+	}
+	if want := []diagRoute{diagRouteSiteProxy, diagRouteSiteDirect, diagRouteUnknown, diagRouteUnknown, diagRouteUnknown}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("site DNS output changed route or accepted an incompatible tag: %+v", got)
+	}
+}

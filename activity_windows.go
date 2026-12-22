@@ -88,6 +88,8 @@ func (a *activityWriter) verifiedOutbound(rule string, route diagRoute, outbound
 	switch route {
 	case diagRouteProgram:
 		return outbound == appDNSOutbound || siteActivityRouteMatches(diagRouteSiteProxy, outbound)
+	case diagRouteSiteProxy:
+		return outbound == siteDNSOutbound || siteActivityRouteMatches(route, outbound)
 	case diagRouteLocal:
 		return (rule == siteAutoCheckTag && outbound == siteAutoCheckTag) ||
 			((rule == siteLoopbackRuleTag || rule == siteLocalhostRuleTag) && outbound == "blocked")
