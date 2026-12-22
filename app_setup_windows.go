@@ -481,6 +481,7 @@ type appSetupStore struct {
 	protectExecutable         func(string) error
 	verifyInstalled           func(string) (appReleaseManifest, error)
 	flushRegistration         func() error
+	ownedLauncherPaths        func(base string) (launcher, receipt string)
 }
 
 func appSetupWindowsStore() appSetupStore {
@@ -493,6 +494,7 @@ func appSetupWindowsStore() appSetupStore {
 		readBinaryProof: appSetupReadBinaryProof, commitBinaryProof: appSetupCommitBinaryProof,
 		repairInitialRegistration: appSetupRepairInitialRegistration,
 		checkExecutable:           appSetupCheckExecutable, protectExecutable: appSetupProtectExecutable, verifyInstalled: appSetupVerifyInstalledFile, flushRegistration: appSetupFlushRegistrationArea,
+		ownedLauncherPaths: appSetupOwnedLauncherPaths,
 	}
 }
 
@@ -857,11 +859,19 @@ func appSetupRun() error {
 	} else {
 		instructions = "Windows не подтвердила безопасность общего меню «Пуск»: ярлык не создавался. Запустите приложение по этому пути."
 	}
-	message("XProxy установлен.\n\n"+dest+"\n\n"+instructions, 0x40)
+	launcher := "\n\nОбычное и полное удаление: Uninstall.exe в той же папке."
+	if err := appSetupInstallLauncher(base); err != nil {
+		launcher = "\n\nНе удалось подтвердить отдельный Uninstall.exe. Обычное удаление доступно в приложении «Установленные приложения» Windows."
+		message("XProxy установлен.\n\n"+dest+"\n\n"+instructions+launcher+"\n\n"+err.Error(), 0x30)
+		return nil
+	}
+	message("XProxy установлен.\n\n"+dest+"\n\n"+instructions+launcher, 0x40)
 	return nil
 }
 
-func appSetupBeginRemoval() error {
+func appSetupBeginRemoval() error { return appSetupBeginRemovalMode(false) }
+
+func appSetupBeginRemovalMode(choose bool) (result error) {
 	base, err := appUpdateBasePath()
 	if err != nil {
 		return err
@@ -895,9 +905,36 @@ func appSetupBeginRemoval() error {
 		return err
 	}
 	if !admin() {
-		return shellOpen("runas", dest, appSetupRemoveFlag)
+		flag := appSetupRemoveFlag
+		if choose {
+			flag = appSetupChooseRemovalFlag
+		}
+		return shellOpen("runas", dest, flag)
 	}
-	if message("Удалить установленный XProxy?\n\nНастройки, профили, отдельные компоненты и переносные копии останутся. Если автозапуск включён, сначала выключите его в XProxy, иначе прежняя задача может запустить оставшуюся копию.", 0x124) != 6 {
+	full := false
+	if choose && !removing {
+		switch message("Как удалить XProxy?\n\nДа: обычное удаление, настройки и профили останутся.\nНет: полное удаление с отдельным списком и подтверждением.\nОтмена: ничего не менять.", 0x23) {
+		case 6: // IDYES, the ordinary/default path.
+		case 7: // IDNO only selects full, never confirms deletion.
+			full = true
+		default:
+			return nil
+		}
+	}
+	purgeProfiles := false
+	if full {
+		// Deleting private profiles is a distinct, default-off choice. Selecting
+		// full removal cannot itself authorize destruction of private settings.
+		switch message("Также удалить личные настройки и профили XProxy этой учётной записи?\n\nПо умолчанию они сохраняются. Настройки переносного XProxy в этой же учётной записи тоже будут удалены при выборе «Да». Ручные экспорты и данные других пользователей не удаляются.", 0x123) {
+		case 6:
+			purgeProfiles = true
+		case 7:
+			// Default NO: remove only the explicitly confirmed components.
+		default:
+			return nil
+		}
+	}
+	if !full && message("Удалить установленный XProxy?\n\nНастройки, профили, отдельные компоненты и переносные копии останутся. Если автозапуск включён, сначала выключите его в XProxy, иначе прежняя задача может запустить оставшуюся копию.", 0x124) != 6 {
 		return nil
 	}
 	close, err := appSetupIdleGuard(base)
@@ -934,15 +971,26 @@ func appSetupBeginRemoval() error {
 	if _, err := appSetupVerifyFileProof(helper, removeProof); err != nil {
 		return err
 	}
-	if !removing {
+	intentWritten := false
+	writeIntent := func() error {
+		if removing || intentWritten {
+			return nil
+		}
 		if err := appSetupWriteRemovalIntent(base, removeProof); err != nil {
 			return err
 		}
-		defer func() {
-			if !success {
-				_ = appSetupClearRemovalIntent(base)
-			}
-		}()
+		intentWritten = true
+		return nil
+	}
+	defer func() {
+		if !success && intentWritten {
+			_ = appSetupClearRemovalIntent(base)
+		}
+	}()
+	if !full {
+		if err := writeIntent(); err != nil {
+			return err
+		}
 	}
 	self, err := syscall.GetCurrentProcess()
 	if err != nil {
@@ -965,8 +1013,31 @@ func appSetupBeginRemoval() error {
 	}
 	defer syscall.CloseHandle(proceed)
 	defer syscall.CloseHandle(waitProceed)
-	cmd := exec.Command(helper, appSetupRemoveWorker, strconv.FormatUint(uint64(handle), 10), strconv.Itoa(os.Getpid()),
-		strconv.FormatUint(uint64(signalReady), 10), strconv.FormatUint(uint64(waitProceed), 10))
+	args := []string{appSetupRemoveWorker, strconv.FormatUint(uint64(handle), 10), strconv.Itoa(os.Getpid()),
+		strconv.FormatUint(uint64(signalReady), 10), strconv.FormatUint(uint64(waitProceed), 10)}
+	if full {
+		cleaned, err := appSetupRunFullUninstall(func() (appSetupFullUninstallPlan, error) {
+			return appSetupPrepareFullUninstall(purgeProfiles)
+		}, appSetupConfirmFullUninstall)
+		if err != nil || !cleaned {
+			return err
+		}
+		// The worker never performs newly authorized data/component cleanup.
+		// This token only describes work already completed by its verified
+		// installed parent after the interactive, current-account confirmation.
+		args = append(args, appSetupFullRemovalWorkerMode)
+		defer func() {
+			if result != nil {
+				result = fmt.Errorf("Подтверждённая очистка выполнена, но установленный XProxy ещё не удалён: %w", result)
+			}
+		}()
+		// Cancelling the full-removal preview leaves no pending-uninstall
+		// journal, even if the user's machine shuts down at the confirmation.
+		if err := writeIntent(); err != nil {
+			return err
+		}
+	}
+	cmd := exec.Command(helper, args...)
 	cmd.Dir = stage
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000,
 		AdditionalInheritedHandles: []syscall.Handle{handle, signalReady, waitProceed}}
@@ -1093,7 +1164,8 @@ func appSetupProveRemovalParent(h syscall.Handle, pid uint64, expected string) e
 	return nil
 }
 func appSetupFinishRemoval(args []string) error {
-	if !admin() || len(args) != 4 {
+	full := len(args) == 5 && args[4] == appSetupFullRemovalWorkerMode
+	if !admin() || (len(args) != 4 && !full) {
 		return errors.New("недопустимый запуск удаления XProxy")
 	}
 	base, err := appUpdateBasePath()
@@ -1164,7 +1236,11 @@ func appSetupFinishRemoval(args []string) error {
 	if !detached {
 		return errors.New("Не удалось подтвердить удаление XProxy")
 	}
-	message("XProxy удалён. Настройки и профили сохранены.", 0x40)
+	if full {
+		message("XProxy удалён.\n\nОбщие и неподтверждённые компоненты из показанного списка не удалялись. Общий драйвер NDIS, библиотеки Visual C++ и внешний ProxiFyre не затрагивались. Личные настройки обработаны согласно вашему выбору.", 0x40)
+	} else {
+		message("XProxy удалён. Настройки и профили сохранены.", 0x40)
+	}
 	return cleanErr
 }
 
@@ -1246,6 +1322,19 @@ func appSetupRemoveOwned(base, stage string, store appSetupStore) (bool, error) 
 			return rollback(err)
 		}
 	}
+	if store.ownedLauncherPaths != nil {
+		launcher, receipt := store.ownedLauncherPaths(base)
+		if launcher == filepath.Join(base, appSetupUninstallLauncherName) {
+			if err := moveIfExists(launcher, "owned-uninstall.exe"); err != nil {
+				return rollback(err)
+			}
+		}
+		if receipt == filepath.Join(base, appSetupUninstallLauncherProof) {
+			if err := moveIfExists(receipt, "owned-uninstall-proof.json"); err != nil {
+				return rollback(err)
+			}
+		}
+	}
 	// Leave the launchable app in the canonical location as long as
 	// Windows still points at it for removal. If Windows loses power after
 	// deleting that ARP entry, the executable itself can resume via intent.
@@ -1281,8 +1370,12 @@ func appSetupDispatch(args []string) bool {
 	switch {
 	case appSetupDistribution == "1":
 		run = appSetupRun
+	case appSetupLauncherEntry(ownExe):
+		run = func() error { return appSetupLauncherRun(args) }
 	case len(args) == 1 && args[0] == appSetupRemoveFlag:
 		run = appSetupBeginRemoval
+	case len(args) == 1 && args[0] == appSetupChooseRemovalFlag:
+		run = func() error { return appSetupBeginRemovalMode(true) }
 	case len(args) > 0 && args[0] == appSetupRemoveWorker:
 		run = func() error { return appSetupFinishRemoval(args[1:]) }
 	default:

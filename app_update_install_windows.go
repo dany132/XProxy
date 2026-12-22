@@ -639,6 +639,16 @@ func runAppUpdateInstaller(args []string) error {
 		if proofErr != nil {
 			return fmt.Errorf("XProxy обновлён, но версия в списке приложений Windows не обновилась: %w", proofErr)
 		}
+		if v != "" {
+			// This is the verified incoming executable, also on upgrades
+			// from installations predating Uninstall.exe. The distribution
+			// lock is held; refreshing a forwarding launcher never changes
+			// a running GUI/session. Portable/self-updater-only copies with
+			// no Setup registration are deliberately not provisioned.
+			if err := appSetupInstallLauncher(base); err != nil {
+				return fmt.Errorf("XProxy обновлён, но отдельный Uninstall.exe не был обновлён. Обычное удаление через Windows доступно: %w", err)
+			}
+		}
 	}
 	return finishAppUpdateRestart(dest, prior, existing, ready, exited, err, restartPrevious)
 }
