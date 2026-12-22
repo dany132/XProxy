@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -76,6 +77,7 @@ func appUpdatePreparePortableWithStorage(installedBase string, trust appUpdateTr
 	if err := storage.protectDir(cache, true); err != nil {
 		return "", err
 	}
+	appUpdateCleanPortableStages(cache, storage.protectDir)
 	stage, err := storage.makeStage(cache)
 	if err != nil {
 		return "", err
@@ -154,13 +156,46 @@ func appUpdateRemovePortableStageIn(cache, stage string, protect func(string, bo
 	if !appUpdatePortableStageTrusted(cache, stage, protect) {
 		return
 	}
-	for _, name := range []string{appUpdatePortablePartial, appUpdateInstalledName, appUpdateManifestAsset, appUpdateSignatureAsset} {
+	// The mapped payload may be the current GUI or its helper. Do not remove
+	// the signed envelope while that image cannot be deleted.
+	payload := filepath.Join(stage, appUpdateInstalledName)
+	if _, e := os.Lstat(payload); e == nil {
+		if appUpdatePathCheck(payload, false) != nil || os.Remove(payload) != nil {
+			return
+		}
+	} else if !os.IsNotExist(e) {
+		return
+	}
+	for _, name := range []string{appUpdatePortablePartial, appUpdateManifestAsset, appUpdateSignatureAsset} {
 		path := filepath.Join(stage, name)
 		if appUpdatePathCheck(path, false) == nil {
 			_ = os.Remove(path)
 		}
 	}
 	_ = os.Remove(stage)
+}
+
+func appUpdateCleanPortableStages(cache string, protect func(string, bool) error) {
+	if protect(cache, false) != nil {
+		return
+	}
+	entries, err := os.ReadDir(cache)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !appUpdateStagePattern.MatchString(e.Name()) {
+			continue
+		}
+		stage := filepath.Join(cache, e.Name())
+		if strings.EqualFold(stage, filepath.Dir(ownExe)) {
+			continue
+		}
+		info, err := e.Info()
+		if err == nil && time.Since(info.ModTime()) > time.Hour {
+			appUpdateRemovePortableStageIn(cache, stage, protect)
+		}
+	}
 }
 
 func appUpdateMakePortableStage(cache string) (string, error) {
@@ -275,7 +310,7 @@ func appUpdatePortableReadyText(stage string, legacy bool) string {
 		text += " Текущая версия и подключение не изменились."
 	}
 	return text + "\n\nФайл: " + filepath.Join(stage, appUpdateInstalledName) +
-		"\n\nЕсли XProxy ещё открыт, закройте его через «Выход». Скопируйте этот XProxy.exe в свою прежнюю папку, замените старый EXE и запустите новый. Настройки сохранятся.\n\nОткрыть папку с файлом?"
+		"\n\nПеред ручной заменой экспортируйте все настройки и сохраните файл отдельно. Затем закройте XProxy через «Выход», замените прежний EXE и запустите новый. Если прежние данные не появились, ничего не добавляйте и не запускайте очистку.\n\nОткрыть папку с файлом?"
 }
 
 func showAppUpdatePortableReady(stage string, legacy bool) {

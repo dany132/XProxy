@@ -21,16 +21,19 @@ const (
 )
 
 type appUpdateResult struct {
-	release     *appRelease
-	err         error
-	stage, mode string
-	download    bool
-	startup     bool
+	release           *appRelease
+	err               error
+	stage, mode       string
+	download          bool
+	startup           bool
+	portableAutomatic bool
+	portableProof     *appUpdatePortableProof
 }
 
 type appUpdatePrepared struct {
 	stage, mode string
 	origin      appUpdateOrigin
+	portable    *appUpdatePortablePlan
 }
 
 var appUpdateResults = make(chan appUpdateResult, 1)
@@ -39,6 +42,7 @@ var appUpdateResults = make(chan appUpdateResult, 1)
 var appUpdateCheckPending, appUpdateManual, appUpdatePromptOpen bool
 var appUpdateDownloadCancel context.CancelFunc
 var appUpdateDownloadOrigin appUpdateOrigin
+var appUpdateDownloadPortablePlan *appUpdatePortablePlan
 var appUpdateDownloadBytes, appUpdateDownloadTotal int64
 var appUpdateDownloadVerifying, appUpdateDownloadCancelRequested bool
 var appUpdateStopping *appUpdatePrepared
@@ -107,12 +111,14 @@ func showAppUpdateDownloadProgress(kind, bytes uintptr) {
 	}
 }
 
-func startAppUpdateCheck(manual bool) {
+func startAppUpdateCheck(manual bool) { startAppUpdateCheckMode(manual, !manual) }
+
+func startAppUpdateCheckMode(manual, startup bool) {
 	trust, err := configuredAppUpdate()
 	if err != nil {
 		if manual {
 			message(err.Error()+".", 0x40)
-		} else {
+		} else if startup {
 			pendingStartupUpdateNotice.recordApp("")
 			finishStartupUpdateNotice(false)
 		}
@@ -133,7 +139,13 @@ func startAppUpdateCheck(manual bool) {
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 		r, err := checkAppRelease(ctx, appUpdateClient(), trust, appVersion)
-		postAppUpdate(w, appUpdateResult{release: r, err: err, startup: !manual})
+		var proof *appUpdatePortableProof
+		if err == nil && r != nil {
+			if base, e := appUpdateBasePath(); e == nil && appUpdateModeForExecutable(ownExe, base) == appUpdatePortableMode {
+				proof, _ = appUpdatePortableReadCurrentProof(ctx, trust)
+			}
+		}
+		postAppUpdate(w, appUpdateResult{release: r, err: err, startup: startup, portableProof: proof})
 	}()
 }
 
@@ -174,6 +186,7 @@ func showAppUpdateResult(h, kind, value uintptr) {
 	manual := appUpdateManual
 	appUpdateManual = false
 	appUpdateAvailable = r.release
+	appUpdatePortableCurrentProof = r.portableProof
 	if r.startup {
 		version := ""
 		if r.err == nil && r.release != nil {
@@ -209,8 +222,14 @@ func showAppUpdateResult(h, kind, value uintptr) {
 	}
 	mode := appUpdateModeForExecutable(ownExe, base)
 	var origin appUpdateOrigin
+	var portable *appUpdatePortablePlan
+	if mode == appUpdatePortableMode {
+		if candidate, e := captureAppUpdatePortablePlan(); e == nil {
+			portable = &candidate
+		}
+	}
 	msg := "Скачать подписанную переносную версию XProxy " + version + "? После загрузки XProxy покажет проверенный файл. Соединение и текущая версия не изменятся. Чтобы обновиться, замените EXE в своей папке вручную."
-	if mode == appUpdateReplaceMode {
+	if mode == appUpdateReplaceMode || portable != nil {
 		origin, err = captureAppUpdateOrigin(version)
 		if err != nil {
 			message("Обновление не запущено: "+err.Error()+".", 0x30)
@@ -223,21 +242,34 @@ func showAppUpdateResult(h, kind, value uintptr) {
 			msg += "После перезапуска прокси останется отключённым."
 		}
 	}
+	if portable != nil {
+		msg = "Установить подписанную версию XProxy " + version + " в прежнюю папку? После проверки приложение сохранит резервную копию настроек, перезапустится из защищённого пакета и попробует восстановить прежнее подключение."
+	} else if mode == appUpdatePortableMode {
+		msg = "Безопасная автоматическая замена недоступна для этой папки или учётной записи Windows. Скачать подписанный переносной XProxy " + version + " для ручной замены? Перед заменой экспортируйте все настройки. Текущее соединение не изменится."
+	}
 	appUpdatePromptOpen = true
 	approved := message(msg, 0x124) == 6
 	appUpdatePromptOpen = false
 	if !approved || exitRequested {
 		return
 	}
-	if mode == appUpdateReplaceMode {
+	if mode == appUpdateReplaceMode || portable != nil {
 		current, err := captureAppUpdateOrigin(version)
 		if err != nil || !appUpdateSameOrigin(origin, current) {
 			message("Сеанс изменился до старта загрузки. Повторите обновление вручную.", 0x30)
 			return
 		}
 	}
+	if portable != nil {
+		current, e := captureAppUpdatePortablePlan()
+		if e != nil || !appUpdatePortablePlanEqual(*portable, current) {
+			message("Исходный EXE перемещён или изменился. Обновление отменено.", 0x30)
+			return
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	appUpdateDownloadCancel = cancel
+	appUpdateDownloadPortablePlan = portable
 	appUpdateDownloadTotal, appUpdateDownloadBytes = r.release.Size, 0
 	appUpdateDownloadVerifying = false
 	appUpdateDownloadOrigin = origin
@@ -273,10 +305,10 @@ func chooseAppUpdateNextStep(result appUpdateResult, origin, current appUpdateOr
 		!appIsNewer(result.release.Version, appVersion) {
 		return appUpdateAbort
 	}
-	if result.mode == appUpdatePortableMode {
+	if result.mode == appUpdatePortableMode && !result.portableAutomatic {
 		return appUpdateDeliverPortable
 	}
-	if result.mode != appUpdateReplaceMode || snapshotErr != nil || !appUpdateSameOrigin(origin, current) {
+	if (result.mode != appUpdateReplaceMode && !(result.mode == appUpdatePortableMode && result.portableAutomatic)) || snapshotErr != nil || !appUpdateSameOrigin(origin, current) {
 		return appUpdateAbort
 	}
 	if origin.run != nil {
@@ -296,10 +328,13 @@ func applyDownloadedAppUpdate(h uintptr, r appUpdateResult) {
 		appUpdateDownloadCancel = nil
 	}
 	origin := appUpdateDownloadOrigin
+	portable := appUpdateDownloadPortablePlan
+	appUpdateDownloadPortablePlan = nil
+	r.portableAutomatic = portable != nil
 	appUpdateDownloadOrigin = appUpdateOrigin{}
 	appUpdateDownloadBytes, appUpdateDownloadTotal = 0, 0
 	appUpdateDownloadVerifying, appUpdateDownloadCancelRequested = false, false
-	p := appUpdatePrepared{stage: r.stage, mode: r.mode, origin: origin}
+	p := appUpdatePrepared{stage: r.stage, mode: r.mode, origin: origin, portable: portable}
 	if exitRequested {
 		p.clean()
 		exitApp()
@@ -317,10 +352,31 @@ func applyDownloadedAppUpdate(h uintptr, r appUpdateResult) {
 	}
 	var current appUpdateOrigin
 	var err error
-	if r.mode != appUpdatePortableMode && r.release != nil && r.stage != "" {
+	if (r.mode != appUpdatePortableMode || r.portableAutomatic) && r.release != nil && r.stage != "" {
 		current, err = captureAppUpdateOrigin(r.release.Version)
+		if err == nil && portable != nil {
+			plan, e := captureAppUpdatePortablePlan()
+			if e != nil || !appUpdatePortablePlanEqual(*portable, plan) {
+				err = errAppUpdateSessionChanged
+			}
+		}
 	}
-	switch chooseAppUpdateNextStep(r, origin, current, err, exitRequested) {
+	step := chooseAppUpdateNextStep(r, origin, current, err, exitRequested)
+	if step != appUpdateAbort {
+		if e := snapshotSettingsBeforeUpdate(r.release.Version); e != nil {
+			p.clean()
+			message("Обновление отменено: не удалось сохранить проверенную резервную копию настроек. "+e.Error(), 0x30)
+			return
+		}
+		if step != appUpdateDeliverPortable {
+			if e := validateAppUpdateProfileIntegrity(origin.integrity); e != nil {
+				p.clean()
+				message("Обновление отменено: настройки изменились. "+e.Error(), 0x30)
+				return
+			}
+		}
+	}
+	switch step {
 	case appUpdateDeliverPortable:
 		log("Переносной XProxy " + r.release.Version + " скачан и проверен. Текущая версия не менялась.")
 		showAppUpdatePortableReady(p.stage, false)
@@ -356,7 +412,7 @@ func appUpdateStopped(h uintptr, r taskResult) bool {
 		return false
 	}
 	appUpdateStopping = nil
-	if exitRequested || r.err != nil || !r.stopped || active != nil || hasJournal() || browserProxyShuttingDown.Load() {
+	if exitRequested || r.err != nil || !r.stopped || active != nil || hasJournal() || anyFilterComponentUpdatePending() || browserProxyShuttingDown.Load() {
 		p.clean()
 		status()
 		if r.err != nil {
@@ -376,14 +432,22 @@ func appUpdateStopped(h uintptr, r taskResult) bool {
 }
 
 func applyPreparedAppUpdate(h uintptr, p appUpdatePrepared) {
-	if active != nil || hasJournal() || locked || exitRequested || browserProxyShuttingDown.Load() {
+	if active != nil || hasJournal() || anyFilterComponentUpdatePending() || locked || exitRequested || browserProxyShuttingDown.Load() {
 		p.clean()
 		if exitRequested {
 			exitApp()
 		}
 		return
 	}
-	if err := startAppUpdateInstaller(p.stage, p.mode, p.origin.resume); err != nil {
+	var err error
+	if err = validateAppUpdateProfileIntegrity(p.origin.integrity); err == nil {
+		if p.portable != nil {
+			err = startAppUpdatePortableInstaller(p.stage, p.origin, *p.portable)
+		} else {
+			err = startAppUpdateInstaller(p.stage, p.mode, p.origin.resume, p.origin.integrity)
+		}
+	}
+	if err != nil {
 		p.clean()
 		log("Обновление XProxy не установлено.")
 		status()

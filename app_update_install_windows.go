@@ -328,7 +328,32 @@ func receiveAppUpdatePayload(ctx context.Context, f *os.File, trust appUpdateTru
 	return err
 }
 
-func startAppUpdateInstaller(stage, mode string, resume appUpdateResume) error {
+// A signed executable is held with deny-write/delete sharing across the
+// elevated CreateProcess call. Directory handles prevent the validated path
+// from being swapped through a permissive redirected parent.
+func appUpdateGuardManifestExecutable(path string, m appReleaseManifest) (func(), error) {
+	closeChain, e := profileOpenDirectoryChain(filepath.Dir(path))
+	if e != nil {
+		return nil, e
+	}
+	f, e := appUpdatePortableOpenOriginal(path, false)
+	if e != nil {
+		closeChain()
+		return nil, e
+	}
+	closeAll := func() { f.Close(); closeChain() }
+	if !appUpdatePortableCanonicalDOS(syscall.Handle(f.Fd()), path) {
+		closeAll()
+		return nil, errors.New("защищённый путь изменился")
+	}
+	if e = validateAppUpdateFile(f, m); e != nil {
+		closeAll()
+		return nil, e
+	}
+	return closeAll, nil
+}
+
+func startAppUpdateInstaller(stage, mode string, resume appUpdateResume, integrities ...appUpdateProfileIntegrity) error {
 	if mode != appUpdateReplaceMode {
 		return errors.New("переносное обновление нельзя запускать как установщик")
 	}
@@ -342,6 +367,47 @@ func startAppUpdateInstaller(stage, mode string, resume appUpdateResume) error {
 	}
 	defer syscall.CloseHandle(inherit)
 	path := filepath.Join(stage, appUpdateStagedName)
+	base, e := appUpdateBasePath()
+	if e != nil {
+		return e
+	}
+	closeChain, e := profileOpenDirectoryChain(stage)
+	if e != nil {
+		return e
+	}
+	defer closeChain()
+	if !strings.EqualFold(filepath.Dir(stage), base) || !appUpdateStagePattern.MatchString(filepath.Base(stage)) || appUpdateProtectedDir(base, false) != nil {
+		return errors.New("не подтверждена защищённая папка обновления")
+	}
+	trust, e := configuredAppUpdate()
+	if e != nil {
+		return e
+	}
+	b, e := appUpdateReadLocal(filepath.Join(stage, appUpdateManifestAsset), appUpdateMaxManifest)
+	if e != nil {
+		return e
+	}
+	s, e := appUpdateReadLocal(filepath.Join(stage, appUpdateSignatureAsset), 256)
+	if e != nil {
+		return e
+	}
+	m, e := verifyAppRelease(trust, b, s)
+	if e != nil || !appIsNewer(m.Version, appVersion) {
+		return errors.New("не подтверждён подписанный файл обновления")
+	}
+	releasePayload, e := appUpdateGuardManifestExecutable(path, m)
+	if e != nil {
+		return e
+	}
+	defer releasePayload()
+	if len(integrities) != 1 {
+		return errors.New("не подтверждены профиль и настройки перед обновлением")
+	}
+	integrityPipe, err := appUpdateProfileIntegrityPipe(integrities[0])
+	if err != nil {
+		return err
+	}
+	defer syscall.CloseHandle(integrityPipe)
 	pipe, err := appUpdateResumePipe(resume)
 	if err != nil {
 		return err
@@ -352,6 +418,7 @@ func startAppUpdateInstaller(stage, mode string, resume appUpdateResume) error {
 	args, handles := appendAppUpdateResumeHandle(
 		[]string{appUpdateMode, strconv.FormatUint(uint64(inherit), 10), appVersion, mode, strconv.Itoa(os.Getpid())},
 		[]syscall.Handle{inherit}, pipe)
+	args, handles = appendAppUpdateIntegrityHandle(args, handles, integrityPipe)
 	cmd := exec.Command(path, args...)
 	cmd.Dir = stage
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000, AdditionalInheritedHandles: handles}
@@ -466,15 +533,15 @@ func appUpdateReplace(dest, next, prior string, existing bool) error {
 	return nil
 }
 
-func appUpdateRestart(dest string, resume appUpdateResume) (ready, exited bool, err error) {
-	return appUpdateRestartWithResumeCmd(dest, 45*time.Second, exec.Command, resume)
+func appUpdateRestart(dest string, resume appUpdateResume, integrities ...appUpdateProfileIntegrity) (ready, exited bool, err error) {
+	return appUpdateRestartWithResumeCmd(dest, 45*time.Second, exec.Command, resume, integrities...)
 }
 
 func appUpdateRestartWithCmd(dest string, timeout time.Duration, factory func(string, ...string) *exec.Cmd) (ready, exited bool, err error) {
 	return appUpdateRestartWithResumeCmd(dest, timeout, factory, appUpdateResume{})
 }
 
-func appUpdateRestartWithResumeCmd(dest string, timeout time.Duration, factory func(string, ...string) *exec.Cmd, resume appUpdateResume) (ready, exited bool, err error) {
+func appUpdateRestartWithResumeCmd(dest string, timeout time.Duration, factory func(string, ...string) *exec.Cmd, resume appUpdateResume, integrities ...appUpdateProfileIntegrity) (ready, exited bool, err error) {
 	e, _, eerr := kernel.NewProc("CreateEventW").Call(0, 1, 0, 0)
 	if e == 0 {
 		return false, true, eerr
@@ -493,17 +560,32 @@ func appUpdateRestartWithResumeCmd(dest string, timeout time.Duration, factory f
 		defer syscall.CloseHandle(pipe)
 	}
 	args, handles := appendAppUpdateResumeHandle([]string{appUpdateReadyMode, strconv.FormatUint(uint64(h), 10)}, []syscall.Handle{h}, pipe)
+	if len(integrities) > 1 {
+		return false, true, errors.New("недопустимый контекст обновления")
+	}
+	if len(integrities) == 1 {
+		integrityPipe, e := appUpdateProfileIntegrityPipe(integrities[0])
+		if e != nil {
+			return false, true, e
+		}
+		defer syscall.CloseHandle(integrityPipe)
+		args, handles = appendAppUpdateIntegrityHandle(args, handles, integrityPipe)
+	}
 	cmd := factory(dest, args...)
 	cmd.Dir = filepath.Dir(dest)
 	cmd.SysProcAttr = &syscall.SysProcAttr{AdditionalInheritedHandles: handles}
 	if err := cmd.Start(); err != nil {
 		return false, true, err
 	}
+	return appUpdateWaitReady(cmd, syscall.Handle(e), timeout)
+}
+
+func appUpdateWaitReady(cmd *exec.Cmd, event syscall.Handle, timeout time.Duration) (ready, exited bool, err error) {
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	expires := time.Now().Add(timeout)
 	for time.Now().Before(expires) {
-		state, err := syscall.WaitForSingleObject(syscall.Handle(e), 250)
+		state, err := syscall.WaitForSingleObject(event, 250)
 		if err != nil {
 			return false, false, err
 		}
@@ -519,7 +601,28 @@ func appUpdateRestartWithResumeCmd(dest string, timeout time.Duration, factory f
 	return false, false, errors.New("новый процесс не подтвердил готовность; предыдущая копия сохранена")
 }
 
+const appUpdateIntegrityMarker = "--profile-integrity"
+
+var appUpdateRestartIntegrity appUpdateProfileIntegrity
+var appUpdateRestartProtocolError error
+
+func appendAppUpdateIntegrityHandle(args []string, handles []syscall.Handle, h syscall.Handle) ([]string, []syscall.Handle) {
+	return append(args, appUpdateIntegrityMarker, strconv.FormatUint(uint64(h), 10)), append(handles, h)
+}
+
 func runAppUpdateInstaller(args []string) error {
+	if len(args) >= 3 && args[2] == appUpdatePortableAutoMode {
+		return runAppUpdatePortableInstaller(args)
+	}
+	marked := len(args) > 5
+	var integrityRaw string
+	if marked {
+		if (len(args) != 6 && len(args) != 7) || args[len(args)-2] != appUpdateIntegrityMarker {
+			return errors.New("недопустимый контекст профиля обновления")
+		}
+		integrityRaw = args[len(args)-1]
+		args = args[:len(args)-2]
+	}
 	// preview.13–15 do not have a reconnect intent; continue to accept
 	// their original four arguments without adding any reconnect behavior.
 	if !admin() || (len(args) != 4 && len(args) != 5) {
@@ -538,6 +641,11 @@ func runAppUpdateInstaller(args []string) error {
 	if err != nil {
 		return err
 	}
+	closeBase, e := profileOpenDirectoryChain(base)
+	if e != nil {
+		return e
+	}
+	defer closeBase()
 	if err := appUpdateProtectedDir(base, false); err != nil {
 		return err
 	}
@@ -548,6 +656,11 @@ func runAppUpdateInstaller(args []string) error {
 		return errors.New("Сначала завершите прерванное удаление XProxy")
 	}
 	stage := filepath.Dir(ownExe)
+	closeStage, e := profileOpenDirectoryChain(stage)
+	if e != nil {
+		return e
+	}
+	defer closeStage()
 	if !strings.EqualFold(filepath.Dir(stage), base) || !appUpdateStagePattern.MatchString(filepath.Base(stage)) ||
 		!strings.EqualFold(filepath.Base(ownExe), appUpdateStagedName) || appUpdatePathCheck(stage, true) != nil {
 		return errors.New("процедура обновления запущена вне защищённой папки")
@@ -577,6 +690,11 @@ func runAppUpdateInstaller(args []string) error {
 	if err != nil {
 		return err
 	}
+	releasePayload, e := appUpdateGuardManifestExecutable(ownExe, m)
+	if e != nil {
+		return e
+	}
+	defer releasePayload()
 	if m.Version != appVersion {
 		return errors.New("номер версии пакета не соответствует приложению")
 	}
@@ -593,6 +711,31 @@ func runAppUpdateInstaller(args []string) error {
 		showAppUpdatePortableReady(delivery, true)
 		return nil
 	}
+	// The old protocol did not transport a profile digest. A new helper
+	// still captures and checks the baseline before touching the binary.
+	releaseIdentity, err := initializeProfileIdentity()
+	if err != nil {
+		return err
+	}
+	defer releaseIdentity()
+	var integrity appUpdateProfileIntegrity
+	if marked {
+		excludes := []syscall.Handle{h}
+		if len(args) == 5 {
+			if rh, e := parseAppUpdateHandle(args[4]); e == nil {
+				excludes = append(excludes, rh)
+			}
+		}
+		integrity, err = consumeAppUpdateProfileIntegrity(integrityRaw, excludes...)
+	} else {
+		integrity, err = captureAppUpdateProfileIntegrity()
+	}
+	if err != nil {
+		return err
+	}
+	if err = validateAppUpdateProfileIntegrity(integrity); err != nil {
+		return err
+	}
 	next := filepath.Join(stage, "next.exe")
 	defer os.Remove(next)
 	if err := makeAppUpdateReplacement(ownExe, next, m); err != nil {
@@ -601,6 +744,12 @@ func runAppUpdateInstaller(args []string) error {
 	done, err := syscall.WaitForSingleObject(h, 30_000)
 	if err != nil || done != 0 {
 		return errors.New("предыдущий XProxy не завершился; обновление отменено")
+	}
+	if err = validateAppUpdateProfileIntegrity(integrity); err != nil {
+		return err
+	}
+	if hasJournal() || anyFilterComponentUpdatePending() {
+		return errors.New("не завершено восстановление прежнего соединения")
 	}
 	dest, prior := filepath.Join(base, appUpdateInstalledName), filepath.Join(base, appUpdatePreviousName)
 	const existing = true
@@ -630,7 +779,12 @@ func runAppUpdateInstaller(args []string) error {
 	if len(args) == 5 {
 		resume = consumeAppUpdateResume(args[4], h)
 	}
-	ready, exited, err := appUpdateRestart(dest, resume)
+	releaseDest, e := appUpdateGuardManifestExecutable(dest, m)
+	if e != nil {
+		return finishAppUpdateRestart(dest, prior, existing, false, true, e, restartPrevious)
+	}
+	ready, exited, err := appUpdateRestart(dest, resume, integrity)
+	releaseDest()
 	if ready {
 		v, proofErr := appSetupOwnership(base)
 		if proofErr == nil && v != "" {
@@ -674,16 +828,54 @@ func finishAppUpdateRestart(dest, prior string, existing, ready, exited bool, er
 }
 
 func appUpdateRestartHandle(args []string) (h syscall.Handle, resume appUpdateResume, intended bool) {
-	if (len(args) != 2 && len(args) != 3) || args[0] != appUpdateReadyMode || !admin() {
+	if len(args) > 0 && args[0] == appUpdatePortableRestartMode {
+		return appUpdatePortableRestartHandle(args)
+	}
+	if len(args) == 0 || args[0] != appUpdateReadyMode {
+		return 0, resume, false
+	}
+	marked := len(args) > 3
+	var raw string
+	if marked {
+		if (len(args) != 4 && len(args) != 5) || args[len(args)-2] != appUpdateIntegrityMarker {
+			appUpdateRestartProtocolError = errors.New("неверный контекст перезапуска профиля")
+			return 0, resume, false
+		}
+		raw = args[len(args)-1]
+		args = args[:len(args)-2]
+	}
+	fail := func() {
+		if marked {
+			appUpdateRestartProtocolError = errors.New("не удалось подтвердить перезапуск с прежним профилем")
+		}
+	}
+	if (len(args) != 2 && len(args) != 3) || !admin() {
+		fail()
 		return 0, resume, false
 	}
 	base, err := appUpdateBasePath()
 	if err != nil || !strings.EqualFold(filepath.Join(base, appUpdateInstalledName), ownExe) || appUpdateProtectedDir(base, false) != nil {
+		fail()
 		return 0, resume, false
 	}
 	h, err = parseAppUpdateHandle(args[1])
 	if err != nil {
+		fail()
 		return 0, resume, false
+	}
+	if marked {
+		excludes := []syscall.Handle{h}
+		if len(args) == 3 {
+			if rh, e := parseAppUpdateHandle(args[2]); e == nil {
+				excludes = append(excludes, rh)
+			}
+		}
+		appUpdateRestartIntegrity, err = consumeAppUpdateProfileIntegrity(raw, excludes...)
+		if err != nil {
+			syscall.CloseHandle(h)
+			fail()
+			return 0, resume, false
+		}
 	}
 	if len(args) == 3 {
 		return h, consumeAppUpdateResume(args[2], h), true
@@ -691,7 +883,8 @@ func appUpdateRestartHandle(args []string) (h syscall.Handle, resume appUpdateRe
 	return h, resume, false
 }
 
-func signalAppUpdateReady(h syscall.Handle) {
-	kernel.NewProc("SetEvent").Call(uintptr(h))
+func signalAppUpdateReady(h syscall.Handle) bool {
+	ok, _, _ := kernel.NewProc("SetEvent").Call(uintptr(h))
 	syscall.CloseHandle(h)
+	return ok != 0
 }
