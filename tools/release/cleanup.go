@@ -28,7 +28,7 @@ var cleanupStageSource string
 var cleanupWrapperSource string
 
 const (
-	cleanupVersion       = "0.7.26"
+	cleanupVersion       = "0.7.27"
 	cleanupRole          = "xproxy-legacy-cleanup"
 	cleanupExe           = "XProxyCleanup.exe"
 	cleanupAuth          = "xproxy-cleanup-authorization-windows-amd64.json"

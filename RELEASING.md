@@ -190,7 +190,7 @@ go run ./tools/release publish -source $source -dist $dist -commit $commit -note
 Проверьте черновик вручную. Опубликованные файлы не заменяются; для другой
 сборки нужен новый тег.
 
-## Один BAT для ручной очистки 0.7.26
+## Один BAT для ручной очистки 0.7.27
 
 BAT выпускается отдельно от обычной сборки и не используется автообновлением.
 Сначала соберите обычные пять файлов. Затем из той же проверенной папки исходников:
@@ -199,12 +199,12 @@ BAT выпускается отдельно от обычной сборки и 
 go run ./tools/release cleanup-package -source $source -dist $dist -commit $commit -notes $notes -key $key -out $cleanupOutput
 ~~~
 
-Создаётся один `XProxy-Cleanup-0.7.26-x64.bat` в отдельной новой папке. В него встроены защищённый сценарий подготовки, точный подписанный portable EXE и подписанное разрешение на роль очистки. В конце файла находится отделённая подпись Ed25519; инструмент выпуска проверяет её, а также печатает SHA-256 всего BAT. Не удаляйте строки и не меняйте кодировку файла. Перед очисткой BAT проверяет встроенные файлы и разрешение. Windows не выполняет Authenticode-проверку самого BAT при запуске.
+Создаётся один `XProxy-Cleanup-0.7.27-x64.bat` в отдельной новой папке. В него встроены защищённый сценарий подготовки, точный подписанный portable EXE и подписанное разрешение на роль очистки. В конце файла находится отделённая подпись Ed25519; инструмент выпуска проверяет её, а также печатает SHA-256 всего BAT. Не удаляйте строки и не меняйте кодировку файла. Перед очисткой BAT проверяет встроенные файлы и разрешение. Windows не выполняет Authenticode-проверку самого BAT при запуске.
 
 Для этого выпуска передайте один и тот же BAT при предварительной проверке и публикации:
 
 ~~~powershell
-$bat = Join-Path $cleanupOutput 'XProxy-Cleanup-0.7.26-x64.bat'
+$bat = Join-Path $cleanupOutput 'XProxy-Cleanup-0.7.27-x64.bat'
 go run ./tools/release publish -source $source -dist $dist -commit $commit -notes $notes -cleanup-package $bat -check
 go run ./tools/release publish -source $source -dist $dist -commit $commit -notes $notes -cleanup-package $bat
 ~~~
