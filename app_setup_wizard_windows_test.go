@@ -5,74 +5,58 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
+	"unsafe"
 )
 
 func TestAppSetupWizardSingleExplicitCommit(t *testing.T) {
 	n := appSetupWizardNavigation{}
-	for _, id := range []int{appSetupWizardCommit, appSetupWizardBack, appSetupWizardFolder, appSetupWizardFinish} {
+	for _, id := range []int{0, appSetupWizardShortcut, appSetupWizardFinish} {
 		if got := n.command(id); got != appSetupWizardNone {
-			t.Fatalf("command %d escaped welcome page: %v", id, got)
+			t.Fatalf("command %d committed without Install: %v", id, got)
 		}
 	}
-	for i := 0; i < 2; i++ {
-		if got := n.command(appSetupWizardNext); got != appSetupWizardRender {
-			t.Fatalf("Next did not advance: %v", got)
-		}
+	if n.page != appSetupWizardWelcome || n.command(appSetupWizardCommit) != appSetupWizardRun || n.page != appSetupWizardInstalling {
+		t.Fatal("Install did not start exactly one transaction")
 	}
-	if n.page != appSetupWizardReview || n.command(appSetupWizardNext) != appSetupWizardNone {
-		t.Fatal("duplicate Next authorized installation")
-	}
-	if n.command(appSetupWizardBack) != appSetupWizardRender || n.page != appSetupWizardLocation {
-		t.Fatal("Back did not return to selected options")
-	}
-	if n.command(appSetupWizardCommit) != appSetupWizardNone || n.command(appSetupWizardNext) != appSetupWizardRender {
-		t.Fatal("commit escaped the Review boundary")
-	}
-	if n.command(appSetupWizardCommit) != appSetupWizardRun || n.page != appSetupWizardInstalling {
-		t.Fatal("explicit Review commit did not start")
-	}
-	for _, id := range []int{appSetupWizardCommit, appSetupWizardNext, appSetupWizardBack, appSetupWizardCancel, appSetupWizardFolder, appSetupWizardFinish} {
+	for _, id := range []int{appSetupWizardCommit, appSetupWizardCancel, appSetupWizardShortcut, appSetupWizardFinish} {
 		if got := n.command(id); got != appSetupWizardNone {
 			t.Fatalf("command %d escaped the transaction gate: %v", id, got)
 		}
 	}
 	n.complete(nil)
 	if n.page != appSetupWizardDone || n.command(appSetupWizardCommit) != appSetupWizardNone ||
-		n.command(appSetupWizardFolder) != appSetupWizardShowFolder || n.command(appSetupWizardFinish) != appSetupWizardClose {
+		n.command(appSetupWizardFinish) != appSetupWizardClose {
 		t.Fatal("inconsistent successful finish state")
 	}
 }
 
 func TestAppSetupWizardCancellationAndErrorHaveNoCommit(t *testing.T) {
-	for _, p := range []appSetupWizardPage{appSetupWizardWelcome, appSetupWizardLocation, appSetupWizardReview} {
-		n := appSetupWizardNavigation{page: p}
-		if n.command(appSetupWizardCancel) != appSetupWizardClose || n.page != p {
-			t.Fatalf("cannot cancel page %v without changing state", p)
-		}
-		n.complete(errors.New("late callback"))
-		if n.page != p {
-			t.Fatalf("unexpected completion escaped a non-active page: %v", p)
-		}
+	n := appSetupWizardNavigation{}
+	if n.command(appSetupWizardCancel) != appSetupWizardClose || n.page != appSetupWizardWelcome {
+		t.Fatal("Cancel must close without installing")
 	}
-	n := appSetupWizardNavigation{page: appSetupWizardInstalling}
+	n.complete(errors.New("late callback"))
+	if n.page != appSetupWizardWelcome {
+		t.Fatal("unexpected completion escaped a non-active page")
+	}
+	n = appSetupWizardNavigation{page: appSetupWizardInstalling}
 	n.complete(errors.New("fixture backend error"))
-	if n.page != appSetupWizardFailed || n.command(appSetupWizardFolder) != appSetupWizardNone ||
-		n.command(appSetupWizardCommit) != appSetupWizardNone || n.command(appSetupWizardFinish) != appSetupWizardClose {
-		t.Fatal("error page allows retry, uninstall, or folder side effects")
+	if n.page != appSetupWizardFailed || n.command(appSetupWizardCommit) != appSetupWizardNone ||
+		n.command(appSetupWizardFinish) != appSetupWizardClose {
+		t.Fatal("error page allows retry or unexpected side effects")
 	}
 }
 
 func TestAppSetupWizardScaleAlwaysFitsWorkArea(t *testing.T) {
 	for _, f := range []struct{ width, height, dpi, want int }{
-		{648, 446, 96, 1000},
-		{1024, 768, 144, 1500},
-		{1460, 900, 192, 2000},
-		{1024, 768, 192, 1580},
-		{720, 459, 192, 1029},
-		{560, 390, 144, 864},
+		{544, 319, 96, 1000}, {1024, 768, 144, 1500}, {1460, 900, 192, 2000},
+		{1024, 768, 192, 1882}, {720, 459, 192, 1323}, {560, 390, 144, 1029},
 	} {
 		got := appSetupWizardFit(f.width, f.height, f.dpi)
 		if got != f.want || appSetupWizardClientW*got/1000 > f.width || appSetupWizardClientH*got/1000 > f.height {
@@ -96,39 +80,36 @@ func TestAppSetupWizardShowsActualStagesNotPercent(t *testing.T) {
 	}
 }
 
-func TestAppSetupWizardShellDPIAndSystemColors(t *testing.T) {
+func TestAppSetupWizardShellDPIAndModernPalette(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	for _, tc := range []struct{ width, height, dpi int }{
-		{648, 446, 96}, {1024, 768, 144}, {1340, 900, 192}, {560, 390, 192},
+		{544, 319, 96}, {1024, 768, 144}, {1140, 700, 192}, {482, 320, 192},
 	} {
 		t.Run(fmt.Sprintf("%dx%d-dpi%d", tc.width, tc.height, tc.dpi), func(t *testing.T) {
 			client := windowRect{right: int32(tc.width), bottom: int32(tc.height)}
-			g := appSetupWizardClientGeometry(tc.width, tc.height, tc.dpi)
-			rail, footer := g.x(appSetupWizardBrandW), g.y(appSetupWizardFooterY)
-			if rail <= 0 || rail >= tc.width/2 || footer <= tc.height/2 || footer >= tc.height-16 ||
+			g, c := appSetupWizardClientGeometry(tc.width, tc.height, tc.dpi), appSetupWizardColors()
+			footer := g.y(appSetupWizardFooterY)
+			if footer <= tc.height/2 || footer >= tc.height-16 ||
 				g.x(appSetupWizardClientW) > tc.width || g.y(appSetupWizardClientH) > tc.height {
 				t.Fatalf("composition outside client: %+v", g)
 			}
 			s := makeTestSurface(t, tc.width, tc.height)
 			defer s.close()
 			drawAppSetupWizardShell(s.dc, client, tc.dpi)
-			pixel := func(x, y int) uintptr {
-				c, _, _ := gdi.NewProc("GetPixel").Call(s.dc, uintptr(x), uintptr(y))
-				return c
-			}
-			tests := []struct {
+			for _, check := range []struct {
 				x, y int
 				want uintptr
 			}{
-				{rail + 12, g.y(92), call("GetSysColor", 5)},
-				{rail + 12, footer + 12, call("GetSysColor", 15)},
-				{rail + 12, footer, call("GetSysColor", 16)},
-				{g.x(100), g.y(155), 0xFFFFFF},
-				{g.x(25), g.y(214), 38 | 48<<8 | 132<<16},
-			}
-			for _, check := range tests {
-				if got := pixel(check.x, check.y); got != check.want {
+				{g.x(30), g.y(140), c.page},
+				{g.x(54), g.y(52), c.accent},
+				{g.x(54), g.y(35), c.badge},
+				{g.x(282), g.y(155), c.page},
+				{g.x(220), footer, c.line},
+				{g.x(220), footer + 12, c.footer},
+			} {
+				got, _, _ := gdi.NewProc("GetPixel").Call(s.dc, uintptr(check.x), uintptr(check.y))
+				if got != check.want {
 					t.Errorf("pixel (%d,%d) = %x, want %x", check.x, check.y, got, check.want)
 				}
 			}
@@ -136,61 +117,215 @@ func TestAppSetupWizardShellDPIAndSystemColors(t *testing.T) {
 	}
 }
 
-func TestAppSetupWizardNativePagesAndSafeFooter(t *testing.T) {
+func TestAppSetupWizardNativeSingleScreenAndDesktopOptOut(t *testing.T) {
+	for _, checked := range []bool{true, false} {
+		t.Run(fmt.Sprintf("desktop-%t", checked), func(t *testing.T) {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			info := appSetupWizardInfo{Version: "0.7.32", Destination: t.TempDir(), StartMenuAvailable: true}
+			options := make(chan appSetupWizardOptions, 2)
+			permitFinish := make(chan struct{})
+			w, err := newAppSetupWizard(info, func(o appSetupWizardOptions, stage func(appSetupWizardStage)) (appSetupWizardResult, error) {
+				options <- o
+				<-permitFinish
+				stage(appSetupStageFiles)
+				return appSetupWizardResult{DesktopShortcut: o.DesktopShortcut, StartMenuShortcut: o.StartMenuShortcut}, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.dispose()
+			released := false
+			defer func() {
+				if !released {
+					close(permitFinish)
+					// Drain only the fixture transaction, not any live installation.
+					if w.nav.page == appSetupWizardInstalling {
+						<-w.completion
+					}
+				}
+			}()
+			visible := func(id int) bool {
+				// WS_VISIBLE of the actual control in a hidden fixture host.
+				return call("GetWindowLongW", w.controls[id], ^uintptr(15))&0x10000000 != 0
+			}
+			enabled := func(id int) bool { return call("IsWindowEnabled", w.controls[id]) != 0 }
+			checkbox := w.controls[appSetupWizardShortcut]
+			if !visible(appSetupWizardCommit) || !visible(appSetupWizardCancel) || !visible(appSetupWizardShortcut) ||
+				visible(appSetupWizardFinish) || w.defaultID != 0 || w.options.DesktopShortcut ||
+				textOf(w.controls[appSetupWizardHeading]) != "Установка XProxy" ||
+				textOf(w.controls[appSetupWizardVersion]) != "Версия 0.7.32" ||
+				textOf(checkbox) != "Создать ярлык на рабочем столе" ||
+				call("SendMessageW", checkbox, 0x00F0, 0, 0) != 1 {
+				t.Fatal("welcome needs one checked optional shortcut and two actions; backend intent still false")
+			}
+			for id := range w.controls {
+				if visible(id) && strings.Contains(textOf(w.controls[id]), info.Destination) {
+					t.Fatal("installation path leaked into simplified page")
+				}
+			}
+			if preview := os.Getenv("XPROXY_SETUP_UI_TEST_RENDER_DIR"); preview != "" && checked {
+				renderAppSetupWizardFixture(t, w, filepath.Join(preview, "setup-0732-welcome.png"))
+			}
+			if !checked {
+				call("SendMessageW", checkbox, 0x00F1, 0, 0)
+			}
+			w.perform(appSetupWizardShortcut)
+			select {
+			case <-options:
+				t.Fatal("checkbox caused installation before consent")
+			default:
+			}
+			initialCommit := controlClientRect(w.hwnd, w.controls[appSetupWizardCommit])
+			w.perform(appSetupWizardCommit)
+			w.perform(appSetupWizardCommit)
+			select {
+			case got := <-options:
+				if got.DesktopShortcut != checked || !got.StartMenuShortcut {
+					t.Fatalf("installation received wrong options: %+v", got)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("no fixture install callback")
+			}
+			if !visible(appSetupWizardProgress) || enabled(appSetupWizardCancel) || visible(appSetupWizardShortcut) ||
+				visible(appSetupWizardCommit) || textOf(w.controls[appSetupWizardStageText]) == "" {
+				t.Fatal("installation progress is not exclusive")
+			}
+			if preview := os.Getenv("XPROXY_SETUP_UI_TEST_RENDER_DIR"); preview != "" && checked {
+				renderAppSetupWizardFixture(t, w, filepath.Join(preview, "setup-0732-progress.png"))
+			}
+			close(permitFinish)
+			released = true
+			for deadline := time.Now().Add(5 * time.Second); w.nav.page == appSetupWizardInstalling && time.Now().Before(deadline); {
+				w.pump()
+				time.Sleep(time.Millisecond)
+			}
+			finish := controlClientRect(w.hwnd, w.controls[appSetupWizardFinish])
+			if w.nav.page != appSetupWizardDone || w.defaultID != appSetupWizardFinish || !visible(appSetupWizardFinish) ||
+				textOf(w.controls[appSetupWizardFinish]) != "Готово" || visible(appSetupWizardCancel) ||
+				textOf(w.controls[appSetupWizardHeading]) != "XProxy установлен" ||
+				initialCommit.right > finish.left {
+				t.Fatal("finish needs a separate close-only action")
+			}
+			if preview := os.Getenv("XPROXY_SETUP_UI_TEST_RENDER_DIR"); preview != "" && checked {
+				renderAppSetupWizardFixture(t, w, filepath.Join(preview, "setup-0732-finished.png"))
+			}
+			select {
+			case <-options:
+				t.Fatal("queued duplicate click called the backend again")
+			default:
+			}
+		})
+	}
+}
+
+func renderAppSetupWizardFixture(t *testing.T, w *appSetupWizard, path string) {
+	t.Helper()
+	var client windowRect
+	call("GetClientRect", w.hwnd, uintptr(unsafe.Pointer(&client)))
+	s := makeTestSurface(t, int(client.right), int(client.bottom))
+	defer s.close()
+	drawAppSetupWizardShell(s.dc, client, mainWindowDPI(w.hwnd))
+	for _, id := range []int{appSetupWizardVersion, appSetupWizardHeading, appSetupWizardBody, appSetupWizardShortcut,
+		appSetupWizardStageText, appSetupWizardProgress, appSetupWizardDetails, appSetupWizardCommit, appSetupWizardCancel, appSetupWizardFinish} {
+		h := w.controls[id]
+		if call("GetWindowLongW", h, ^uintptr(15))&0x10000000 == 0 {
+			continue
+		}
+		box := controlClientRect(w.hwnd, h)
+		saved, _, _ := gdi.NewProc("SaveDC").Call(s.dc)
+		if saved == 0 {
+			t.Fatal("cannot save fixture drawing state")
+		}
+		gdi.NewProc("IntersectClipRect").Call(s.dc, uintptr(box.left), uintptr(box.top), uintptr(box.right), uintptr(box.bottom))
+		gdi.NewProc("SetViewportOrgEx").Call(s.dc, uintptr(box.left), uintptr(box.top), 0)
+		d := drawItem{id: uint32(id), window: h, dc: s.dc, rect: windowRect{right: box.right - box.left, bottom: box.bottom - box.top}}
+		switch id {
+		case appSetupWizardCommit, appSetupWizardCancel, appSetupWizardFinish:
+			if call("IsWindowEnabled", h) == 0 {
+				d.state = 0x0004
+			}
+			w.drawButton(&d)
+		case appSetupWizardProgress:
+			old := w.activityFrame
+			w.activityFrame = 20
+			w.drawActivity(&d)
+			w.activityFrame = old
+		default:
+			call("SendMessageW", h, 0x0317, s.dc, 0x06) // WM_PRINT, PRF_CLIENT|PRF_ERASEBKGND
+		}
+		gdi.NewProc("RestoreDC").Call(s.dc, saved)
+	}
+	if err := s.png(path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAppSetupWizardTypographyFitsDPI(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	info := appSetupWizardInfo{Version: "0.7.31", Destination: t.TempDir(), StartMenuAvailable: true}
-	unexpected := make(chan struct{}, 1)
-	w, err := newAppSetupWizard(info, func(appSetupWizardOptions, func(appSetupWizardStage)) (appSetupWizardResult, error) {
-		unexpected <- struct{}{}
-		return appSetupWizardResult{}, errors.New("UI-only fixture must not run installer")
-	})
+	w, err := newAppSetupWizard(appSetupWizardInfo{Version: "0.7.32", Destination: t.TempDir()}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer w.dispose()
-	visible := func(id int) bool {
-		// WS_VISIBLE on the child, even though its fixture parent stays hidden.
-		return call("GetWindowLongW", w.controls[id], ^uintptr(15))&0x10000000 != 0
+	s := makeTestSurface(t, 12, 12)
+	defer s.close()
+	for _, dpi := range []int{96, 144, 192} {
+		scale := dpi * 1000 / 96
+		for _, page := range []appSetupWizardPage{appSetupWizardWelcome, appSetupWizardInstalling, appSetupWizardDone, appSetupWizardFailed} {
+			w.nav.page = page
+			w.stageLabel = appSetupWizardStageTitle(appSetupStageVerify)
+			w.render()
+			w.applyFonts(scale)
+			for _, m := range []struct{ id, font, width, height int }{
+				{appSetupWizardHeading, 1, 419, 43},
+				{appSetupWizardVersion, 2, 418, 23},
+				{appSetupWizardBody, 0, 480, 58},
+				{appSetupWizardShortcut, 0, 450, 32},
+				{appSetupWizardStageText, 0, 480, 23},
+				{appSetupWizardCommit, 0, 112, 34},
+				{appSetupWizardCancel, 0, 112, 34},
+				{appSetupWizardFinish, 0, 112, 34},
+			} {
+				label := textOf(w.controls[m.id])
+				if label == "" {
+					continue
+				}
+				font := w.fonts[m.font]
+				if font == 0 {
+					t.Fatalf("no native font for DPI %d", dpi)
+				}
+				selectObject := gdi.NewProc("SelectObject")
+				old, _, _ := selectObject.Call(s.dc, font)
+				if old == 0 || old == ^uintptr(0) {
+					t.Fatal("could not select native text font")
+				}
+				size := func(n int) int32 { return int32(n * scale / 1000) }
+				box := windowRect{right: size(m.width)}
+				p := utf(label)
+				call("DrawTextW", s.dc, uintptr(unsafe.Pointer(p)), ^uintptr(0), uintptr(unsafe.Pointer(&box)), 0x0C10) // DT_CALCRECT | DT_NOPREFIX | DT_WORDBREAK
+				runtime.KeepAlive(p)
+				selectObject.Call(s.dc, old)
+				if box.right > size(m.width) || box.bottom <= 0 || box.bottom > size(m.height) {
+					t.Errorf("DPI %d, page %d: %q is %dx%d in %dx%d", dpi, page, label, box.right, box.bottom, size(m.width), size(m.height))
+				}
+			}
+		}
+		w.nav.page = appSetupWizardWelcome
 	}
-	enabled := func(id int) bool { return call("IsWindowEnabled", w.controls[id]) != 0 }
-	if !visible(appSetupWizardBack) || enabled(appSetupWizardBack) || !visible(appSetupWizardCancel) ||
-		w.defaultID != appSetupWizardNext || textOf(w.controls[appSetupWizardHeading]) != "Установка XProxy" {
-		t.Fatal("welcome footer or heading is invalid")
+}
+
+func TestAppSetupWizardFinishUsesOnlyVerifiedShortcut(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "XProxy.exe")
+	if got := appSetupWizardSuccessText(appSetupWizardResult{DesktopShortcut: true, StartMenuShortcut: true, Executable: path}); !strings.Contains(got, "Ярлык создан") {
+		t.Fatalf("desktop success not explained: %s", got)
 	}
-	w.perform(appSetupWizardNext)
-	if !visible(appSetupWizardShortcut) || !enabled(appSetupWizardBack) ||
-		strings.Contains(strings.ToLower(textOf(w.controls[appSetupWizardBody])), "переносн") ||
-		strings.Contains(strings.ToLower(textOf(w.controls[appSetupWizardShortcut])), "рабоч") {
-		t.Fatal("location is not installer-only or offers an unintended desktop shortcut")
+	if got := appSetupWizardSuccessText(appSetupWizardResult{StartMenuShortcut: true, Executable: path}); !strings.Contains(got, "«Пуск»") || strings.Contains(got, "рабочем столе") {
+		t.Fatalf("unchecked shortcut claimed a desktop success: %s", got)
 	}
-	next := controlClientRect(w.hwnd, w.controls[appSetupWizardNext])
-	w.perform(appSetupWizardNext)
-	w.perform(appSetupWizardNext) // queued Next must not authorize its replacement
-	commit := controlClientRect(w.hwnd, w.controls[appSetupWizardCommit])
-	back := controlClientRect(w.hwnd, w.controls[appSetupWizardBack])
-	if w.nav.page != appSetupWizardReview || w.defaultID != appSetupWizardBack ||
-		!visible(appSetupWizardCommit) || visible(appSetupWizardNext) || commit.right > next.left || back.right > commit.left {
-		t.Fatal("review authorizes installation implicitly or overlaps the Next target")
-	}
-	w.nav.page = appSetupWizardInstalling
-	w.stageLabel = appSetupWizardStageTitle(appSetupStageFiles)
-	w.render()
-	if !visible(appSetupWizardProgress) || enabled(appSetupWizardCancel) ||
-		!strings.Contains(textOf(w.controls[appSetupWizardStageText]), "Копирование") {
-		t.Fatal("actual installation stage is not visible or cancellation is enabled")
-	}
-	w.finished.result.Destination = info.Destination
-	w.nav.complete(nil)
-	w.render()
-	if w.defaultID != appSetupWizardFinish || !visible(appSetupWizardFinish) ||
-		textOf(w.controls[appSetupWizardFinish]) != "Готово" || visible(appSetupWizardCancel) ||
-		textOf(w.controls[appSetupWizardHeading]) != "XProxy установлен" {
-		t.Fatal("successful page does not finish like a native installer")
-	}
-	select {
-	case <-unexpected:
-		t.Fatal("fixture unexpectedly ran the installer")
-	default:
+	if got := appSetupWizardSuccessText(appSetupWizardResult{Executable: path}); !strings.Contains(got, dir) || !strings.Contains(got, "XProxy.exe") {
+		t.Fatalf("no shortcut and no direct-path instruction: %s", got)
 	}
 }

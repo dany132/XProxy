@@ -620,6 +620,7 @@ type appSetupStore struct {
 	verifyInstalled           func(string) (appReleaseManifest, error)
 	flushRegistration         func() error
 	ownedLauncherPaths        func(base string) (launcher, receipt string)
+	removeDesktopShortcut     func(base string) error
 }
 
 func appSetupWindowsStore() appSetupStore {
@@ -632,7 +633,7 @@ func appSetupWindowsStore() appSetupStore {
 		readBinaryProof: appSetupReadBinaryProof, commitBinaryProof: appSetupCommitBinaryProof,
 		repairInitialRegistration: appSetupRepairInitialRegistration,
 		checkExecutable:           appSetupCheckExecutable, protectExecutable: appSetupProtectExecutable, verifyInstalled: appSetupVerifyInstalledFile, flushRegistration: appSetupFlushRegistrationArea,
-		ownedLauncherPaths: appSetupOwnedLauncherPaths,
+		ownedLauncherPaths: appSetupOwnedLauncherPaths, removeDesktopShortcut: appSetupRemoveDesktopShortcut,
 	}
 }
 
@@ -982,21 +983,23 @@ type appSetupWizardInfo struct {
 
 type appSetupWizardOptions struct {
 	StartMenuShortcut bool
+	DesktopShortcut   bool
 }
 
 type appSetupWizardResult struct {
 	Destination, Executable, Uninstaller, Warning string
-	StartMenuShortcut                             bool
+	StartMenuShortcut, DesktopShortcut            bool
 }
 
 type appSetupWizardInstall func(appSetupWizardOptions, func(appSetupWizardStage)) (appSetupWizardResult, error)
 
 type appSetupWizardBackend struct {
-	verify   func(string) (*os.File, setupbundle.Contents, appReleaseManifest, error)
-	idle     func(string) (func(), error)
-	install  func(string, setupbundle.Contents, appReleaseManifest, appSetupWizardOptions, func(appSetupWizardStage)) error
-	launcher func(string) error
-	shortcut func(string) bool
+	verify          func(string) (*os.File, setupbundle.Contents, appReleaseManifest, error)
+	idle            func(string) (func(), error)
+	install         func(string, setupbundle.Contents, appReleaseManifest, appSetupWizardOptions, func(appSetupWizardStage)) error
+	launcher        func(string) error
+	shortcut        func(string) bool
+	desktopShortcut func(string, appReleaseManifest) error
 }
 
 func appSetupReportStage(report func(appSetupWizardStage), stage appSetupWizardStage) {
@@ -1072,6 +1075,13 @@ func appSetupMakeWizardInstall(path string, initial appReleaseManifest, info app
 		} else if !info.StartMenuAvailable && !result.StartMenuShortcut {
 			warnings = append(warnings, "Windows не подтвердила безопасность общего меню «Пуск». Откройте XProxy по указанному пути.")
 		}
+		if options.DesktopShortcut {
+			if backend.desktopShortcut != nil && backend.desktopShortcut(base, m) == nil {
+				result.DesktopShortcut = true
+			} else {
+				warnings = append(warnings, "Ярлык на рабочем столе не создан. Существующие ярлыки не изменены.")
+			}
+		}
 		result.Warning = strings.Join(warnings, "\n\n")
 		return result, nil
 	}
@@ -1106,6 +1116,7 @@ func appSetupRun() error {
 			return appSetupInstallWithWizardOptions(base, c, m, appSetupWindowsStore(), options, report)
 		},
 		launcher: appSetupInstallLauncher, shortcut: appSetupWizardOwnedStartMenu,
+		desktopShortcut: appSetupCreateDesktopShortcut,
 	})
 	return runAppSetupWizard(info, install)
 }
@@ -1598,6 +1609,11 @@ func appSetupRemoveOwned(base, stage string, store appSetupStore) (bool, error) 
 		return false, fmt.Errorf("XProxy ещё доступен в Program Files. Запустите его, чтобы повторить удаление: %w", err)
 	}
 	err = appSetupClearRemovalIntent(base)
+	if store.removeDesktopShortcut != nil {
+		if linkErr := store.removeDesktopShortcut(base); linkErr != nil {
+			err = errors.Join(err, errors.New("XProxy удалён. Ярлык в папке текущего пользователя не подтверждён и не удалён."))
+		}
+	}
 	for _, x := range moved {
 		if e := os.Remove(x.save); e != nil {
 			err = errors.Join(err, fmt.Errorf("не удалось удалить временный файл: %w", e))

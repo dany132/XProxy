@@ -4,7 +4,6 @@ package main
 
 import (
 	"errors"
-	"fmt"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -14,40 +13,32 @@ import (
 )
 
 const (
-	appSetupWizardClass     = "XProxySetupWizard.1"
+	appSetupWizardClass     = "XProxySetupWizard.2"
 	appSetupWizardTitle     = "Установка XProxy"
-	appSetupWizardBack      = 8201
-	appSetupWizardNext      = 8202
 	appSetupWizardCommit    = 8203
 	appSetupWizardFinish    = 8204
-	appSetupWizardFolder    = 8205
 	appSetupWizardCancel    = 2
 	appSetupWizardHeading   = 8210
 	appSetupWizardBody      = 8211
-	appSetupWizardPath      = 8212
 	appSetupWizardStageText = 8213
 	appSetupWizardProgress  = 8214
 	appSetupWizardShortcut  = 8215
 	appSetupWizardDetails   = 8216
-	appSetupWizardStep      = 8217
-	appSetupWizardPathLabel = 8219
+	appSetupWizardVersion   = 8217
 
 	appSetupWizardEvent   = 0x8000 + 0x1C0 // WM_APP
 	appSetupWizardTimer   = 1
 	appSetupWizardStyle   = 0x02CA0000 // WS_CLIPCHILDREN | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
 	appSetupWizardExStyle = 0x00010001 // WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME
-	appSetupWizardClientW = 648
-	appSetupWizardClientH = 446
-	appSetupWizardBrandW  = 178
-	appSetupWizardFooterY = 385
+	appSetupWizardClientW = 544
+	appSetupWizardClientH = 319
+	appSetupWizardFooterY = 247
 )
 
 type appSetupWizardPage uint8
 
 const (
 	appSetupWizardWelcome appSetupWizardPage = iota
-	appSetupWizardLocation
-	appSetupWizardReview
 	appSetupWizardInstalling
 	appSetupWizardDone
 	appSetupWizardFailed
@@ -57,16 +48,14 @@ type appSetupWizardAction uint8
 
 const (
 	appSetupWizardNone appSetupWizardAction = iota
-	appSetupWizardRender
 	appSetupWizardRun
 	appSetupWizardClose
-	appSetupWizardShowFolder
 )
 
 type appSetupWizardNavigation struct{ page appSetupWizardPage }
 
-// A distinct commit command, accepted only on Review, prevents a queued Next
-// from authorizing installation. All paths that close the HWND use this gate.
+// Opening the wizard or changing the checkbox is not permission to install.
+// Only the Install command on the welcome screen starts one transaction.
 func (n *appSetupWizardNavigation) command(id int) appSetupWizardAction {
 	if n.page == appSetupWizardInstalling {
 		return appSetupWizardNone
@@ -74,28 +63,14 @@ func (n *appSetupWizardNavigation) command(id int) appSetupWizardAction {
 	switch id {
 	case appSetupWizardCancel:
 		return appSetupWizardClose
-	case appSetupWizardNext:
-		if n.page == appSetupWizardWelcome || n.page == appSetupWizardLocation {
-			n.page++
-			return appSetupWizardRender
-		}
-	case appSetupWizardBack:
-		if n.page == appSetupWizardLocation || n.page == appSetupWizardReview {
-			n.page--
-			return appSetupWizardRender
-		}
 	case appSetupWizardCommit:
-		if n.page == appSetupWizardReview {
+		if n.page == appSetupWizardWelcome {
 			n.page = appSetupWizardInstalling
 			return appSetupWizardRun
 		}
 	case appSetupWizardFinish:
 		if n.page == appSetupWizardDone || n.page == appSetupWizardFailed {
 			return appSetupWizardClose
-		}
-	case appSetupWizardFolder:
-		if n.page == appSetupWizardDone {
-			return appSetupWizardShowFolder
 		}
 	}
 	return appSetupWizardNone
@@ -215,9 +190,17 @@ func runAppSetupWizard(info appSetupWizardInfo, install appSetupWizardInstall) e
 			}
 			break
 		}
-		// Holding Enter on one page must not activate a control on the next.
-		if m.Message == 0x0100 && m.WParam == 0x0D && m.LParam&(1<<30) != 0 &&
+		// Enter activates only an actually focused action button, never the
+		// installer just because the dialog appeared, and ignores key repeat.
+		if m.Message == 0x0100 && (m.WParam == 0x0D || m.WParam == 0x1B) &&
 			(m.Hwnd == w.hwnd || call("IsChild", w.hwnd, m.Hwnd) != 0) {
+			if m.LParam&(1<<30) == 0 {
+				if m.WParam == 0x1B {
+					w.perform(appSetupWizardCancel)
+				} else {
+					w.perform(w.enterFrom(call("GetFocus")))
+				}
+			}
 			continue
 		}
 		if call("IsDialogMessageW", w.hwnd, uintptr(unsafe.Pointer(&m))) == 0 {
@@ -363,21 +346,16 @@ func (w *appSetupWizard) createControls() error {
 		style, ex   uintptr
 	}
 	items := []item{
-		{appSetupWizardStep, "STATIC", "", child, 0},
-		{appSetupWizardHeading, "STATIC", "", child, 0},
-		{appSetupWizardBody, "STATIC", "", child | 0x80, 0}, // SS_NOPREFIX
-		{appSetupWizardPathLabel, "STATIC", "Папка установки", child, 0},
-		{appSetupWizardPath, "EDIT", w.info.Destination, child | tab | 0x0880, border},        // ES_READONLY | ES_AUTOHSCROLL
-		{appSetupWizardShortcut, "BUTTON", "Создать ярлык в меню «Пуск»", child | tab | 3, 0}, // BS_AUTOCHECKBOX
-		{appSetupWizardStageText, "STATIC", "", child, 0},
+		{appSetupWizardVersion, "STATIC", "", child | 0x80, 0}, // SS_NOPREFIX
+		{appSetupWizardHeading, "STATIC", "", child | 0x80, 0},
+		{appSetupWizardBody, "STATIC", "", child | 0x80, 0},
+		{appSetupWizardShortcut, "BUTTON", "Создать ярлык на рабочем столе", child | tab | 3, 0},
+		{appSetupWizardStageText, "STATIC", "", child | 0x80, 0},
 		{appSetupWizardProgress, "msctls_progress32", "", child | 8, 0},       // PBS_MARQUEE
 		{appSetupWizardDetails, "EDIT", "", child | tab | 0x00200844, border}, // ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL
-		{appSetupWizardBack, "BUTTON", "Назад", child | tab, 0},
-		{appSetupWizardNext, "BUTTON", "Далее", child | tab, 0},
-		{appSetupWizardCommit, "BUTTON", "Установить", child | tab, 0},
-		{appSetupWizardFolder, "BUTTON", "Открыть папку", child | tab, 0},
-		{appSetupWizardFinish, "BUTTON", "Готово", child | tab, 0},
-		{appSetupWizardCancel, "BUTTON", "Отмена", child | tab, 0},
+		{appSetupWizardCommit, "BUTTON", "Установить", child | tab | 0x0D, 0}, // BS_OWNERDRAW
+		{appSetupWizardCancel, "BUTTON", "Отмена", child | tab | 0x0D, 0},
+		{appSetupWizardFinish, "BUTTON", "Готово", child | tab | 0x0D, 0},
 	}
 	w.nativeProgress = appSetupWizardInitNativeProgress()
 	create := func(i item) uintptr {
@@ -403,9 +381,9 @@ func (w *appSetupWizard) createControls() error {
 		}
 		w.controls[i.id] = h
 	}
-	if w.options.StartMenuShortcut {
-		call("SendMessageW", w.controls[appSetupWizardShortcut], 0x00F1, 1, 0) // BM_SETCHECK
-	}
+	// The zero backend option stays false. These UI defaults are sampled
+	// only when the user explicitly presses Install.
+	call("SendMessageW", w.controls[appSetupWizardShortcut], 0x00F1, 1, 0) // BM_SETCHECK
 	return nil
 }
 
@@ -435,36 +413,18 @@ func (w *appSetupWizard) layout() {
 			call("MoveWindow", h, uintptr(g.x(x)), uintptr(g.y(y)), uintptr(max(1, g.size(cw))), uintptr(max(1, g.size(ch))), 1)
 		}
 	}
-	const contentX = appSetupWizardBrandW + 28
-	const contentW = appSetupWizardClientW - contentX - 28
-	move(appSetupWizardStep, contentX, 28, contentW, 20)
-	move(appSetupWizardHeading, contentX, 58, contentW, 43)
-	move(appSetupWizardBody, contentX, 113, contentW, 101)
-	move(appSetupWizardPathLabel, contentX, 222, contentW, 20)
-	move(appSetupWizardPath, contentX, 247, contentW, 30)
-	move(appSetupWizardShortcut, contentX, 294, contentW, 29)
-	move(appSetupWizardStageText, contentX, 219, contentW, 48)
-	move(appSetupWizardProgress, contentX, 271, contentW, 18)
-	move(appSetupWizardDetails, contentX, 242, contentW, 130)
-	if w.nav.page == appSetupWizardFailed {
-		move(appSetupWizardDetails, contentX, 215, contentW, 156)
-	} else if w.nav.page == appSetupWizardDone && w.finished.result.Warning != "" {
-		move(appSetupWizardBody, contentX, 113, contentW, 88)
-		move(appSetupWizardPathLabel, contentX, 203, contentW, 20)
-		move(appSetupWizardPath, contentX, 226, contentW, 28)
-		move(appSetupWizardDetails, contentX, 267, contentW, 104)
-	}
-	move(appSetupWizardCancel, 501, 400, 115, 32)
-	move(appSetupWizardNext, 375, 400, 115, 32)
-	move(appSetupWizardBack, 250, 400, 115, 32)
-	// Review's commit target never occupies the just-clicked Next rectangle.
-	// A mouse double click crossing into Review therefore remains harmless.
-	move(appSetupWizardCommit, 250, 400, 115, 32)
-	if w.nav.page == appSetupWizardReview {
-		move(appSetupWizardBack, 125, 400, 115, 32)
-	}
-	move(appSetupWizardFolder, 32, 400, 152, 32)
-	move(appSetupWizardFinish, 501, 400, 115, 32)
+	move(appSetupWizardHeading, 92, 29, 419, 43)
+	move(appSetupWizardVersion, 93, 74, 418, 23)
+	move(appSetupWizardBody, 32, 117, 480, 58)
+	move(appSetupWizardShortcut, 32, 193, 480, 32)
+	move(appSetupWizardStageText, 32, 177, 480, 23)
+	move(appSetupWizardProgress, 32, 209, 480, 9)
+	move(appSetupWizardDetails, 32, 176, 480, 57)
+	// Finish is physically separate from Install. A fast double click on
+	// Install cannot also close the completion screen.
+	move(appSetupWizardCommit, 244, 263, 128, 40)
+	move(appSetupWizardCancel, 384, 263, 128, 40)
+	move(appSetupWizardFinish, 384, 263, 128, 40)
 	w.applyFonts(g.scale)
 	call("InvalidateRect", w.hwnd, 0, 0)
 }
@@ -475,7 +435,7 @@ func (w *appSetupWizard) applyFonts(scale int) {
 	}
 	w.lastScale = scale
 	old := w.fonts
-	for i, px := range []int{16, 29, 14} {
+	for i, px := range []int{16, 30, 14} {
 		weight := uintptr(400)
 		if i == 1 {
 			weight = 600
@@ -491,7 +451,7 @@ func (w *appSetupWizard) applyFonts(scale int) {
 		index := 0
 		if id == appSetupWizardHeading {
 			index = 1
-		} else if id == appSetupWizardStep {
+		} else if id == appSetupWizardVersion {
 			index = 2
 		}
 		font := w.fonts[index]
@@ -533,110 +493,87 @@ func (w *appSetupWizard) enable(id int, enabled bool) {
 	}
 }
 
-func (w *appSetupWizard) primary(id int) {
-	if w.defaultID == id {
-		return
+func (w *appSetupWizard) enterFrom(focused uintptr) int {
+	for _, id := range []int{appSetupWizardCommit, appSetupWizardCancel, appSetupWizardFinish} {
+		h := w.controls[id]
+		if h != 0 && h == focused && call("IsWindowVisible", h) != 0 && call("IsWindowEnabled", h) != 0 {
+			return id
+		}
 	}
-	if h := w.controls[w.defaultID]; h != 0 {
-		call("SendMessageW", h, 0x00F4, 0, 1) // BM_SETSTYLE, BS_PUSHBUTTON
-	}
-	w.defaultID = id
-	if h := w.controls[id]; h != 0 {
-		call("SendMessageW", h, 0x00F4, 1, 1) // BS_DEFPUSHBUTTON
-	}
+	return 0
 }
 
 func (w *appSetupWizard) focusDefault() {
 	if call("IsWindowVisible", w.hwnd) == 0 {
 		return
 	}
-	if h := w.controls[w.defaultID]; h != 0 {
+	id := w.defaultID
+	if w.nav.page == appSetupWizardWelcome {
+		id = appSetupWizardShortcut
+	}
+	if h := w.controls[id]; h != 0 {
 		call("SetFocus", h)
+	}
+}
+
+func appSetupWizardSuccessText(result appSetupWizardResult) string {
+	switch {
+	case result.DesktopShortcut:
+		return "Ярлык создан на рабочем столе. Можно запустить XProxy."
+	case result.StartMenuShortcut:
+		return "Запустите XProxy из меню «Пуск»."
+	case result.Executable != "":
+		return "Путь к установленному XProxy:\r\n" + result.Executable
+	default:
+		return "Запустите XProxy.exe из папки установки."
 	}
 }
 
 func (w *appSetupWizard) render() {
 	p := w.nav.page
-	var title, body, step string
-	path, details, stage := "", "", ""
-	primary := appSetupWizardNext
+	title, body, details, stage := "Установка XProxy", "", "", ""
+	primary := 0
 	running := p == appSetupWizardInstalling
 	switch p {
 	case appSetupWizardWelcome:
-		step, title = "МАСТЕР УСТАНОВКИ", "Установка XProxy"
-		body = "Версия " + w.info.Version + "\r\n\r\nПрофили и настройки сохранятся. При обновлении сначала отключите старый автозапуск и выйдите из XProxy."
-	case appSetupWizardLocation:
-		step, title = "ПАРАМЕТРЫ", "Параметры установки"
-		body = "XProxy будет установлен в стандартную защищённую папку для программ Windows."
-		if !w.info.StartMenuAvailable {
-			body += "\r\n\r\nСоздание ярлыка в меню «Пуск» недоступно."
-		}
-		path = w.info.Destination
-	case appSetupWizardReview:
-		step, title = "ПОДТВЕРЖДЕНИЕ", "Готово к установке"
-		body = "Мастер установит XProxy " + w.info.Version + ". Профили, настройки и сетевые компоненты не изменятся."
-		if w.options.StartMenuShortcut {
-			body += "\r\n\r\nЯрлык в меню «Пуск»: да."
-		} else {
-			body += "\r\n\r\nЯрлык в меню «Пуск»: нет."
-		}
-		path = w.info.Destination
-		primary = appSetupWizardBack // full consent requires focusing/clicking Install
+		body = "Профили и настройки сохранятся.\r\nЕсли XProxy сейчас открыт, закройте его перед установкой."
 	case appSetupWizardInstalling:
-		step, title = "УСТАНОВКА", "Устанавливаем XProxy"
-		body = "Дождитесь завершения. Во время записи файлов отмена недоступна."
-		stage, primary = w.stageLabel, 0
+		title = "Устанавливаем XProxy"
+		body = "Подождите немного. Во время установки отмена недоступна."
+		stage = w.stageLabel
 	case appSetupWizardDone:
-		step, title = "ЗАВЕРШЕНИЕ", "XProxy установлен"
-		if w.finished.result.StartMenuShortcut {
-			body = "Запустите XProxy из меню «Пуск» или из папки установки."
-		} else {
-			body = "Откройте папку установки и запустите XProxy.exe."
-		}
-		body += "\r\n\r\nЕсли пользовались автозапуском, включите его снова в установленном XProxy."
+		title = "XProxy установлен"
+		body = appSetupWizardSuccessText(w.finished.result)
 		details = w.finished.result.Warning
-		path = w.finished.result.Destination
-		if path == "" {
-			path = w.info.Destination
-		}
 		primary = appSetupWizardFinish
 	case appSetupWizardFailed:
-		step, title = "ОШИБКА", "Установка не завершена"
-		body = "Проверьте причину ниже и снова запустите установщик той же версии."
+		title = "Установка не завершена"
+		body = "Проверьте причину ниже и снова запустите установщик."
 		if w.finished.err != nil {
 			details = w.finished.err.Error()
 		}
 		primary = appSetupWizardFinish
 	}
-	w.label(appSetupWizardStep, step)
+	w.label(appSetupWizardVersion, "Версия "+w.info.Version)
 	w.label(appSetupWizardHeading, title)
 	w.label(appSetupWizardBody, body)
-	w.label(appSetupWizardPath, path)
 	w.label(appSetupWizardStageText, stage)
 	w.label(appSetupWizardDetails, strings.ReplaceAll(strings.ReplaceAll(details, "\r\n", "\n"), "\n", "\r\n"))
 	w.label(appSetupWizardFinish, "Готово")
 	if p == appSetupWizardFailed {
 		w.label(appSetupWizardFinish, "Закрыть")
 	}
-	for _, id := range []int{appSetupWizardStep, appSetupWizardHeading, appSetupWizardBody} {
+	for _, id := range []int{appSetupWizardVersion, appSetupWizardHeading, appSetupWizardBody} {
 		w.show(id, true)
 	}
-	w.show(appSetupWizardPathLabel, path != "")
-	w.show(appSetupWizardPath, path != "")
-	w.show(appSetupWizardShortcut, p == appSetupWizardLocation && w.info.StartMenuAvailable)
+	w.show(appSetupWizardShortcut, p == appSetupWizardWelcome)
+	w.show(appSetupWizardCommit, p == appSetupWizardWelcome)
+	w.show(appSetupWizardCancel, p == appSetupWizardWelcome || running)
+	w.enable(appSetupWizardCancel, !running)
 	w.show(appSetupWizardStageText, running)
 	w.show(appSetupWizardProgress, running)
 	w.show(appSetupWizardDetails, details != "")
-	w.show(appSetupWizardBack, p <= appSetupWizardReview)
-	w.show(appSetupWizardNext, p == appSetupWizardWelcome || p == appSetupWizardLocation)
-	w.show(appSetupWizardCommit, p == appSetupWizardReview)
-	w.show(appSetupWizardFolder, p == appSetupWizardDone)
 	w.show(appSetupWizardFinish, p == appSetupWizardDone || p == appSetupWizardFailed)
-	w.show(appSetupWizardCancel, p <= appSetupWizardInstalling)
-	for _, id := range []int{appSetupWizardNext, appSetupWizardCommit, appSetupWizardCancel, appSetupWizardFinish, appSetupWizardFolder} {
-		w.enable(id, !running)
-	}
-	w.enable(appSetupWizardBack, p == appSetupWizardLocation || p == appSetupWizardReview)
 	if menu := call("GetSystemMenu", w.hwnd, 0); menu != 0 {
 		flags := uintptr(0)
 		if running {
@@ -653,19 +590,15 @@ func (w *appSetupWizard) render() {
 		call("SendMessageW", h, 0x040A, value, 35) // PBM_SETMARQUEE
 		w.marquee = running
 	}
-	w.primary(primary)
+	w.defaultID = primary
 	w.layout()
 	w.focusDefault()
 }
 
 func (w *appSetupWizard) perform(id int) {
-	if w.nav.page == appSetupWizardLocation && (id == appSetupWizardNext || id == appSetupWizardBack) && w.info.StartMenuAvailable {
-		w.options.StartMenuShortcut = call("SendMessageW", w.controls[appSetupWizardShortcut], 0x00F0, 0, 0) == 1 // BM_GETCHECK
-	}
 	switch w.nav.command(id) {
-	case appSetupWizardRender:
-		w.render()
 	case appSetupWizardRun:
+		w.options.DesktopShortcut = call("SendMessageW", w.controls[appSetupWizardShortcut], 0x00F0, 0, 0) == 1 // BM_GETCHECK
 		w.stageLabel = appSetupWizardStageTitle(appSetupStageVerify)
 		w.render()
 		h, options := w.hwnd, w.options
@@ -691,11 +624,6 @@ func (w *appSetupWizard) perform(id int) {
 		}()
 	case appSetupWizardClose:
 		call("DestroyWindow", w.hwnd)
-	case appSetupWizardShowFolder:
-		if err := appSetupWizardOpenFolder(w.info.Destination); err != nil {
-			w.finished.result.Warning = strings.TrimSpace(w.finished.result.Warning + "\r\nНе удалось открыть папку автоматически. Скопируйте путь из поля выше.")
-			w.render()
-		}
 	}
 }
 
@@ -727,20 +655,13 @@ func (w *appSetupWizard) pump() {
 
 func (w *appSetupWizard) drawActivity(d *drawItem) {
 	r := d.rect
-	track := call("GetSysColorBrush", 15) // COLOR_BTNFACE
-	call("FillRect", d.dc, uintptr(unsafe.Pointer(&r)), track)
-	call("FrameRect", d.dc, uintptr(unsafe.Pointer(&r)), call("GetSysColorBrush", 16)) // COLOR_BTNSHADOW
-	left, right := r.left+2, r.right-2
-	if right <= left || r.bottom-r.top < 4 {
-		return
-	}
-	width := right - left
+	colors := appSetupWizardColors()
+	appSetupWizardFill(d.dc, r, colors.field)
+	width := r.right - r.left
 	bar := max(int32(3), width/5)
 	offset := int32(w.activityFrame)*(width+bar)/32 - bar
-	active := windowRect{left: max(left, left+offset), right: min(right, left+offset+bar), top: r.top + 2, bottom: r.bottom - 2}
-	if active.left < active.right {
-		call("FillRect", d.dc, uintptr(unsafe.Pointer(&active)), call("GetSysColorBrush", 13)) // COLOR_HIGHLIGHT
-	}
+	active := windowRect{left: max(r.left, r.left+offset), right: min(r.right, r.left+offset+bar), top: r.top, bottom: r.bottom}
+	appSetupWizardFill(d.dc, active, colors.accent)
 }
 
 func (w *appSetupWizard) paintShell() {
@@ -756,63 +677,129 @@ func (w *appSetupWizard) paintShell() {
 	}
 }
 
-func drawAppSetupWizardShell(dc uintptr, client windowRect, dpi int) {
-	g := appSetupWizardClientGeometry(int(client.right), int(client.bottom), dpi)
-	footerY := int32(min(int(client.bottom), g.y(appSetupWizardFooterY)))
-	fill := func(r windowRect, brush uintptr) {
-		if brush != 0 && r.left < r.right && r.top < r.bottom {
-			call("FillRect", dc, uintptr(unsafe.Pointer(&r)), brush)
-		}
+type appSetupWizardPalette struct {
+	page, footer, text, secondary, line, field, accent, pressed, accentText, badge uintptr
+}
+
+func appSetupWizardColors() appSetupWizardPalette {
+	var contrast struct {
+		size, flags uint32
+		scheme      uintptr
 	}
-	fill(windowRect{right: client.right, bottom: footerY}, call("GetSysColorBrush", 5)) // COLOR_WINDOW
-	fill(windowRect{top: footerY, right: client.right, bottom: client.bottom}, call("GetSysColorBrush", 15))
-	fill(windowRect{top: footerY, right: client.right, bottom: min(footerY+1, client.bottom)}, call("GetSysColorBrush", 16))
-	railRight := int32(g.x(appSetupWizardBrandW))
-	if railRight < 2 || footerY < 2 {
+	contrast.size = uint32(unsafe.Sizeof(contrast))
+	high := call("SystemParametersInfoW", 0x42, uintptr(contrast.size), uintptr(unsafe.Pointer(&contrast)), 0) != 0 &&
+		contrast.flags&1 != 0 // SPI_GETHIGHCONTRAST / HCF_HIGHCONTRASTON
+	color := func(i uintptr) uintptr { return call("GetSysColor", i) }
+	if high {
+		return appSetupWizardPalette{color(5), color(15), color(8), color(8), color(8), color(15),
+			color(13), color(13), color(14), color(15)}
+	}
+	// GDI COLORREF stores RGB in little-endian order (0xBBGGRR).
+	return appSetupWizardPalette{0xFFFFFF, 0xFBF9F7, 0x26221F, 0x6E6055,
+		0xE2DAD3, 0xEFE9E5, 0xBD5327, 0x983B1B, 0xFFFFFF, 0xFAEDE3}
+}
+
+func appSetupWizardFill(dc uintptr, rect windowRect, color uintptr) {
+	if rect.left >= rect.right || rect.top >= rect.bottom {
 		return
 	}
-	// The panel is decoration only: all instructions and tab stops remain
-	// native controls on the system-color page.
-	createBrush, deleteObject, selectObject := gdi.NewProc("CreateSolidBrush"), gdi.NewProc("DeleteObject"), gdi.NewProc("SelectObject")
-	rgb := func(r, g, b uint32) uintptr { return uintptr(r | g<<8 | b<<16) }
-	rail, _, _ := createBrush.Call(rgb(38, 48, 132))
-	if rail == 0 {
-		return
+	brush, _, _ := gdi.NewProc("CreateSolidBrush").Call(color)
+	if brush != 0 {
+		call("FillRect", dc, uintptr(unsafe.Pointer(&rect)), brush)
+		gdi.NewProc("DeleteObject").Call(brush)
 	}
-	fill(windowRect{right: railRight, bottom: footerY}, rail)
-	deleteObject.Call(rail)
-	saved, _, _ := gdi.NewProc("SaveDC").Call(dc)
-	if saved == 0 {
-		return
-	}
-	defer gdi.NewProc("RestoreDC").Call(dc, saved)
-	gdi.NewProc("IntersectClipRect").Call(dc, 0, 0, uintptr(railRight), uintptr(footerY))
-	nullPen, _, _ := gdi.NewProc("GetStockObject").Call(8) // NULL_PEN
-	selectObject.Call(dc, nullPen)
-	polygon := gdi.NewProc("Polygon")
-	shape := func(color uintptr, coordinates ...point) {
-		brush, _, _ := createBrush.Call(color)
-		if brush == 0 {
-			return
-		}
+}
+
+func appSetupWizardRoundRect(dc uintptr, rect windowRect, radius int, fill, border uintptr) {
+	brush, _, _ := gdi.NewProc("CreateSolidBrush").Call(fill)
+	pen, _, _ := gdi.NewProc("CreatePen").Call(0, 1, border)
+	deleteObject := gdi.NewProc("DeleteObject")
+	if brush != 0 {
 		defer deleteObject.Call(brush)
-		old, _, _ := selectObject.Call(dc, brush)
-		if old == 0 || old == ^uintptr(0) {
-			return
-		}
-		defer selectObject.Call(dc, old)
-		for i, p := range coordinates {
-			coordinates[i] = point{int32(g.x(int(p.X))), int32(g.y(int(p.Y)))}
-		}
-		polygon.Call(dc, uintptr(unsafe.Pointer(&coordinates[0])), uintptr(len(coordinates)))
-		runtime.KeepAlive(coordinates)
 	}
-	// Layered ribbons echo the two crossing lines of the XProxy mark.
-	shape(rgb(54, 68, 166), point{-28, -25}, point{110, -25}, point{214, 137}, point{214, 221})
-	shape(rgb(83, 61, 166), point{-40, 315}, point{182, 198}, point{206, 405}, point{-40, 405})
-	shape(rgb(109, 80, 192), point{-31, 401}, point{-31, 370}, point{186, 239}, point{186, 289})
-	shape(rgb(178, 191, 255), point{45, 122}, point{67, 122}, point{133, 207}, point{111, 207})
-	shape(rgb(255, 255, 255), point{111, 122}, point{133, 122}, point{67, 207}, point{45, 207})
+	if pen != 0 {
+		defer deleteObject.Call(pen)
+	}
+	if brush == 0 || pen == 0 {
+		appSetupWizardFill(dc, rect, fill)
+		return
+	}
+	selectObject := gdi.NewProc("SelectObject")
+	if old, _, _ := selectObject.Call(dc, brush); old != 0 && old != ^uintptr(0) {
+		defer selectObject.Call(dc, old)
+	}
+	if old, _, _ := selectObject.Call(dc, pen); old != 0 && old != ^uintptr(0) {
+		defer selectObject.Call(dc, old)
+	}
+	gdi.NewProc("RoundRect").Call(dc, uintptr(rect.left), uintptr(rect.top), uintptr(rect.right), uintptr(rect.bottom), uintptr(radius), uintptr(radius))
+}
+
+func drawAppSetupWizardShell(dc uintptr, client windowRect, dpi int) {
+	c := appSetupWizardColors()
+	g := appSetupWizardClientGeometry(int(client.right), int(client.bottom), dpi)
+	footer := int32(min(int(client.bottom), g.y(appSetupWizardFooterY)))
+	appSetupWizardFill(dc, windowRect{right: client.right, bottom: footer}, c.page)
+	appSetupWizardFill(dc, windowRect{top: footer, right: client.right, bottom: client.bottom}, c.footer)
+	appSetupWizardFill(dc, windowRect{top: footer, right: client.right, bottom: min(footer+1, client.bottom)}, c.line)
+	rect := windowRect{left: int32(g.x(32)), top: int32(g.y(30)), right: int32(g.x(76)), bottom: int32(g.y(74))}
+	appSetupWizardRoundRect(dc, rect, max(2, g.size(15)), c.badge, c.badge)
+	pen, _, _ := gdi.NewProc("CreatePen").Call(0, uintptr(max(1, g.size(4))), c.accent)
+	if pen == 0 {
+		return
+	}
+	defer gdi.NewProc("DeleteObject").Call(pen)
+	selectObject := gdi.NewProc("SelectObject")
+	old, _, _ := selectObject.Call(dc, pen)
+	if old == 0 || old == ^uintptr(0) {
+		return
+	}
+	defer selectObject.Call(dc, old)
+	move, line := gdi.NewProc("MoveToEx"), gdi.NewProc("LineTo")
+	move.Call(dc, uintptr(g.x(45)), uintptr(g.y(43)), 0)
+	line.Call(dc, uintptr(g.x(63)), uintptr(g.y(61)))
+	move.Call(dc, uintptr(g.x(63)), uintptr(g.y(43)), 0)
+	line.Call(dc, uintptr(g.x(45)), uintptr(g.y(61)))
+}
+
+func (w *appSetupWizard) drawButton(d *drawItem) {
+	c := appSetupWizardColors()
+	fill, line, text := c.page, c.line, c.text
+	if d.id == appSetupWizardCommit || d.id == appSetupWizardFinish {
+		fill, line, text = c.accent, c.accent, c.accentText
+	}
+	if d.state&0x0004 != 0 { // ODS_DISABLED
+		fill, line, text = c.field, c.line, c.secondary
+	} else if d.state&0x0001 != 0 { // ODS_SELECTED
+		if d.id == appSetupWizardCancel {
+			fill = c.field
+		} else {
+			fill, line = c.pressed, c.pressed
+		}
+	}
+	scale := w.lastScale
+	if scale <= 0 {
+		scale = 1000
+	}
+	appSetupWizardFill(d.dc, d.rect, c.footer)
+	appSetupWizardRoundRect(d.dc, d.rect, max(2, 12*scale/1000), fill, line)
+	if saved, _, _ := gdi.NewProc("SaveDC").Call(d.dc); saved != 0 {
+		defer gdi.NewProc("RestoreDC").Call(d.dc, saved)
+		if w.fonts[0] != 0 {
+			gdi.NewProc("SelectObject").Call(d.dc, w.fonts[0])
+		}
+		gdi.NewProc("SetBkMode").Call(d.dc, 1)
+		gdi.NewProc("SetTextColor").Call(d.dc, text)
+		r := d.rect
+		label := utf(textOf(d.window))
+		call("DrawTextW", d.dc, uintptr(unsafe.Pointer(label)), ^uintptr(0), uintptr(unsafe.Pointer(&r)), 0x0825) // DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
+		runtime.KeepAlive(label)
+	}
+	if d.state&0x0200 == 0 && d.state&0x0010 != 0 { // !ODS_NOFOCUSRECT && ODS_FOCUS
+		r := d.rect
+		inset := int32(max(2, 4*scale/1000))
+		r.left, r.top, r.right, r.bottom = r.left+inset, r.top+inset, r.right-inset, r.bottom-inset
+		call("DrawFocusRect", d.dc, uintptr(unsafe.Pointer(&r)))
+	}
 }
 
 func appSetupWizardWindowProc(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
@@ -835,15 +822,33 @@ func appSetupWizardWindowProc(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
 	case 0x0010: // WM_CLOSE / keyboard / caption / automation
 		w.perform(appSetupWizardCancel)
 		return 0
-	case 0x002B: // WM_DRAWITEM, indeterminate fallback when ComCtl32 v6 is absent
-		if lp != 0 && int(wp) == appSetupWizardProgress && !w.nativeProgress {
-			w.drawActivity((*drawItem)(unsafe.Pointer(lp)))
-			return 1
+	case 0x002B: // WM_DRAWITEM
+		if lp != 0 {
+			d := (*drawItem)(unsafe.Pointer(lp))
+			switch int(wp) {
+			case appSetupWizardCommit, appSetupWizardFinish, appSetupWizardCancel:
+				w.drawButton(d)
+				return 1
+			case appSetupWizardProgress:
+				if !w.nativeProgress {
+					w.drawActivity(d)
+					return 1
+				}
+			}
 		}
-	case 0x0138: // WM_CTLCOLORSTATIC (also used by read-only edit controls)
-		gdi.NewProc("SetBkColor").Call(wp, call("GetSysColor", 5))   // COLOR_WINDOW
-		gdi.NewProc("SetTextColor").Call(wp, call("GetSysColor", 8)) // COLOR_WINDOWTEXT
-		return call("GetSysColorBrush", 5)
+	case 0x0138: // WM_CTLCOLORSTATIC
+		c := appSetupWizardColors()
+		labelColor := c.text
+		if lp == w.controls[appSetupWizardVersion] {
+			labelColor = c.secondary
+		}
+		gdi.NewProc("SetBkColor").Call(wp, c.page)
+		gdi.NewProc("SetTextColor").Call(wp, labelColor)
+		if c.page == call("GetSysColor", 5) {
+			return call("GetSysColorBrush", 5)
+		}
+		white, _, _ := gdi.NewProc("GetStockObject").Call(0)
+		return white
 	case 0x0112: // WM_SYSCOMMAND
 		if wp&0xFFF0 == 0xF060 && w.nav.page == appSetupWizardInstalling {
 			return 0
@@ -873,20 +878,9 @@ func appSetupWizardWindowProc(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
 		}
 		w.layout()
 		return 0
-	case 0x0400: // DM_GETDEFID used by IsDialogMessageW
-		if w.defaultID != 0 {
-			return (0x534B << 16) | uintptr(w.defaultID)
-		}
+	case 0x0400: // DM_GETDEFID, owner-drawn actions keep their own visual state
 		return 0
-	case 0x0401: // DM_SETDEFID
-		if id := int(wp); id != 0 && w.nav.page != appSetupWizardInstalling {
-			switch id {
-			case appSetupWizardBack, appSetupWizardNext, appSetupWizardCommit, appSetupWizardCancel, appSetupWizardFinish, appSetupWizardFolder:
-				if h := w.controls[id]; h != 0 && call("IsWindowVisible", h) != 0 && call("IsWindowEnabled", h) != 0 {
-					w.primary(id)
-				}
-			}
-		}
+	case 0x0401: // DM_SETDEFID, do not convert the owner-drawn button style
 		return 1
 	case appSetupWizardEvent:
 		w.pump()
@@ -902,33 +896,4 @@ func appSetupWizardWindowProc(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
 		}
 	}
 	return call("DefWindowProcW", hwnd, uintptr(m), wp, lp)
-}
-
-func appSetupWizardOpenFolder(path string) error {
-	base, err := appUpdateBasePath()
-	if err != nil || !strings.EqualFold(filepath.Clean(path), base) || appUpdateProtectedDir(base, false) != nil {
-		return errors.New("Папка установки XProxy не подтверждена")
-	}
-	// Ask Explorer to display the verified folder. Do not execute XProxy,
-	// explorer.exe, commands, or a ShellExecute file association elevated.
-	init, _, _ := appUpdateOle.NewProc("CoInitializeEx").Call(0, 2) // COINIT_APARTMENTTHREADED
-	if int32(init) < 0 {
-		return errors.New("Не удалось открыть Проводник из мастера")
-	}
-	defer appUpdateOle.NewProc("CoUninitialize").Call()
-	installed := filepath.Join(base, appUpdateInstalledName)
-	if appUpdatePathCheck(installed, false) != nil {
-		return errors.New("Файл установленного XProxy не подтверждён")
-	}
-	var pidl uintptr
-	hr, _, _ := shell.NewProc("SHParseDisplayName").Call(uintptr(unsafe.Pointer(utf(installed))), 0, uintptr(unsafe.Pointer(&pidl)), 0, 0)
-	if int32(hr) < 0 || pidl == 0 {
-		return fmt.Errorf("Путь к установленной программе не открыт в Проводнике (0x%08x)", uint32(hr))
-	}
-	defer appUpdateOle.NewProc("CoTaskMemFree").Call(pidl)
-	hr, _, _ = shell.NewProc("SHOpenFolderAndSelectItems").Call(pidl, 0, 0, 0)
-	if int32(hr) < 0 {
-		return fmt.Errorf("Проводник не открыл папку (0x%08x)", uint32(hr))
-	}
-	return nil
 }

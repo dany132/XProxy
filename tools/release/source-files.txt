@@ -34,6 +34,8 @@ app_legacy_cleanup_vendor_test.go
 app_legacy_cleanup_vendor_windows.go
 app_legacy_cleanup_windows.go
 app_legacy_cleanup_windows_test.go
+app_setup_desktop_windows.go
+app_setup_desktop_windows_test.go
 app_setup_fixtures_windows_test.go
 app_setup_intent_windows.go
 app_setup_link_windows.go
