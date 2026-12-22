@@ -340,12 +340,16 @@ func signedReleasePlan(source, dist, commit, notes string, pub ed25519.PublicKey
 		appendFile(setup, b)
 		appendFile(setup+".sig", proofSetup)
 	}
+	return releasePlanWithNotes(plan, notes)
+}
+
+func releasePlanWithNotes(plan releasePlan, notes string) (releasePlan, error) {
 	b, err := releaseReadFile(filepath.Dir(notes), filepath.Base(notes), 64<<10)
 	if err != nil || !utf8.Valid(b) || notesUnsafe.Match(b) || strings.TrimSpace(string(b)) == "" {
 		return releasePlan{}, errors.New("release notes are empty, malformed or include prohibited secret markers")
 	}
 	h := sha256.New()
-	fmt.Fprintf(h, "%s\n%s\n%s\n", publisherRepo, plan.tag, commit)
+	fmt.Fprintf(h, "%s\n%s\n%s\n", publisherRepo, plan.tag, plan.commit)
 	for _, f := range plan.files {
 		fmt.Fprintf(h, "%s\n%s\n", f.name, f.digest)
 	}
@@ -618,13 +622,14 @@ func (p publisherHTTP) publish(ctx context.Context, plan releasePlan) error {
 func runPublisher(args []string, out io.Writer, transport http.RoundTripper, auth func() (string, error)) error {
 	cmd := args[0]
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
-	var source, dist, commit, notes string
+	var source, dist, commit, notes, manualCleanup string
 	var dry bool
 	if cmd == "publish" {
 		fs.StringVar(&source, "source", "", "clean allowlisted source directory used to build the release")
 		fs.StringVar(&dist, "dist", "", "signed Windows x64 release directory")
 		fs.StringVar(&commit, "commit", "", "exact GitHub source commit SHA")
 		fs.StringVar(&notes, "notes", "", "UTF-8 release notes file")
+		fs.StringVar(&manualCleanup, "cleanup-package", "", "optional signed manual cleanup ZIP (requires detached signature and checksum next to it)")
 		fs.BoolVar(&dry, "check", false, "validate credentials, signed files, and source without GitHub writes")
 	}
 	if err := fs.Parse(args[1:]); err != nil {
@@ -643,6 +648,17 @@ func runPublisher(args []string, out io.Writer, transport http.RoundTripper, aut
 		plan, err = signedReleasePlan(source, dist, commit, notes, pub)
 		if err != nil {
 			return err
+		}
+		if manualCleanup != "" {
+			extra, err := cleanupExtraReleaseFiles(plan, manualCleanup, pub)
+			if err != nil {
+				return err
+			}
+			plan.files = append(plan.files, extra...)
+			plan, err = releasePlanWithNotes(plan, notes)
+			if err != nil {
+				return err
+			}
 		}
 	}
 	token, err := auth()

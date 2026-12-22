@@ -37,7 +37,7 @@ try {
     foreach($name in $paths) {
         if($name -cnotmatch '^(?:(?:tools/release|internal/setupbundle)/)?[.A-Za-z0-9_][A-Za-z0-9_.-]*$' -or
            $name -match '\.\.|(^|/)\.(?!gitignore$)' -or
-           ($binaryAllow -notcontains $name -and $name -ne '.gitignore' -and $name -notmatch '(?:\.(?:go|mod|md|cmd|ps1|txt)|^LICENSE)$')){
+           ($binaryAllow -notcontains $name -and $name -cne 'tools/release/cleanup-wrapper.windows.bat' -and $name -ne '.gitignore' -and $name -notmatch '(?:\.(?:go|mod|md|cmd|ps1|txt)|^LICENSE)$')){
             throw "Invalid path in public allowlist: $name"
         }
         $old=Join-Path $root $name

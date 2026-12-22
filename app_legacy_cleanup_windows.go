@@ -1,0 +1,699 @@
+//go:build windows
+
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"syscall"
+	"unsafe"
+)
+
+const (
+	appLegacyCleanupFlag       = "--xproxy-legacy-cleanup"
+	appLegacyCleanupRootName   = "XProxyCleanup"
+	appLegacyCleanupExeName    = "XProxyCleanup.exe"
+	appLegacyCleanupReportName = "cleanup-report.txt"
+	appLegacyCleanupRoleAsset  = "xproxy-cleanup-authorization-windows-amd64.json"
+)
+
+type appLegacyCleanupVendorStep struct {
+	Remove, Retain []string
+	Execute        func() (removed, retained []string, reboot bool, err error)
+	Prepare        func() (execute func() (removed, retained []string, reboot bool, err error), cleanup func(), err error)
+}
+
+// Only the special signed cleanup entry consumes this opt-in hook. The .22
+// Setup and normal full uninstaller do not use it.
+var appLegacyCleanupVendorPlanHook = func() (appLegacyCleanupVendorStep, error) {
+	return appLegacyCleanupVendorStep{Retain: []string{"Отдельный ProxiFyre, общий Windows Packet Filter и библиотеки Visual C++."}}, nil
+}
+
+type appLegacyCleanupSetupPlan struct {
+	base         string
+	mode         string // "", "installed", "stale-registration"
+	registration appLegacyCleanupRegistration
+	proof        appSetupProof
+	identity     syscall.ByHandleFileInformation
+	started      bool // already has a verified durable normal uninstall intent
+	unsafeKey    bool
+	orphan       []appLegacyCleanupOrphanArtifact
+}
+
+type appLegacyCleanupPlanState struct {
+	sid            string
+	setup          appLegacyCleanupSetupPlan
+	core           appFullUninstallCorePlanState
+	filter         appFullUninstallFilterPlanState
+	filterAllowed  bool
+	startupProof   string
+	vendor         appLegacyCleanupVendorStep
+	remove, retain []string
+}
+
+func appLegacyCleanupOnlyPlan(args []string) (bool, error) {
+	if len(args) == 0 {
+		return false, nil
+	}
+	if len(args) == 1 && args[0] == "--plan" {
+		return true, nil
+	}
+	return false, errors.New("Допустим только параметр --plan; пути и команды не принимаются")
+}
+
+func appLegacyCleanupVerifyOrigin(base, exe string) (string, error) {
+	root := filepath.Join(filepath.Dir(base), appLegacyCleanupRootName)
+	stage := filepath.Dir(exe)
+	if !strings.EqualFold(filepath.Dir(stage), root) || !appUpdateStagePattern.MatchString(filepath.Base(stage)) ||
+		!strings.EqualFold(filepath.Base(exe), appLegacyCleanupExeName) ||
+		appUpdateProtectedDir(root, false) != nil || appUpdateProtectedDir(stage, false) != nil {
+		return "", errors.New("Запускайте специальную очистку только из проверенной папки, созданной её BAT")
+	}
+	manifest, sig := filepath.Join(stage, appUpdateManifestAsset), filepath.Join(stage, appUpdateSignatureAsset)
+	role, roleSig := filepath.Join(stage, appLegacyCleanupRoleAsset), filepath.Join(stage, appLegacyCleanupRoleAsset+".sig")
+	for _, f := range []string{exe, manifest, sig, role, roleSig} {
+		if err := appUpdateVerifyPortableFile(f); err != nil {
+			return "", errors.New("Файл специальной очистки или его подпись не защищены")
+		}
+	}
+	m, err := appUpdateReadLocal(manifest, appUpdateMaxManifest)
+	if err != nil {
+		return "", err
+	}
+	s, err := appUpdateReadLocal(sig, 256)
+	if err != nil {
+		return "", err
+	}
+	proof, err := appSetupVerifyFileProof(exe, appSetupProof{m, s})
+	if err != nil || proof.Version != appVersion {
+		return "", errors.New("Подпись и версия специального инструмента очистки не подтверждены")
+	}
+	trust, err := configuredAppUpdate()
+	if err != nil {
+		return "", err
+	}
+	rawRole, e1 := appUpdateReadLocal(role, appUpdateMaxManifest)
+	roleSignature, e2 := appUpdateReadLocal(roleSig, 256)
+	if e1 != nil || e2 != nil || appLegacyCleanupVerifyRole(trust, proof, rawRole, roleSignature) != nil {
+		return "", errors.New("Специальное разрешение подписанного инструмента очистки не подтверждено")
+	}
+	return stage, nil
+}
+
+func appLegacyCleanupSetupSnapshot(base string) (appLegacyCleanupSetupPlan, error) {
+	p := appLegacyCleanupSetupPlan{base: base}
+	target := filepath.Join(base, appUpdateInstalledName)
+	present, err := appSetupIsOrdinary(target)
+	if err != nil {
+		return p, errors.New("Путь к установленному XProxy не подтверждён; ничего не удалено")
+	}
+	_, baseErr := os.Lstat(base)
+	baseOK := baseErr == nil && appUpdateProtectedDir(base, false) == nil
+	if baseErr != nil && !os.IsNotExist(baseErr) || present && !baseOK {
+		return p, errors.New("Защита папки установки XProxy не подтверждена")
+	}
+	var proof appSetupProof
+	if baseOK && !present {
+		p.orphan = appLegacyCleanupOrphanLauncher(base)
+	}
+	if baseOK {
+		if intent, e := appSetupReadIntent(base); e != nil || intent != nil {
+			return p, errors.New("Сначала завершите предыдущую установку XProxy")
+		}
+		proof, p.started, err = appSetupReadRemovalIntent(base)
+		if err != nil {
+			return p, errors.New("Не подтверждён предыдущий журнал удаления XProxy")
+		}
+	}
+	reg, regErr := appLegacyCleanupReadRegistration(base)
+	if regErr != nil {
+		p.unsafeKey = true
+		if present {
+			return p, errors.New("Установка XProxy есть, но её запись в реестре не подтверждена")
+		}
+		return p, nil
+	}
+	p.registration = reg
+	if !p.started && reg.version != "" {
+		proof = reg.proof
+	}
+	if !present && reg.version == "" {
+		return p, nil
+	}
+	trust, err := configuredAppUpdate()
+	if err != nil {
+		return p, err
+	}
+	m, err := verifyAppRelease(trust, proof.manifest, proof.signature)
+	if err != nil || reg.version != "" && reg.version != m.Version {
+		if present {
+			return p, errors.New("Подпись или версия установленного XProxy не подтверждена")
+		}
+		p.unsafeKey = reg.version != ""
+		return p, nil
+	}
+	p.proof = proof
+	if !present {
+		p.mode = "stale-registration"
+		return p, nil
+	}
+	physical, info, err := appSetupRemovalFileIdentity(target)
+	if err != nil || !strings.EqualFold(physical, `\\?\`+target) {
+		return p, errors.New("Физический путь установленного XProxy не подтверждён")
+	}
+	if _, err := appSetupVerifyFileProof(target, proof); err != nil {
+		return p, err
+	}
+	p.mode, p.identity = "installed", appFullUninstallCoreIdentity(info, false)
+	return p, nil
+}
+
+func appLegacyCleanupRemoveSetup(p appLegacyCleanupSetupPlan, stage string) error {
+	if p.mode == "" && len(p.orphan) == 0 {
+		return nil
+	}
+	now, err := appLegacyCleanupSetupSnapshot(p.base)
+	if err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(now, p) {
+		return errors.New("Подтверждённая установка XProxy изменилась во время очистки")
+	}
+	for _, artifact := range p.orphan {
+		if err := appLegacyCleanupRemoveOrphanArtifact(artifact); err != nil {
+			return err
+		}
+	}
+	if p.mode == "" {
+		return nil
+	}
+	if p.mode == "stale-registration" {
+		// The canonical executable is already absent, but the exact key
+		// still carries the verified signed XProxy release envelope.
+		if err := appLegacyCleanupRemoveRegistration(p.base, p.registration); err != nil {
+			return err
+		}
+		return appSetupFlushRegistrationArea()
+	}
+	if p.mode != "installed" {
+		return errors.New("Неподдерживаемое состояние установки XProxy")
+	}
+	if !p.started {
+		if err := appSetupWriteRemovalIntent(p.base, p.proof); err != nil {
+			return err
+		}
+	}
+	// The independently verified special helper already owns the idle
+	// guard. Keep the existing worker's durable intent and exact proof.
+	store := appSetupWindowsStore()
+	store.ownership = func(base string) (string, error) {
+		got, err := appLegacyCleanupReadRegistration(base)
+		if err != nil || !reflect.DeepEqual(got, p.registration) {
+			return "", errors.New("Проверенная запись XProxy изменилась во время удаления")
+		}
+		return got.version, nil
+	}
+	store.removeRegistration = func() error { return appLegacyCleanupRemoveRegistration(p.base, p.registration) }
+	removed, err := appSetupRemoveOwned(p.base, stage, store)
+	if err != nil {
+		return err
+	}
+	if !removed {
+		return errors.New("Windows ещё не подтвердила удаление XProxy")
+	}
+	return nil
+}
+
+func appLegacyCleanupPrepare(base, sid string) (appLegacyCleanupPlanState, error) {
+	p := appLegacyCleanupPlanState{sid: sid}
+	var err error
+	p.setup, err = appLegacyCleanupSetupSnapshot(base)
+	if err != nil {
+		return p, err
+	}
+	p.core, err = appLegacyCleanupCorePlan()
+	if err != nil {
+		return p, err
+	}
+	if p.core.paths.sid != sid {
+		return p, errors.New("Не подтверждена исходная учётная запись Windows")
+	}
+	if p.core.sharedMachine && (p.setup.mode != "" || len(p.setup.orphan) != 0) {
+		p.retain = append(p.retain, "Установка Windows может использоваться другой учётной записью; системные записи XProxy сохранены.")
+	} else {
+		switch p.setup.mode {
+		case "installed":
+			p.remove = append(p.remove, "Подтверждённая установленная копия XProxy и её собственная запись установки.")
+		case "stale-registration":
+			p.remove = append(p.remove, "Оставшаяся подтверждённая запись XProxy в реестре Windows.")
+		}
+		if len(p.setup.orphan) != 0 {
+			p.remove = append(p.remove, "Сохранившийся подтверждённый деинсталлятор и его запись.")
+		}
+	}
+	if p.setup.unsafeKey {
+		p.retain = append(p.retain, "Запись в реестре не подтверждена как XProxy.")
+	}
+	p.remove, p.retain = append(p.remove, p.core.Remove...), append(p.retain, p.core.Retain...)
+	var startupRetained bool
+	p.startupProof, startupRetained = appLegacyCleanupStartupProof(sid)
+	if p.startupProof != "" {
+		p.remove = append(p.remove, "Подтверждённая задача автозапуска текущей учётной записи после штатного отключения.")
+	} else if startupRetained {
+		p.retain = append(p.retain, "Задача автозапуска: удаление не подтверждено; доказанная задача может быть только отключена.")
+	}
+	p.filterAllowed = !p.core.sharedMachine
+	if p.filterAllowed {
+		p.filter, err = appFullUninstallFilterPlan()
+		if err != nil {
+			return p, err
+		}
+		p.remove, p.retain = append(p.remove, p.filter.Remove...), append(p.retain, p.filter.Retain...)
+	} else {
+		p.retain = append(p.retain, "Встроенный фильтр может использоваться другой учётной записью; он сохранён.")
+	}
+	p.retain = append(p.retain, "Другие учётные записи, ручные архивы и не подтверждённые переносные файлы.")
+	if p.core.sharedMachine {
+		p.vendor.Retain = append(p.vendor.Retain, "Общие пакеты сохранены: область других учётных записей не подтверждена.")
+		return p, nil
+	}
+	p.vendor, err = appLegacyCleanupVendorPlanHook()
+	return p, err
+}
+
+type appLegacyCleanupSteps struct {
+	identity     func() error
+	machineScope func() error
+	filter       func() error
+	core         func() error
+	startup      func() error
+	setup        func() error
+}
+
+func appLegacyCleanupRunSteps(steps appLegacyCleanupSteps, vendor appLegacyCleanupVendorStep) (string, error) {
+	var report strings.Builder
+	for _, s := range []struct {
+		name    string
+		run     func() error
+		machine bool
+	}{{"Встроенный сетевой фильтр", steps.filter, true}, {"Локальные данные и компоненты XProxy", steps.core, false},
+		{"Задача автозапуска текущей учётной записи", steps.startup, false}, {"Установка и отдельная запись XProxy", steps.setup, true}} {
+		if s.run == nil {
+			continue
+		}
+		if err := steps.identity(); err != nil {
+			return report.String(), err
+		}
+		if s.machine && steps.machineScope != nil {
+			if err := steps.machineScope(); err != nil {
+				return report.String(), err
+			}
+		}
+		if err := s.run(); err != nil {
+			return report.String(), fmt.Errorf("%s: %w", s.name, err)
+		}
+		fmt.Fprintf(&report, "%s: проверенная часть обработана.\n", s.name)
+	}
+	if vendor.Execute != nil {
+		if err := steps.identity(); err != nil {
+			return report.String(), err
+		}
+		if steps.machineScope != nil {
+			if err := steps.machineScope(); err != nil {
+				return report.String(), err
+			}
+		}
+		removed, retained, reboot, err := vendor.Execute()
+		appLegacyCleanupWriteList(&report, "Пакеты поставщика удалены", removed)
+		appLegacyCleanupWriteList(&report, "Пакеты поставщика сохранены", retained)
+		if reboot {
+			report.WriteString("Для завершения поставщик запросил перезагрузку. Сам очиститель не запускает перезагрузку.\n")
+		}
+		return report.String(), err
+	}
+	return report.String(), nil
+}
+
+func appLegacyCleanupWriteList(w io.Writer, title string, items []string) {
+	fmt.Fprintf(w, "%s:\n", title)
+	if len(items) == 0 {
+		fmt.Fprintln(w, "  Нет.")
+	}
+	for _, item := range items {
+		fmt.Fprintf(w, "  • %s\n", appLegacyCleanupSafeReportLine(item))
+	}
+}
+
+func appLegacyCleanupPlanText(p appLegacyCleanupPlanState) string {
+	var out strings.Builder
+	appLegacyCleanupWriteList(&out, "Подтверждённая очистка XProxy", p.remove)
+	appLegacyCleanupWriteList(&out, "Штатная очистка не затрагивает", p.retain)
+	appLegacyCleanupWriteList(&out, "Отдельные пакеты поставщика", p.vendor.Remove)
+	appLegacyCleanupWriteList(&out, "Отдельная очистка сохраняет", p.vendor.Retain)
+	return out.String()
+}
+
+func appLegacyCleanupApply(base, stage string, planOnly bool) (string, error) {
+	sid, err := startupUser()
+	if err != nil {
+		return "", errors.New("Откройте очистку в той же учётной записи Windows, из которой запущен рабочий стол")
+	}
+	close, err := appSetupIdleGuard(base)
+	if err != nil {
+		return "", err
+	}
+	defer close()
+	p, err := appLegacyCleanupPrepare(base, sid)
+	if err != nil {
+		return "", err
+	}
+	text := appLegacyCleanupPlanText(p)
+	if planOnly {
+		return "Только проверка: ничего не изменено.\n\n" + text, nil
+	}
+	steps := appLegacyCleanupSteps{
+		identity: func() error {
+			user, err := startupUser()
+			if err != nil || user != sid || user != p.sid {
+				return errors.New("Не подтверждена прежняя учётная запись XProxy")
+			}
+			if err := appFullUninstallCoreBlockJournal(filepath.Join(p.core.paths.local, "browser-proxy-recovery.dpapi"),
+				filepath.Join(p.core.paths.root, "session.json"), filterUpdateJournalPath(p.core.paths.root), externalFilterJournal(p.core.paths.root)); err != nil {
+				return err
+			}
+			return nil
+		},
+		machineScope: func() error {
+			current := appFullUninstallCoreReadStartup(sid)
+			if p.core.sharedMachine || current.other || current.unknown {
+				return errors.New("Не подтверждена область очистки для других учётных записей; системные компоненты сохранены")
+			}
+			return nil
+		},
+		core: func() error { return appLegacyCleanupCoreExecute(p.core) },
+	}
+	if !p.core.sharedMachine && (p.setup.mode != "" || len(p.setup.orphan) != 0) {
+		steps.setup = func() error { return appLegacyCleanupRemoveSetup(p.setup, stage) }
+	}
+	if p.filterAllowed && p.filter.proof != nil {
+		steps.filter = func() error {
+			fresh, err := appLegacyCleanupCorePlan()
+			if err != nil {
+				return err
+			}
+			if fresh.sharedMachine || !reflect.DeepEqual(fresh, p.core) {
+				return errors.New("Состав пользователей или план штатной очистки изменился")
+			}
+			return appFullUninstallFilterExecute(p.filter)
+		}
+	}
+	if p.startupProof != "" {
+		steps.startup = func() error { return appLegacyCleanupRemoveStartup(sid, p.startupProof) }
+	}
+	vendor, cleanup, err := appLegacyCleanupPrepareVendorForApply(steps, p.vendor)
+	if cleanup != nil {
+		defer cleanup()
+	}
+	if err != nil {
+		return text + "\nОчистка не началась; установленные файлы и настройки не изменены.\n", err
+	}
+	done, err := appLegacyCleanupRunSteps(steps, vendor)
+	return text + "\nРезультат:\n" + done, err
+}
+
+func appLegacyCleanupPrepareVendorForApply(steps appLegacyCleanupSteps, vendor appLegacyCleanupVendorStep) (appLegacyCleanupVendorStep, func(), error) {
+	if vendor.Prepare == nil {
+		if vendor.Execute != nil {
+			return vendor, nil, errors.New("Поставщик не подтвердил предварительную подготовку")
+		}
+		return vendor, nil, nil
+	}
+	if err := steps.identity(); err != nil {
+		return vendor, nil, err
+	}
+	if err := steps.machineScope(); err != nil {
+		return vendor, nil, err
+	}
+	run, cleanup, err := vendor.Prepare()
+	if err != nil {
+		return vendor, cleanup, err
+	}
+	if run == nil {
+		return vendor, cleanup, errors.New("Поставщик не подтвердил подготовку очистки")
+	}
+	vendor.Execute = run
+	return vendor, cleanup, nil
+}
+
+// Returns a process status for the explicit BAT. Neither this worker nor
+// --plan requests elevation from a writable path; an independently trusted
+// staging launcher has already elevated before starting it.
+func appLegacyCleanupDispatch(args []string) int {
+	if !admin() {
+		return 2
+	}
+	base, err := appUpdateBasePath()
+	if err != nil {
+		return 2
+	}
+	stage, err := appLegacyCleanupVerifyOrigin(base, ownExe)
+	if err != nil {
+		return 2
+	}
+	only, argErr := appLegacyCleanupOnlyPlan(args)
+	// Reserve the private report before any effect, never overwrite a file
+	// supplied by a prior run. The trusted BAT uses a fresh random stage.
+	report, err := appLegacyCleanupCreatePrivateReport(filepath.Join(stage, appLegacyCleanupReportName))
+	if err != nil {
+		return 2
+	}
+	defer report.Close()
+	var out string
+	err = argErr
+	if err == nil {
+		out, err = appLegacyCleanupApply(base, stage, only)
+	}
+	if err != nil {
+		out += "\nОчистка не завершена: " + appLegacyCleanupSafeFailure(err) + "\n"
+	}
+	if _, writeErr := report.WriteString(out); writeErr != nil || report.Sync() != nil {
+		return 1
+	}
+	if err != nil {
+		return 1
+	}
+	return 0
+}
+
+type appLegacyCleanupOrphanArtifact struct {
+	path     string
+	identity syscall.ByHandleFileInformation
+	manifest *appReleaseManifest
+	digest   string
+}
+
+// Accept a leftover launcher only with the protected, signed Setup receipt.
+// The name Uninstall.exe alone, even at the canonical location, is not proof.
+func appLegacyCleanupOrphanLauncher(base string) []appLegacyCleanupOrphanArtifact {
+	launcher, receipt := appSetupOwnedLauncherPaths(base)
+	if receipt != filepath.Join(base, appSetupUninstallLauncherProof) {
+		return nil
+	}
+	if _, err := appSetupReadLauncherReceipt(base); err != nil || fullFilterSafeMember(receipt, false) != nil {
+		return nil
+	}
+	raw, err := appUpdateReadLocal(receipt, 32<<10)
+	if err != nil {
+		return nil
+	}
+	canonical, info, err := appSetupRemovalFileIdentity(receipt)
+	if err != nil || !strings.EqualFold(canonical, `\\?\`+receipt) {
+		return nil
+	}
+	receiptProof := appLegacyCleanupOrphanArtifact{path: receipt, identity: appFullUninstallCoreIdentity(info, false), digest: filterFingerprintBytes(raw)}
+	if launcher == "" {
+		return []appLegacyCleanupOrphanArtifact{receiptProof}
+	}
+	if launcher != filepath.Join(base, appSetupUninstallLauncherName) {
+		return nil
+	}
+	proofs, err := appSetupReadLauncherReceipt(base)
+	if err != nil {
+		return nil
+	}
+	m, _, err := appSetupLauncherFileProof(launcher, proofs)
+	if err != nil {
+		return nil
+	}
+	canonical, info, err = appSetupRemovalFileIdentity(launcher)
+	if err != nil || !strings.EqualFold(canonical, `\\?\`+launcher) {
+		return nil
+	}
+	return []appLegacyCleanupOrphanArtifact{{path: launcher, identity: appFullUninstallCoreIdentity(info, false), manifest: &m}, receiptProof}
+}
+
+func appLegacyCleanupRemoveOrphanArtifact(a appLegacyCleanupOrphanArtifact) error {
+	return fullFilterRemoveMember(a.path, false, func(file *os.File) error {
+		var actual syscall.ByHandleFileInformation
+		if err := syscall.GetFileInformationByHandle(syscall.Handle(file.Fd()), &actual); err != nil ||
+			appFullUninstallCoreIdentity(actual, false) != appFullUninstallCoreIdentity(a.identity, false) {
+			return errors.New("Файл отдельного деинсталлятора XProxy был заменён")
+		}
+		if a.manifest != nil {
+			return validateAppUpdateFile(file, *a.manifest)
+		}
+		b, err := io.ReadAll(io.LimitReader(file, (32<<10)+1))
+		if err != nil || len(b) > 32<<10 || filterFingerprintBytes(b) != a.digest {
+			return errors.New("Запись отдельного деинсталлятора XProxy изменилась")
+		}
+		return nil
+	})
+}
+
+func appLegacyCleanupCorePaths() (appFullUninstallCorePaths, error) {
+	// Native token profile, validated current interactive SID and canonical
+	// unredirected known LocalAppData still come from the normal uninstaller.
+	p, err := appFullUninstallCorePathsNow(false)
+	if err != nil {
+		return p, err
+	}
+	local := filepath.Dir(p.local)
+	profile := filepath.Dir(filepath.Dir(local))
+	for _, parent := range []string{profile, local} {
+		if err := appLegacyCleanupCheckProfileOwner(parent, true, p.sid); err != nil {
+			return p, err
+		}
+	}
+	p.purgeProfiles = true
+	return p, nil
+}
+
+func appLegacyCleanupCoreOps() appFullUninstallCoreOps {
+	ops := appFullUninstallCoreWindowsOps()
+	ops.scan = func(p appFullUninstallCorePaths) (appFullUninstallCoreInventory, error) {
+		return appFullUninstallCoreScan(p, appFullUninstallCoreReadStartup, verifyBootstrapFilterRoot,
+			appLegacyCleanupCheckProfileOwner, appFullUninstallCoreVerifyPackage)
+	}
+	ops.remove = func(item appFullUninstallCoreItem) error {
+		if item.ownerSID == "" {
+			return appFullUninstallCoreRemove(item)
+		}
+		h, info, closeAll, err := appFullUninstallCoreOpenAccess(item.path, item.dir, true, true, false)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if closeAll != nil {
+				closeAll()
+			}
+		}()
+		if appFullUninstallCoreIdentity(info, item.dir) != item.info {
+			return errors.New("Файл профиля XProxy был заменён")
+		}
+		if err := appLegacyCleanupProfileOwner(h, item.ownerSID); err != nil {
+			return err
+		}
+		yes := byte(1)
+		r, _, winErr := kernel.NewProc("SetFileInformationByHandle").Call(uintptr(h), 4, uintptr(unsafe.Pointer(&yes)), 1)
+		if r == 0 {
+			return winErr
+		}
+		closeAll()
+		closeAll = nil
+		if _, err := os.Lstat(item.path); !os.IsNotExist(err) {
+			return errors.New("Windows ещё не подтвердила удаление файла профиля XProxy")
+		}
+		return nil
+	}
+	return ops
+}
+
+func appLegacyCleanupCorePlan() (appFullUninstallCorePlanState, error) {
+	paths, err := appLegacyCleanupCorePaths()
+	if err != nil {
+		return appFullUninstallCorePlanState{}, err
+	}
+	return appFullUninstallCorePlanWith(paths, appLegacyCleanupCoreOps())
+}
+
+func appLegacyCleanupCoreExecute(plan appFullUninstallCorePlanState) error {
+	paths, err := appLegacyCleanupCorePaths()
+	if err != nil {
+		return err
+	}
+	if paths != plan.paths {
+		return errors.New("Не подтверждена прежняя учётная запись или локальный профиль XProxy")
+	}
+	return appFullUninstallCoreExecuteWith(plan, appLegacyCleanupCoreOps())
+}
+
+func appLegacyCleanupCheckProfileOwner(path string, dir bool, sid string) error {
+	h, _, closeFile, err := appFullUninstallCoreOpenAccess(path, dir, false, true, false)
+	if err != nil {
+		return err
+	}
+	defer closeFile()
+	return appLegacyCleanupProfileOwner(h, sid)
+}
+
+func appLegacyCleanupProfileOwner(h syscall.Handle, sid string) error {
+	want, err := syscall.StringToSid(sid)
+	if err != nil {
+		return errStartupIdentityUnknown
+	}
+	n, _, _ := appUpdateSecurity.NewProc("GetLengthSid").Call(uintptr(unsafe.Pointer(want)))
+	if n < 8 || n > 68 {
+		return errStartupIdentityUnknown
+	}
+	current := unsafe.Slice((*byte)(unsafe.Pointer(want)), int(n))
+	sd, err := bootstrapRootSecurity(h)
+	if err != nil {
+		return err
+	}
+	defer kernel.NewProc("LocalFree").Call(sd)
+	owner, acl, _ := appUpdateACLParts(sd)
+	if owner == 0 {
+		return errors.New("Владелец данных текущего профиля не подтверждён")
+	}
+	equal, _, _ := appUpdateSecurity.NewProc("EqualSid").Call(owner, uintptr(unsafe.Pointer(want)))
+	if equal == 0 && !bootstrapOwnerTrusted(owner) || !appLegacyCleanupProfileACL(acl, current) {
+		return errors.New("Данные XProxy доступны на запись другой учётной записи, они сохранены")
+	}
+	runtime.KeepAlive(want)
+	return nil
+}
+
+func appLegacyCleanupProfileACL(acl, current []byte) bool {
+	// File/write/EA/delete-child/attributes and the rights to take or
+	// change owner/DACL. Other principals may have read-only access.
+	const mutate = 0x00000156 | 0x000d0000 | 0x02000000 | 0x50000000
+	if len(acl) < 8 || len(current) < 8 {
+		return false
+	}
+	n := int(binary.LittleEndian.Uint16(acl[4:6]))
+	for off, i := 8, 0; i < n; i++ {
+		if off > len(acl)-8 {
+			return false
+		}
+		size := int(binary.LittleEndian.Uint16(acl[off+2 : off+4]))
+		if size < 16 || off+size > len(acl) || acl[off] > 1 {
+			return false
+		}
+		if acl[off] == 0 && binary.LittleEndian.Uint32(acl[off+4:off+8])&mutate != 0 {
+			sid := acl[off+8 : off+size]
+			if !bytes.Equal(sid, current) && !bootstrapTrustedSID(sid) {
+				return false
+			}
+		}
+		off += size
+	}
+	return true
+}

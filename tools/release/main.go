@@ -48,11 +48,14 @@ func main() {
 
 func run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: release keygen|pubkey|build|check-auth|publish [flags]")
+		return errors.New("usage: release keygen|pubkey|build|cleanup-package|check-auth|publish [flags]")
 	}
 	cmd := args[0]
 	if cmd == "check-auth" || cmd == "publish" {
 		return runPublisher(args, out, nil, readPublisherCredential)
+	}
+	if cmd == "cleanup-package" {
+		return runCleanupPackage(args[1:], out)
 	}
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	key := fs.String("key", "", "DPAPI key file outside the source and build folders")

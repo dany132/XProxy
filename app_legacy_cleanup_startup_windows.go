@@ -1,0 +1,96 @@
+//go:build windows
+
+package main
+
+import (
+	"errors"
+	"strings"
+)
+
+// Special Cleanup only: immutability outside SYSTEM/BA is required to
+// use the scheduler's name-based DeleteTask; legacy uncertain tasks only
+// get the ordinary in-place disable.
+const appLegacyCleanupStartupProofPS = `
+function ProtectedLegacyTaskObject($thing) {
+    $raw = $thing.GetSecurityDescriptor(5)
+    $sd = [Security.AccessControl.RawSecurityDescriptor]::new([string]$raw)
+    $trusted = @('S-1-5-18','S-1-5-32-544')
+    if (!$sd.Owner -or $sd.Owner.Value -cnotin $trusted -or !$sd.DiscretionaryAcl) { return $false }
+    # Write/add/rename/delete plus ability to modify owner or DACL.
+    $mutate = 0x520D0156
+    foreach ($ace in $sd.DiscretionaryAcl) {
+        if ($ace -isnot [Security.AccessControl.CommonAce]) { return $false }
+        if ($ace.AceQualifier -eq 'AccessAllowed' -and ($ace.AccessMask -band $mutate) -ne 0 -and
+            $ace.SecurityIdentifier.Value -cnotin $trusted) { return $false }
+    }
+    return $true
+}
+function LegacyStartupFingerprint($candidate) {
+    ConfirmTask $candidate
+    if (!$candidate) { return 'absent' }
+    if (!(ProtectedLegacyTaskObject $candidate) -or !(ProtectedLegacyTaskObject $root)) { return 'retained' }
+    $settings = [System.Xml.XmlReaderSettings]::new()
+    $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+    $settings.XmlResolver = $null
+    $settings.MaxCharactersInDocument = 262144
+    $source = [System.IO.StringReader]::new([string]$candidate.Xml)
+    try {
+        $reader = [System.Xml.XmlReader]::Create($source, $settings)
+        try {
+            $xml = [System.Xml.XmlDocument]::new()
+            $xml.XmlResolver = $null
+            $xml.Load($reader)
+        } finally { $reader.Dispose() }
+    } finally { $source.Dispose() }
+    $ns = [System.Xml.XmlNamespaceManager]::new($xml.NameTable)
+    $ns.AddNamespace('t','http://schemas.microsoft.com/windows/2004/02/mit/task')
+    $enabled = $xml.SelectNodes('/t:Task/t:Settings/t:Enabled', $ns)
+    if ($enabled.Count -gt 1) { throw 'Unexpected task enable state' }
+    if ($enabled.Count -eq 1) { [void]$enabled[0].ParentNode.RemoveChild($enabled[0]) }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $sep = [string][char]10
+        $raw = [Text.Encoding]::UTF8.GetBytes($xml.OuterXml + $sep + $candidate.GetSecurityDescriptor(5) + $sep + $root.GetSecurityDescriptor(5))
+        return [BitConverter]::ToString($sha.ComputeHash($raw)).Replace('-','').ToLowerInvariant()
+    } finally { $sha.Dispose() }
+}
+`
+
+func appLegacyCleanupStartupProof(sid string) (string, bool) {
+	out, err := appFullUninstallCoreStartupPS(sid, appLegacyCleanupStartupProofPS+"\nLegacyStartupFingerprint $task\n")
+	if err != nil {
+		return "", true // don't delete an unconfirmed task
+	}
+	state := strings.TrimSpace(string(out))
+	if state == "absent" {
+		return "", false
+	}
+	if !appUpdateDigestPattern.MatchString(state) {
+		return "", true
+	}
+	return state, false
+}
+
+func appLegacyCleanupRemoveStartup(sid, proof string) error {
+	if !appUpdateDigestPattern.MatchString(proof) {
+		return errors.New("Не подтверждена задача автозапуска XProxy")
+	}
+	out, err := appFullUninstallCoreStartupPS(sid, appLegacyCleanupStartupProofPS+"\n$approved = '"+proof+"'\n"+`
+$stage = 'validate'
+if (!$task -or $task.Enabled -or (LegacyStartupFingerprint $task) -cne $approved) {
+    throw 'Task changed or was not disabled'
+}
+$stage = 'remove'
+$fresh = ReadExactTask
+if (!$fresh -or $fresh.Enabled -or (LegacyStartupFingerprint $fresh) -cne $approved -or
+    $fresh.GetInstances(0).Count -ne 0) { throw 'Task changed or is running' }
+$root.DeleteTask($taskName, 0)
+$stage = 'verify'
+if (ReadExactTask) { throw 'Task was not removed' }
+'absent'
+`)
+	if err != nil || strings.TrimSpace(string(out)) != "absent" {
+		return errors.New("Автозапуск изменился или Планировщик не подтвердил удаление задачи XProxy")
+	}
+	return nil
+}
