@@ -99,14 +99,23 @@ func appUpdatePrepareGitHubPortable(ctx context.Context, installedBase string, t
 
 func appUpdatePrepareGitHubPortableWith(ctx context.Context, client *http.Client, installedBase string, trust appUpdateTrust, r appRelease,
 	write func(*os.File, appReleaseManifest) error, storage appUpdatePortableStorage, holdParents func(string) (func(), error)) (string, error) {
-	if !appReleaseIsGitHubPortable(r.Version) || len(r.signature) != 0 || r.tag != "v"+r.Version ||
+	current, currentOK := parseAppReleaseVersion(appVersion)
+	next, nextOK := parseAppReleaseVersion(r.Version)
+	if !currentOK || !nextOK || (current[3] == 1_000_000_000 && next[3] != current[3]) ||
+		!appReleaseIsGitHubPortable(r.Version) || len(r.signature) != 0 || r.tag != "v"+r.Version ||
 		!appIsNewer(r.Version, appVersion) {
 		return "", errors.New("недопустимый выпуск переносного XProxy")
 	}
 	proofCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	m, err := verifyAppGitHubRelease(proofCtx, client, trust, r.manifest)
 	cancel()
-	if err != nil || m != r.appReleaseManifest {
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if err != nil {
+		return "", err
+	}
+	if m != r.appReleaseManifest {
 		return "", errors.New("описание файла на GitHub изменилось; повторите проверку обновления")
 	}
 	// The receipt obtained from HTTPS is meaningful offline only inside a

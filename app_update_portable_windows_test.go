@@ -9,6 +9,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -339,5 +341,36 @@ func TestAppUpdateGitHubPortableStageRechecksOfficialTagBeforeAnyWrite(t *testin
 	}
 	if len(requests) != 2 || requests[1] != exact {
 		t.Fatalf("unexpected extra request to previous version: %v", requests)
+	}
+}
+
+func TestAppUpdateGitHubPortableStageRejectsPreviewAndReportsRateLimit(t *testing.T) {
+	base := filepath.Join(t.TempDir(), appUpdateInstalledDir)
+	trust := appUpdateTrust{repo: "dany132/XProxy"}
+	payload := appUpdateSetupFixturePE(t, 84)
+	requests := 0
+	client := &http.Client{Transport: appUpdateTestTransport(func(req *http.Request) (*http.Response, error) {
+		requests++
+		return &http.Response{StatusCode: 403, Header: http.Header{"X-Ratelimit-Remaining": []string{"0"}}, Body: io.NopCloser(strings.NewReader(""))}, nil
+	})}
+	hold := func(string) (func(), error) { t.Fatal("bad metadata reached protected storage"); return nil, nil }
+	write := func(*os.File, appReleaseManifest) error { t.Fatal("bad metadata reached download"); return nil }
+	for _, version := range []string{"1.0.0-preview.1", "1.0.0"} {
+		official := appTestGitHubPortableRelease(trust, version, payload)
+		m, err := appGitHubPortableManifest(trust, official, version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := appRelease{appReleaseManifest: m, tag: "v" + version, manifest: appTestGitHubPortableJSON(t, m)}
+		stage, err := appUpdatePrepareGitHubPortableWith(context.Background(), client, base, trust, r, write, testPortableUpdateStorage, hold)
+		if err == nil || stage != "" {
+			t.Fatal("bad release accepted")
+		}
+		if version == "1.0.0-preview.1" && requests != 0 {
+			t.Fatal("stable app requested preview")
+		}
+		if version == "1.0.0" && (!errors.Is(err, errAppUpdateRateLimited) || requests != 1) {
+			t.Fatalf("rate-limit lost: %v requests=%d", err, requests)
+		}
 	}
 }
