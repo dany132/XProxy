@@ -249,15 +249,16 @@ func mockPlanForTag(tag string) releasePlan {
 }
 
 type publisherMock struct {
-	t              *testing.T
-	plan           releasePlan
-	release        *githubRelease
-	unsafeTag      bool
-	loseUpload     bool
-	assetStarter   bool
-	mismatchDigest bool
-	writes         int
-	patches        int
+	t                       *testing.T
+	plan                    releasePlan
+	release                 *githubRelease
+	unsafeTag               bool
+	loseUpload              bool
+	assetStarter            bool
+	mismatchDigest          bool
+	badDownloadPresentation string
+	writes                  int
+	patches                 int
 }
 
 func (f *publisherMock) roundTrip(req *http.Request) (*http.Response, error) {
@@ -317,7 +318,20 @@ func (f *publisherMock) roundTrip(req *http.Request) (*http.Response, error) {
 			req.Header.Get("Content-Type") != "application/octet-stream" || req.ContentLength != int64(len(b)) {
 			f.t.Fatal("unexpected upload")
 		}
-		a := githubAsset{want.name, "uploaded", want.digest, int64(len(b))}
+		label := releaseAssetLabel(p, want.name)
+		if req.URL.Query().Get("label") != label || (label == "" && req.URL.Query().Has("label")) {
+			f.t.Fatal("incorrect label or use of label instead of filename")
+		}
+		a := githubAsset{Name: want.name, State: "uploaded", Digest: want.digest, Size: int64(len(b)), Label: label,
+			BrowserDownloadURL: releaseAssetDownloadURL(p, want.name)}
+		if label != "" {
+			switch f.badDownloadPresentation {
+			case "label":
+				a.Label = "wrong label"
+			case "URL":
+				a.BrowserDownloadURL = "https://example.test/" + want.name
+			}
+		}
 		if f.assetStarter {
 			a.State = "starter"
 		}
@@ -398,5 +412,98 @@ func TestPublisherStableReleaseIsNotPreview(t *testing.T) {
 	c := publisherHTTP{publisherClient(publisherRoundTrip(mock.roundTrip)), "synthetic"}
 	if err := c.publish(context.Background(), mock.plan); err != nil || mock.patches != 1 || mock.release.Draft || mock.release.Prerelease || mock.writes != 7 {
 		t.Fatalf("stable release not verified as non-preview: %v", err)
+	}
+}
+
+func publisherUserDownloadsFixture() releasePlan {
+	p := mockPlanForTag("v0.7.25")
+	for _, name := range []string{
+		"XProxy-Setup-0.7.25-x64.exe", "XProxy-Setup-0.7.25-x64.exe.sig", "XProxy-Cleanup-0.7.25-x64.bat",
+	} {
+		raw := []byte("fixture " + name)
+		digest := sha256.Sum256(raw)
+		p.files = append(p.files, releaseFile{name, raw, "sha256:" + hex.EncodeToString(digest[:])})
+	}
+	return p
+}
+
+func TestPublisherDownloadLinksAndTechnicalSection(t *testing.T) {
+	notes := filepath.Join(t.TempDir(), "notes.md")
+	writeFixture(t, notes, []byte("Сначала сделайте резервную копию.\n"))
+	want := publisherUserDownloadsFixture()
+	planned, err := releasePlanWithNotes(want, notes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	top, details, ok := strings.Cut(planned.body, "<details>\n")
+	if !ok || !strings.HasPrefix(top, "## Скачать для Windows x64\n") || !strings.Contains(top, "Сначала сделайте резервную копию.") {
+		t.Fatal(planned.body)
+	}
+	const base = "https://github.com/dany132/XProxy/releases/download/v0.7.25/"
+	for _, pair := range []struct{ label, name string }{
+		{"Портативная версия", "XProxy-0.7.25-x64.exe"},
+		{"Установщик", "XProxy-Setup-0.7.25-x64.exe"},
+		{"Полная очистка (.bat)", "XProxy-Cleanup-0.7.25-x64.bat"},
+	} {
+		if !strings.Contains(top, "["+pair.label+"]("+base+pair.name+")") {
+			t.Fatalf("missing public download: %v", pair)
+		}
+	}
+	for _, name := range []string{"xproxy-update-windows-amd64.json", "xproxy-update-windows-amd64.json.sig", "XProxy-Setup-0.7.25-x64.exe.sig", "LICENSE", "THIRD_PARTY.md"} {
+		if strings.Contains(top, base+name+")") || !strings.Contains(details, base+name+")") {
+			t.Fatalf("technical link not collapsed: %s", name)
+		}
+	}
+	if strings.Contains(planned.body, ".zip") || !strings.Contains(details, "SHA-256 BAT: "+printableDigest(want.files[len(want.files)-1].digest)) ||
+		!strings.Contains(details, "</details>\n\n<!-- xproxy-release-publisher:v1 sha256:") {
+		t.Fatal(planned.body)
+	}
+	// The seven-asset plan is checked before the package is built. It must
+	// not present a broken link to an asset that has not been verified yet.
+	ordinary := want
+	ordinary.files = ordinary.files[:len(ordinary.files)-1]
+	plannedOrdinary, err := releasePlanWithNotes(ordinary, notes)
+	if err != nil || strings.Contains(plannedOrdinary.body, ".bat)") || plannedOrdinary.body == planned.body {
+		t.Fatalf("phantom BAT link: %v", err)
+	}
+	old, err := releasePlanWithNotes(mockPlanForTag("v0.7.24"), notes)
+	if err != nil || strings.Contains(old.body, "<details>") || !strings.HasPrefix(old.body, "Сначала сделайте резервную копию.") {
+		t.Fatalf("legacy publisher metadata changed: %v", err)
+	}
+}
+
+func TestPublisherChecksLabelsAndURLsBeforeAndAfterPublish(t *testing.T) {
+	p := publisherUserDownloadsFixture()
+	mock := publisherMock{t: t, plan: p}
+	c := publisherHTTP{publisherClient(publisherRoundTrip(mock.roundTrip)), "synthetic"}
+	if err := c.publish(context.Background(), p); err != nil || mock.patches != 1 || len(mock.release.Assets) != 8 {
+		t.Fatalf("new release metadata was not verified: %v", err)
+	}
+	for _, a := range mock.release.Assets {
+		switch a.Name {
+		case "XProxy-0.7.25-x64.exe", "XProxy-Setup-0.7.25-x64.exe", "XProxy-Cleanup-0.7.25-x64.bat":
+			if a.Label == "" || !strings.HasSuffix(a.BrowserDownloadURL, "/v0.7.25/"+a.Name) {
+				t.Fatalf("would change the visible name or direct URL: %+v", a)
+			}
+		default:
+			if a.Label != "" {
+				t.Fatalf("service asset was unexpectedly renamed: %+v", a)
+			}
+		}
+	}
+	for _, field := range []string{"label", "URL"} {
+		t.Run(field, func(t *testing.T) {
+			m := publisherMock{t: t, plan: p, badDownloadPresentation: field}
+			client := publisherHTTP{publisherClient(publisherRoundTrip(m.roundTrip)), "synthetic"}
+			if err := client.publish(context.Background(), p); err == nil || !m.release.Draft || m.patches != 0 {
+				t.Fatalf("changed %s must leave draft unpublished", field)
+			}
+		})
+	}
+	asset := &mock.release.Assets[2]
+	asset.Label = "Изменено на сервере"
+	writes := mock.writes
+	if err := c.publish(context.Background(), p); err == nil || mock.writes != writes {
+		t.Fatal("publisher replaced or accepted a changed published asset")
 	}
 }

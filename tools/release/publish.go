@@ -65,10 +65,9 @@ type gitTreeEntry struct {
 }
 
 type githubAsset struct {
-	Name   string
-	State  string
-	Digest string
-	Size   int64
+	Name, State, Digest, Label string
+	BrowserDownloadURL         string `json:"browser_download_url"`
+	Size                       int64
 }
 
 type githubRelease struct {
@@ -343,6 +342,96 @@ func signedReleasePlan(source, dist, commit, notes string, pub ed25519.PublicKey
 	return releasePlanWithNotes(plan, notes)
 }
 
+type releaseDownload struct {
+	name, label, detail string
+}
+
+func showReleaseDownloads(plan releasePlan) bool {
+	version := strings.TrimPrefix(plan.tag, "v")
+	if plan.preview || !canonicalVersion.MatchString(version) || strings.Contains(version, "-") {
+		return false
+	}
+	var major, minor, patch int
+	n, _ := fmt.Sscanf(version, "%d.%d.%d", &major, &minor, &patch)
+	// Preserve the exact descriptions and metadata of already published releases.
+	return n == 3 && (major > 0 || minor > 7 || minor == 7 && patch >= 25)
+}
+
+func releaseBATAssetName(plan releasePlan) string {
+	return "XProxy-Cleanup-" + strings.TrimPrefix(plan.tag, "v") + "-x64.bat"
+}
+
+func releasePrimaryDownloads(plan releasePlan) []releaseDownload {
+	if !showReleaseDownloads(plan) {
+		return nil
+	}
+	v := strings.TrimPrefix(plan.tag, "v")
+	return []releaseDownload{
+		{assetName(v), "Портативная версия", "без установки"},
+		{setupAssetName(v), "Установщик", "обычная установка Windows"},
+		{releaseBATAssetName(plan), "Полная очистка (.bat)", "отдельный ручной запуск; удаляет настройки и профили XProxy"},
+	}
+}
+
+func releaseAssetLabel(plan releasePlan, name string) string {
+	for _, d := range releasePrimaryDownloads(plan) {
+		if d.name == name {
+			return d.label
+		}
+	}
+	return ""
+}
+
+func releaseAssetDownloadURL(plan releasePlan, name string) string {
+	return "https://github.com/" + publisherRepo + "/releases/download/" + url.PathEscape(plan.tag) + "/" + url.PathEscape(name)
+}
+
+func verifyReleaseAsset(plan releasePlan, want releaseFile, got githubAsset) bool {
+	if got.Name != want.name || got.State != "uploaded" || got.Digest != want.digest || got.Size != int64(len(want.data)) {
+		return false
+	}
+	if label := releaseAssetLabel(plan, want.name); label != "" {
+		return got.Label == label && got.BrowserDownloadURL == releaseAssetDownloadURL(plan, want.name)
+	}
+	return true
+}
+
+func printableDigest(digest string) string {
+	return fmt.Sprintf("`%s`", strings.TrimPrefix(digest, "sha256:"))
+}
+
+func releaseDownloadText(plan releasePlan, notes string) string {
+	downloads := releasePrimaryDownloads(plan)
+	if len(downloads) == 0 {
+		return notes
+	}
+	files := make(map[string]bool, len(plan.files))
+	for _, f := range plan.files {
+		files[f.name] = true
+	}
+	var b strings.Builder
+	b.WriteString("## Скачать для Windows x64\n\n")
+	for _, d := range downloads {
+		if files[d.name] {
+			fmt.Fprintf(&b, "- **[%s](%s)** — %s.\n", d.label, releaseAssetDownloadURL(plan, d.name), d.detail)
+			delete(files, d.name)
+		}
+	}
+	b.WriteString("\n")
+	b.WriteString(notes)
+	b.WriteString("\n\n<details>\n<summary>Служебные файлы: подписи, контрольные суммы и лицензии</summary>\n\n")
+	b.WriteString("Для обычной установки или обновления отдельно скачивать их не нужно. Они остаются доступны в списке Assets; программа использует подписанный манифест для проверки обновлений.\n\n")
+	for _, f := range plan.files {
+		if files[f.name] {
+			fmt.Fprintf(&b, "- [%s](%s)\n", f.name, releaseAssetDownloadURL(plan, f.name))
+		} else if f.name == releaseBATAssetName(plan) {
+			fmt.Fprintf(&b, "\nSHA-256 BAT: %s. Подпись Ed25519 входит в файл BAT.\n\n", printableDigest(f.digest))
+		}
+	}
+	b.WriteString("\n</details>")
+	return b.String()
+}
+
 func releasePlanWithNotes(plan releasePlan, notes string) (releasePlan, error) {
 	b, err := releaseReadFile(filepath.Dir(notes), filepath.Base(notes), 64<<10)
 	if err != nil || !utf8.Valid(b) || notesUnsafe.Match(b) || strings.TrimSpace(string(b)) == "" {
@@ -354,7 +443,13 @@ func releasePlanWithNotes(plan releasePlan, notes string) (releasePlan, error) {
 		fmt.Fprintf(h, "%s\n%s\n", f.name, f.digest)
 	}
 	h.Write(b)
-	plan.body = strings.TrimSpace(strings.ReplaceAll(string(b), "\r\n", "\n")) + "\n\n<!-- xproxy-release-publisher:v1 sha256:" + hex.EncodeToString(h.Sum(nil)) + " -->"
+	body := strings.TrimSpace(strings.ReplaceAll(string(b), "\r\n", "\n"))
+	if showReleaseDownloads(plan) {
+		body = releaseDownloadText(plan, body)
+		fmt.Fprintln(h, "release-downloads:v1")
+		fmt.Fprintln(h, body)
+	}
+	plan.body = body + "\n\n<!-- xproxy-release-publisher:v1 sha256:" + hex.EncodeToString(h.Sum(nil)) + " -->"
 	return plan, nil
 }
 
@@ -516,7 +611,7 @@ func matchRelease(plan releasePlan, release githubRelease, draft bool) (map[stri
 	present := make(map[string]bool)
 	for _, asset := range release.Assets {
 		want, ok := local[asset.Name]
-		if !ok || present[asset.Name] || asset.State != "uploaded" || asset.Digest != want.digest || asset.Size != int64(len(want.data)) {
+		if !ok || present[asset.Name] || !verifyReleaseAsset(plan, want, asset) {
 			return nil, errors.New("release has an unexpected, partial or mismatching asset; no replacement")
 		}
 		present[asset.Name] = true
@@ -581,10 +676,13 @@ func (p publisherHTTP) publish(ctx context.Context, plan releasePlan) error {
 		}
 		var asset githubAsset
 		q := url.Values{"name": {want.name}}
+		if label := releaseAssetLabel(plan, want.name); label != "" {
+			q.Set("label", label)
+		}
 		if err := p.request(ctx, http.MethodPost, publisherUpload, path+"/assets", q, bytes.NewReader(want.data), "application/octet-stream", &asset); err != nil {
 			return fmt.Errorf("upload %s to release draft (rerun to reconcile): %w", want.name, err)
 		}
-		if asset.Name != want.name || asset.State != "uploaded" || asset.Digest != want.digest || asset.Size != int64(len(want.data)) {
+		if !verifyReleaseAsset(plan, want, asset) {
 			return fmt.Errorf("GitHub asset verification failed for %s; draft remains unpublished", want.name)
 		}
 	}
@@ -629,7 +727,7 @@ func runPublisher(args []string, out io.Writer, transport http.RoundTripper, aut
 		fs.StringVar(&dist, "dist", "", "signed Windows x64 release directory")
 		fs.StringVar(&commit, "commit", "", "exact GitHub source commit SHA")
 		fs.StringVar(&notes, "notes", "", "UTF-8 release notes file")
-		fs.StringVar(&manualCleanup, "cleanup-package", "", "optional signed manual cleanup ZIP (requires detached signature and checksum next to it)")
+		fs.StringVar(&manualCleanup, "cleanup-package", "", "optional signed manual cleanup BAT")
 		fs.BoolVar(&dry, "check", false, "validate credentials, signed files, and source without GitHub writes")
 	}
 	if err := fs.Parse(args[1:]); err != nil {
@@ -649,10 +747,16 @@ func runPublisher(args []string, out io.Writer, transport http.RoundTripper, aut
 		if err != nil {
 			return err
 		}
+		if plan.tag == "v0.7.25" && manualCleanup == "" {
+			return errors.New("XProxy 0.7.25 requires its separately signed manual cleanup BAT")
+		}
 		if manualCleanup != "" {
 			extra, err := cleanupExtraReleaseFiles(plan, manualCleanup, pub)
 			if err != nil {
 				return err
+			}
+			if plan.tag == "v0.7.25" && (len(extra) != 1 || extra[0].name != releaseBATAssetName(plan)) {
+				return errors.New("XProxy 0.7.25 requires exactly one separately signed BAT")
 			}
 			plan.files = append(plan.files, extra...)
 			plan, err = releasePlanWithNotes(plan, notes)
