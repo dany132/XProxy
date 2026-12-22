@@ -270,3 +270,46 @@ func TestXProxyGitHubPortableConfiguredWithoutSeparateSigningKey(t *testing.T) {
 		}
 	}
 }
+
+func TestXProxyGitHubPortableRateLimitOnlyOfficialAPI(t *testing.T) {
+	for _, tc := range []struct {
+		name, host, remaining string
+		status                int
+		wantRateLimit         bool
+	}{
+		{"exhausted API 403", "api.github.com", "0", 403, true},
+		{"API 429", "api.github.com", "", 429, true},
+		{"API 403 ordinary", "api.github.com", "17", 403, false},
+		{"API 403 no limit header", "api.github.com", "", 403, false},
+		{"API 500 not limit", "api.github.com", "0", 500, false},
+		{"binary 403", "github.com", "0", 403, false},
+		{"binary 429", "github.com", "", 429, false},
+		{"CDN 403", "release-assets.githubusercontent.com", "0", 403, false},
+		{"CDN 429", "objects.githubusercontent.com", "0", 429, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			c := &http.Client{Transport: appUpdateTestTransport(func(req *http.Request) (*http.Response, error) {
+				calls++
+				h := http.Header{}
+				if tc.remaining != "" {
+					h.Set("X-RateLimit-Remaining", tc.remaining)
+				}
+				// These untrusted headers/body may include arbitrary text and URLs.
+				h.Set("Retry-After", "do-not-disclose-SECRET")
+				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader("do-not-disclose-SECRET")), Header: h}, nil
+			})}
+			resp, err := appUpdateResponse(context.Background(), c, "https://"+tc.host+"/x", 4096)
+			if resp != nil || err == nil || calls != 1 || errors.Is(err, errAppUpdateRateLimited) != tc.wantRateLimit {
+				t.Fatalf("unexpected result or retried: %v %v %d", resp, err, calls)
+			}
+			want := fmt.Sprintf("GitHub вернул HTTP %d", tc.status)
+			if tc.wantRateLimit {
+				want = "GitHub временно ограничил запросы на обновление. Повторите позже"
+			}
+			if err.Error() != want {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}

@@ -41,6 +41,7 @@ const (
 )
 
 var (
+	errAppUpdateRateLimited     = errors.New("GitHub временно ограничил запросы на обновление. Повторите позже")
 	errAppUpdateDownloadStalled = errors.New("GitHub перестал передавать файл обновления")
 	errAppUpdateDownloadTimeout = errors.New("истекло общее время скачивания файла обновления")
 	errAppUpdateDownloadBroken  = errors.New("соединение прервалось до окончания скачивания файла обновления")
@@ -415,6 +416,13 @@ func appUpdateResponse(ctx context.Context, c *http.Client, link string, maxByte
 	}
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
+		// GitHub reports API quota exhaustion as 403 with Remaining: 0,
+		// or 429. Do not retry here or mislabel an ordinary CDN failure.
+		// Never echo response body, headers, or signed CDN URLs to the UI.
+		if req.URL.Host == "api.github.com" && (resp.StatusCode == http.StatusTooManyRequests ||
+			resp.StatusCode == http.StatusForbidden && strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining")) == "0") {
+			return nil, errAppUpdateRateLimited
+		}
 		return nil, fmt.Errorf("GitHub вернул HTTP %d", resp.StatusCode)
 	}
 	if resp.ContentLength > maxBytes {
