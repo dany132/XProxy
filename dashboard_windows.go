@@ -45,6 +45,7 @@ var mainSurfaceLabels map[uintptr]bool
 var mainSiteBrush, mainListBrush uintptr
 var mainRenderedLogo uintptr
 var mainRuleLabel uintptr
+var dashboardConnectHint uintptr
 var dashboardServerCaption, dashboardServerName uintptr
 var dashboardRouteCaption, dashboardRouteCounts uintptr
 var programSearchOpen, dashboardShowSites bool
@@ -85,6 +86,8 @@ func dashboardPosition(e mainLayoutItem) windowRect {
 			w += dx * 30 / 100
 		default:
 			switch e.hwnd {
+			case dashboardConnectHint:
+				w += dx * 30 / 100
 			case dashboardServerCaption, dashboardServerName:
 				x += dx * 30 / 100
 				w += dx * 27 / 100
@@ -367,6 +370,28 @@ func updateSiteCard() {
 }
 
 const dashboardStatusDisconnected = "Не подключено"
+
+// Keep the explanation in the existing connection card. It is also the
+// readiness predicate for the Connect button; do not make a missing NIC
+// filter a condition here because first Connect prepares that component.
+func dashboardConnectBlockHint(s State, busy, locked, recovery bool) string {
+	switch {
+	case locked:
+		return "Запуск заблокирован. См. журнал"
+	case recovery:
+		return "Требуется восстановление"
+	case busy:
+		return "Дождитесь завершения операции"
+	case len(s.Profiles) == 0:
+		return "Добавьте сервер"
+	case globalServer(s) == "":
+		return "Выберите сервер"
+	case !s.hasRoutes():
+		return "Добавьте программу или сайт"
+	default:
+		return ""
+	}
+}
 
 func updateDashboardStatus(routing bool) {
 	title := dashboardStatusDisconnected

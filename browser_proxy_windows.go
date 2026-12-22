@@ -111,8 +111,8 @@ func (t browserProxyTxn) startExpected(port int, expected *browserProxyState) er
 	return fmt.Errorf("Windows не приняла настройки системного прокси. Прежние параметры сохранены")
 }
 
-// Restore succeeds without writing if another program changed the settings. In
-// particular never replace a different proxy, PAC or bypass list under our lease.
+// An independent proxy or PAC is never overwritten. Only forget our
+// journal after confirming that the changed settings no longer use our proxy.
 func (t browserProxyTxn) restore() (bool, error) {
 	j, e := t.journal.load()
 	if e != nil {
@@ -137,6 +137,13 @@ func (t browserProxyTxn) restore() (bool, error) {
 	ours := (cur.Flags == j.Applied.Flags || cur.Flags == j.Before.Flags) &&
 		(cur.Server == j.Applied.Server || cur.Server == j.Before.Server)
 	if !ours {
+		if cur.Flags&browserProxyExplicit != 0 && cur.Server == j.Applied.Server {
+			// A foreign setting (for example PAC) can coexist with our
+			// explicit endpoint. Leave both its settings and our recovery
+			// record intact; the running core must not be stopped as if
+			// Windows had released the endpoint.
+			return false, fmt.Errorf("Windows по-прежнему использует адрес прокси XProxy (%s), но настройки изменены извне. Уберите этот адрес в настройках прокси Windows, не меняя другие параметры, и снова нажмите «Отключить».", j.Applied.Server)
+		}
 		return false, t.journal.remove()
 	}
 	// The mutable fields still belong to our transaction. Preserve any

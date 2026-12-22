@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -111,7 +112,7 @@ func appSpecialNDISMsiSource(sys, path string) (appSpecialNDISMsiIdentity, error
 
 func appSpecialNDISMsiDBProperty(msi *syscall.LazyDLL, db uint32, name string) (string, error) {
 	// All callers use fixed property names listed above, not external input.
-	query := "SELECT Value FROM Property WHERE Property='" + name + "'"
+	query := "SELECT `Value` FROM `Property` WHERE `Property`='" + name + "'"
 	var view, rec uint32
 	rc, _, _ := msi.NewProc("MsiDatabaseOpenViewW").Call(uintptr(db), uintptr(unsafe.Pointer(utf(query))), uintptr(unsafe.Pointer(&view)))
 	if rc != 0 || view == 0 {
@@ -238,6 +239,9 @@ func appSpecialNDISInstalledMsi(sys string) (*appSpecialNDISReceipt, bool, error
 // registered machine MSI that names this packet filter. No other product is
 // inspected beyond its product name; no raw installation paths are followed.
 func appSpecialNDISAlternateMsi(msi *syscall.LazyDLL) (bool, error) {
+	// Each Windows Installer enumeration must stay on the same thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	for index := uintptr(0); index < 32; index++ {
 		var id [39]uint16
 		rc, _, _ := msi.NewProc("MsiEnumRelatedProductsW").Call(uintptr(unsafe.Pointer(utf(appSpecialNDISUpgrade))), 0, index, uintptr(unsafe.Pointer(&id[0])))

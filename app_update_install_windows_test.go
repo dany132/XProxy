@@ -456,6 +456,23 @@ func TestAppUpdateStartupPortableRestorePrecedesLegacyForward(t *testing.T) {
 	}
 }
 
+func TestAppUpdateNewScheduledPathNeverForwardsLegacyWithoutReceipt(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "XProxyApp")
+	source := protectedStartupCopy(base)
+	for _, receipt := range []bool{false, true} {
+		checks := 0
+		if forwardAppUpdateStartupWith(base, source, func() bool {
+			checks++
+			return receipt
+		}, func() bool {
+			t.Fatal("new scheduled copy reached legacy installed executable")
+			return true
+		}) || checks != 1 {
+			t.Fatal("new scheduled copy failed to check its portable receipt")
+		}
+	}
+}
+
 func TestAppUpdateLegacyStartupRequiresIdenticalProtectedSignedBytes(t *testing.T) {
 	for _, name := range []string{"confirmed", "stale-same-length", "missing-proof", "wrong-version", "untrusted-source", "untrusted-target", "hard-linked-target"} {
 		t.Run(name, func(t *testing.T) {

@@ -348,7 +348,7 @@ func initializeAppUpdatePortableLaunchIdentity() {
 		return
 	}
 	base, e := appUpdateBasePath()
-	if e != nil || appUpdateModeForExecutable(ownExe, base) != appUpdatePortableMode || strings.EqualFold(ownExe, appUpdateScheduledCopy(base)) {
+	if e != nil || appUpdateModeForExecutable(ownExe, base) != appUpdatePortableMode || isStartupScheduledCopy(base, ownExe) {
 		return
 	}
 	_ = appUpdateWithPortableToken("", func(_ string) error {
@@ -383,7 +383,7 @@ func captureAppUpdatePortablePlan() (appUpdatePortablePlan, error) {
 		return out, errors.New("нет подписанного описания текущей версии")
 	}
 	out.Proof = *appUpdatePortableCurrentProof
-	if base, e := appUpdateBasePath(); e == nil && appUpdatePortableOriginPath == "" && strings.EqualFold(ownExe, appUpdateScheduledCopy(base)) {
+	if base, e := appUpdateBasePath(); e == nil && appUpdatePortableOriginPath == "" && isStartupScheduledCopy(base, ownExe) {
 		return out, errors.New("запустите XProxy из его исходной переносной папки, адрес которой не подтверждён")
 	}
 	err := appUpdateWithPortableToken("", func(sid string) error {

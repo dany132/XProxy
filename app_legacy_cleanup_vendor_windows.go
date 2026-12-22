@@ -7,9 +7,11 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -52,6 +54,41 @@ func legacyProxiInventory() (*externalFilterComponentUpdate, externalFilterStatu
 	return u, s, err
 }
 
+const legacyProxiUpgradeCode = "{309431B2-9478-43FE-8CB6-EB289306C64C}"
+const legacyProxiEngineComponent = "{C158A659-EB8F-57E4-A346-7105714DF32B}"
+
+type legacyProxiPackageFile struct {
+	p    externalFilterPackage
+	mode legacyProxiMode
+}
+
+type legacyProxiProof struct {
+	file                       legacyProxiPackageFile
+	resultExe, cache, cacheSHA string
+}
+
+func (f legacyProxiPackageFile) key() string {
+	if f.mode == legacyProxiMSIMode {
+		return f.p.product
+	}
+	return f.p.bundle
+}
+
+func (f legacyProxiPackageFile) spec() (name, url, digest string, size int64) {
+	if f.mode == legacyProxiBundleMode {
+		return f.p.filename(), f.p.url(), f.p.digest, f.p.size
+	}
+	name = "ProxiFyre-" + f.p.version + "-win-x64.msi"
+	url = "https://github.com/wiresock/proxifyre/releases/download/v" + f.p.version + "/" + name
+	switch f.p {
+	case externalFilterFrom:
+		return name, url, "63cb455ee755f291deda3ad4b2fbf3c7062e7dbc5c416b77dc3311a4bdfead4e", 2359296
+	case externalFilterTo:
+		return name, url, "1253e065d3521f9d2e8d6b5dd886b1445adaa50767c4d869ac53722c92b8228c", 2277376
+	}
+	return "", "", "", 0
+}
+
 func legacyProxiObserve() (appLegacyVendorObservation, error) {
 	u, s, err := legacyProxiInventory()
 	if err != nil {
@@ -61,135 +98,349 @@ func legacyProxiObserve() (appLegacyVendorObservation, error) {
 	if err != nil {
 		return appLegacyVendorObservation{}, err
 	}
+	deny := func(reason string) (appLegacyVendorObservation, error) {
+		return appLegacyVendorObservation{reason: appLegacyProxiLabel + ": " + reason + "; оставлен."}, nil
+	}
 	if s.hasService != (f != nil) {
-		return appLegacyVendorObservation{}, errors.New("Состояние службы ProxiFyre изменилось")
+		return deny("состояние службы изменилось во время проверки")
 	}
-	busy := s.facts.ProxiFyreGUI || s.facts.EngineProcess || s.facts.Installer
-	_, e := os.Lstat(filepath.Join(u.dir, "ProxiFyre.exe"))
-	engineAbsent := os.IsNotExist(e)
-	if e != nil && !engineAbsent {
-		return appLegacyVendorObservation{}, e
+	msi, err := appSpecialNDISMsiDLL(u.sys)
+	if err != nil {
+		return deny("Windows Installer недоступен")
 	}
-	productOld, productNew := u.msiProductState(externalFilterFrom.product), u.msiProductState(externalFilterTo.product)
-	if !busy && len(s.facts.Entries) == 0 && engineAbsent && productOld == -1 && productNew == -1 &&
-		(f == nil || fullFilterServiceLayout(u.root, *f)) {
-		return appLegacyVendorObservation{absent: true}, nil
+	var candidate externalFilterPackage
+	for _, p := range []externalFilterPackage{externalFilterFrom, externalFilterTo} {
+		machine, perUser, err := legacyProxiMSIScope(msi, p.product)
+		if err != nil {
+			return deny("Windows Installer не подтвердил контекст установки")
+		}
+		if perUser || machine && candidate != (externalFilterPackage{}) {
+			return deny("найдены несколько установок или пользовательская копия ProxiFyre")
+		}
+		if machine {
+			candidate = p
+		}
 	}
-	deny := appLegacyVendorObservation{reason: appLegacyProxiLabel + ": это не точная x64-установка из поддерживаемого комплекта 2.10.1/2.11.0, либо служба изменена, занята или имеет зависимости; оставлено."}
-	if f == nil || f.Start != 3 || f.Kind != 0x10 ||
+	alternate, err := legacyProxiAlternateMSI(msi, candidate.product)
+	if err != nil || alternate {
+		return deny("найдена или не исключена другая версия MSI ProxiFyre")
+	}
+	if candidate == (externalFilterPackage{}) {
+		_, e := os.Lstat(filepath.Join(u.dir, "ProxiFyre.exe"))
+		if !s.facts.ProxiFyreGUI && !s.facts.EngineProcess && !s.facts.Installer &&
+			len(s.facts.Entries) == 0 && os.IsNotExist(e) && (f == nil || fullFilterServiceLayout(u.root, *f)) {
+			return appLegacyVendorObservation{absent: true}, nil
+		}
+		return deny("обнаружены файлы, процессы или регистрация без штатного x64 MSI 2.10.1/2.11.0")
+	}
+	mode := legacyProxiRegistration(candidate, s.facts.Entries, filepath.Base)
+	if mode == 0 {
+		return deny("сведения о пакете в реестре не совпали с x64 MSI Windows Installer")
+	}
+	pkg := legacyProxiPackageFile{p: candidate, mode: mode}
+	knownDeny := func(reason string) (appLegacyVendorObservation, error) {
+		out, _ := deny(reason)
+		out.key = pkg.key() // A known product was found; do not report complete success.
+		return out, nil
+	}
+	if f == nil || f.Kind != 0x10 ||
 		f.Display != "ProxiFyre Service" || f.Description != "Routes selected Windows applications through configured SOCKS5 proxies." ||
 		!strings.EqualFold(f.Account, "LocalSystem") || !strings.EqualFold(f.Dependency, driverName) ||
-		!strings.EqualFold(f.Image, `"`+filepath.Join(u.dir, "ProxiFyre.exe")+`"`) ||
-		s.facts.Delayed != 0 || len(s.facts.Dependencies) != 1 {
-		return deny, nil
+		len(s.facts.Dependencies) != 1 || !strings.EqualFold(s.facts.Dependencies[0], driverName) ||
+		f.Start != s.facts.Start || !legacyProxiStartMatches(f.Start, s.facts.Delayed) {
+		return knownDeny("служба отсутствует или её конфигурация не соответствует официальному ProxiFyre")
 	}
-	exe := filepath.Join(u.dir, "ProxiFyre.exe")
-	if appSetupCommonDirectoryACL(u.dir, true) != nil || appSetupCheckExecutable(exe) != nil {
-		return deny, nil
+	proof, err := legacyProxiMSIProof(msi, u.sys, pkg)
+	if err != nil {
+		return knownDeny(err.Error())
 	}
-	p, err := u.registeredInstallation(s)
-	if err != nil || !(p == externalFilterFrom || p == externalFilterTo) || !legacyProxiMSIMachineOnly(u.sys, p) {
-		return deny, nil // No cache, uninstall string, or version supplied by ARP is executed.
+	if !strings.EqualFold(s.service.PathName, f.Image) ||
+		(!strings.EqualFold(f.Image, "\""+proof.resultExe+"\"") &&
+			(strings.ContainsAny(proof.resultExe, " \t") || !strings.EqualFold(f.Image, proof.resultExe))) {
+		return knownDeny("путь службы не совпадает с путём установленного компонента MSI")
 	}
-	if busy || f.State != 1 || f.Dependents {
-		deny.key = p.bundle // Evidenced package, but still not eligible for removal.
-		return deny, nil
+	if err := legacyProxiInstalledExe(proof.resultExe, candidate.engineDigest); err != nil {
+		return knownDeny("файл ProxiFyre.exe изменён или находится в незащищённой папке")
 	}
-	return appLegacyVendorObservation{eligible: true, key: p.bundle}, nil
+	if s.facts.ProxiFyreGUI || s.facts.Installer {
+		return knownDeny("сначала закройте окно ProxiFyre или его установщик")
+	}
+	if f.Dependents {
+		return knownDeny("от службы ProxiFyre зависят другие службы; они не остановлены")
+	}
+	if err := legacyProxiProcessOwnership(*f, proof.resultExe); err != nil {
+		return knownDeny(err.Error())
+	}
+	return appLegacyVendorObservation{eligible: true, key: pkg.key(), proof: proof}, nil
 }
 
-// ARP and MsiQueryProductState alone can misidentify another MSI
-// context. Require exactly one per-machine product and no per-user copy.
-func legacyProxiMSIMachineOnly(sys string, p externalFilterPackage) bool {
-	// Exact WiX PackageCodes extracted read-only from the official x64 MSIs:
-	// 2.10.1 SHA-256 63cb455ee755f291deda3ad4b2fbf3c7062e7dbc5c416b77dc3311a4bdfead4e
-	// 2.11.0 SHA-256 1253e065d3521f9d2e8d6b5dd886b1445adaa50767c4d869ac53722c92b8228c
-	var msiPackage string
-	switch p {
-	case externalFilterFrom:
-		msiPackage = "{306E56EA-CD06-42AE-8576-F002AF3CF65B}"
-	case externalFilterTo:
-		msiPackage = "{7B69DE19-5F4A-484A-A66E-080F0D169ED3}"
-	default:
-		return false
-	}
-	dll := filepath.Join(sys, "msi.dll")
-	if appUpdatePathCheck(dll, false) != nil {
-		return false
-	}
-	msi := syscall.NewLazyDLL(dll)
+// MSI native contexts, not MsiQueryProductState (current user's view).
+func legacyProxiMSIScope(msi *syscall.LazyDLL, product string) (machine, perUser bool, err error) {
+	// Windows Installer requires an enumeration to stay on one native thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	enum := msi.NewProc("MsiEnumProductsExW")
-	query := msi.NewProc("MsiGetProductInfoExW")
-	if enum.Find() != nil || query.Find() != nil {
-		return false
+	if err := enum.Find(); err != nil {
+		return false, false, err
 	}
-	enumerate := func(ctx uintptr, sid *uint16, index uintptr) (uintptr, string, uint32) {
+	query := func(ctx uintptr, sid *uint16, index uintptr) (uintptr, string, uint32) {
 		var got [39]uint16
 		var context uint32
 		var retSid [192]uint16
 		capacity := uint32(len(retSid))
-		rc, _, _ := enum.Call(uintptr(unsafe.Pointer(utf(p.product))), uintptr(unsafe.Pointer(sid)), ctx, index,
+		rc, _, _ := enum.Call(uintptr(unsafe.Pointer(utf(product))), uintptr(unsafe.Pointer(sid)), ctx, index,
 			uintptr(unsafe.Pointer(&got[0])), uintptr(unsafe.Pointer(&context)), uintptr(unsafe.Pointer(&retSid[0])), uintptr(unsafe.Pointer(&capacity)))
 		return rc, syscall.UTF16ToString(got[:]), context
 	}
-	rc, code, c := enumerate(4, nil, 0)
-	if rc != 0 || !strings.EqualFold(code, p.product) || c != 4 {
-		return false
-	}
-	rc, _, _ = enumerate(4, nil, 1)
-	if rc != 259 {
-		return false
-	}
-	rc, _, _ = enumerate(3, utf("S-1-1-0"), 0) // all managed/unmanaged per-user MSI contexts
-	if rc != 259 {
-		return false
-	}
-	for _, property := range []struct{ key, exact string }{
-		{"State", "5"}, {"InstalledProductName", "ProxiFyre"}, {"Publisher", "NT KERNEL"}, {"VersionString", p.version}, {"PackageCode", msiPackage},
-	} {
-		var got [1024]uint16
-		n := uint32(len(got))
-		rc, _, _ := query.Call(uintptr(unsafe.Pointer(utf(p.product))), 0, 4, uintptr(unsafe.Pointer(utf(property.key))),
-			uintptr(unsafe.Pointer(&got[0])), uintptr(unsafe.Pointer(&n)))
-		if rc != 0 || n >= uint32(len(got)) {
-			return false
+	rc, got, context := query(4, nil, 0)
+	if rc == 0 && strings.EqualFold(got, product) && context == 4 {
+		machine = true
+		if rc, _, _ = query(4, nil, 1); rc != 259 {
+			return false, false, errors.New("повторная машинная регистрация MSI")
 		}
-		value := syscall.UTF16ToString(got[:])
-		if value != property.exact && (property.key != "VersionString" || !externalFilterVersionMatches(value, property.exact)) {
-			return false
-		}
+	} else if rc != 259 {
+		return false, false, errors.New("неоднозначная машинная регистрация MSI")
 	}
-	return true
+	rc, _, _ = query(3, utf("S-1-1-0"), 0)
+	switch rc {
+	case 0:
+		return machine, true, nil
+	case 259:
+		return machine, false, nil
+	default:
+		return false, false, syscall.Errno(rc)
+	}
 }
 
-func legacyProxiPackage(key string) (externalFilterPackage, bool) {
-	for _, p := range []externalFilterPackage{externalFilterFrom, externalFilterTo} {
-		if key == p.bundle {
-			return p, true
+func legacyProxiAlternateMSI(msi *syscall.LazyDLL, allowed string) (bool, error) {
+	// Windows Installer requires an enumeration to stay on one native thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	proc := msi.NewProc("MsiEnumRelatedProductsW")
+	if err := proc.Find(); err != nil {
+		return false, err
+	}
+	for i := uintptr(0); i < 32; i++ {
+		var p [39]uint16
+		rc, _, _ := proc.Call(uintptr(unsafe.Pointer(utf(legacyProxiUpgradeCode))), 0, i, uintptr(unsafe.Pointer(&p[0])))
+		if rc == 259 {
+			return false, nil
+		}
+		if rc != 0 {
+			return false, syscall.Errno(rc)
+		}
+		if allowed == "" || !strings.EqualFold(syscall.UTF16ToString(p[:]), allowed) {
+			return true, nil
 		}
 	}
-	return externalFilterPackage{}, false
+	return false, errors.New("слишком много родственных пакетов ProxiFyre")
+}
+
+// Read the authoritative registered engine path, including an alternate
+// directory chosen in the official MSI, but never trust a DisplayIcon,
+// InstallLocation or UninstallString supplied by Add/Remove Programs.
+func legacyProxiMSIProof(msi *syscall.LazyDLL, sys string, f legacyProxiPackageFile) (legacyProxiProof, error) {
+	p := f.p
+	wantPackageID := "{306E56EA-CD06-42AE-8576-F002AF3CF65B}"
+	if p == externalFilterTo {
+		wantPackageID = "{7B69DE19-5F4A-484A-A66E-080F0D169ED3}"
+	}
+	get := func(name string) (string, error) { return appSpecialNDISMsiMachineInfo(msi, p.product, name) }
+	for _, prop := range []struct{ key, exact string }{
+		{"State", "5"}, {"InstalledProductName", "ProxiFyre"}, {"Publisher", "NT KERNEL"},
+		{"VersionString", p.version}, {"PackageCode", wantPackageID}, {"Transforms", ""},
+	} {
+		value, err := get(prop.key)
+		if err != nil || value != prop.exact && (prop.key != "VersionString" || !externalFilterVersionMatches(value, prop.exact)) {
+			return legacyProxiProof{}, errors.New("код, версия или преобразования MSI не соответствуют штатному пакету")
+		}
+	}
+	var patch, product [39]uint16
+	var context uint32
+	proc := msi.NewProc("MsiEnumPatchesExW")
+	if proc.Find() != nil {
+		return legacyProxiProof{}, errors.New("Windows Installer не смог проверить исправления MSI")
+	}
+	rc, _, _ := proc.Call(uintptr(unsafe.Pointer(utf(p.product))), 0, 4, 15, 0,
+		uintptr(unsafe.Pointer(&patch[0])), uintptr(unsafe.Pointer(&product[0])), uintptr(unsafe.Pointer(&context)), 0, 0)
+	if rc != 259 {
+		return legacyProxiProof{}, errors.New("найдены или не исключены дополнительные исправления MSI")
+	}
+	component := msi.NewProc("MsiGetComponentPathExW")
+	if component.Find() != nil {
+		return legacyProxiProof{}, errors.New("Windows Installer не подтвердил расположение ProxiFyre")
+	}
+	var path [32768]uint16
+	n := uint32(len(path))
+	state, _, _ := component.Call(uintptr(unsafe.Pointer(utf(p.product))), uintptr(unsafe.Pointer(utf(legacyProxiEngineComponent))),
+		0, 4, uintptr(unsafe.Pointer(&path[0])), uintptr(unsafe.Pointer(&n)))
+	exe := syscall.UTF16ToString(path[:])
+	if state != 3 || n == 0 || n >= uint32(len(path)) || !appFullUninstallCorePathValid(exe) ||
+		!strings.EqualFold(filepath.Base(exe), "ProxiFyre.exe") {
+		return legacyProxiProof{}, errors.New("Windows Installer не подтвердил файл установленного компонента ProxiFyre")
+	}
+	cache, err := get("LocalPackage")
+	if err != nil || !appFullUninstallCorePathValid(cache) ||
+		!strings.EqualFold(filepath.Dir(cache), filepath.Join(filepath.Dir(sys), "Installer")) ||
+		!appSpecialNDISCachedName.MatchString(filepath.Base(cache)) {
+		return legacyProxiProof{}, errors.New("не подтверждён системный кэш Windows Installer для ProxiFyre")
+	}
+	h, info, closeFile, err := appFullUninstallCoreOpenAccess(cache, false, false, false, true)
+	if err != nil {
+		return legacyProxiProof{}, errors.New("системный MSI ProxiFyre отсутствует или недоступен")
+	}
+	defer closeFile()
+	if appSetupCommonDirectoryACL(filepath.Dir(cache), true) != nil || appSetupCommonDirectoryACL(cache, true) != nil {
+		return legacyProxiProof{}, errors.New("системный MSI ProxiFyre не защищён от изменения")
+	}
+	_, _, _, limit := (legacyProxiPackageFile{p: p, mode: legacyProxiMSIMode}).spec()
+	digest, err := legacyProxiFileHash(h, info, uint64(limit))
+	if err != nil {
+		return legacyProxiProof{}, errors.New("не удалось прочитать системный MSI ProxiFyre")
+	}
+	id, err := appSpecialNDISMsiSource(sys, cache)
+	if err != nil || !strings.EqualFold(id.product, p.product) || !strings.EqualFold(id.packageID, wantPackageID) ||
+		id.maker != "NT KERNEL" || id.title != "ProxiFyre" || id.version != p.version ||
+		id.template != "x64;1033" || id.allUsers != "1" || !strings.EqualFold(id.upgrade, legacyProxiUpgradeCode) {
+		return legacyProxiProof{}, errors.New("системный MSI не совпадает с официальным пакетом ProxiFyre")
+	}
+	return legacyProxiProof{file: f, resultExe: exe, cache: cache, cacheSHA: digest}, nil
+}
+
+func legacyProxiFileHash(h syscall.Handle, info syscall.ByHandleFileInformation, limit uint64) (string, error) {
+	size := uint64(info.FileSizeHigh)<<32 | uint64(info.FileSizeLow)
+	if size == 0 || size > limit {
+		return "", errors.New("размер файла не подтверждён")
+	}
+	b := make([]byte, size)
+	var n uint32
+	if err := syscall.ReadFile(h, b, &n, nil); err != nil || uint64(n) != size {
+		return "", errors.New("не подтверждено чтение файла")
+	}
+	return filterFingerprintBytes(b), nil
+}
+
+func legacyProxiInstalledExe(exe, digest string) error {
+	h, info, closeFile, err := appFullUninstallCoreOpenAccess(exe, false, false, false, true)
+	if err != nil {
+		return err
+	}
+	defer closeFile()
+	volume := filepath.VolumeName(exe) + "\\"
+	drive, _, _ := kernel.NewProc("GetDriveTypeW").Call(uintptr(unsafe.Pointer(utf(volume))))
+	if drive != 3 || appSetupCheckExecutable(exe) != nil {
+		return errors.New("неподтверждённый системный файл")
+	}
+	dir := filepath.Dir(exe)
+	for p := dir; ; p = filepath.Dir(p) {
+		if err := appSetupCommonDirectoryACL(p, p == dir); err != nil {
+			return err
+		}
+		if filepath.Dir(p) == p {
+			break
+		}
+	}
+	got, err := legacyProxiFileHash(h, info, maxFilterMemberBytes)
+	if err != nil || digest != got {
+		return errors.New("контрольная сумма файла службы изменилась")
+	}
+	return nil
+}
+
+// Check the engine belongs to the exact SCM service. A console instance,
+// extra ProxiFyre, or a changing service state must not be killed by name.
+func legacyProxiProcessOwnership(f fullFilterServiceProof, exe string) error {
+	manager, err := fullFilterOpenSCM(1)
+	if err != nil {
+		return errors.New("не подтверждены процессы ProxiFyre")
+	}
+	defer fullFilterCloseSCMHandle(manager)
+	h, err := fullFilterOpenService(manager, fullFilterSCMQuery)
+	if err != nil {
+		return errors.New("не подтверждена служба ProxiFyre")
+	}
+	defer fullFilterCloseSCMHandle(h)
+	current, err := fullFilterSCMFacts(h)
+	if err != nil || current != f {
+		return errors.New("служба ProxiFyre изменилась во время проверки")
+	}
+	var data [9]uint32 // SERVICE_STATUS_PROCESS
+	var size uint32
+	ok, _, _ := scm.NewProc("QueryServiceStatusEx").Call(h, 0, uintptr(unsafe.Pointer(&data[0])),
+		unsafe.Sizeof(data), uintptr(unsafe.Pointer(&size)))
+	if ok == 0 || data[1] != f.State || (f.State != 1 && f.State != 4) || f.State == 4 && data[7] == 0 {
+		return errors.New("служба ProxiFyre не остановлена и не запущена устойчиво; повторите позже")
+	}
+	if f.State == 1 {
+		data[7] = 0 // The PID field is not valid for SERVICE_STOPPED.
+	}
+	snap, err := syscall.CreateToolhelp32Snapshot(syscall.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return errors.New("не подтверждены процессы ProxiFyre")
+	}
+	defer syscall.CloseHandle(snap)
+	e := syscall.ProcessEntry32{Size: uint32(unsafe.Sizeof(syscall.ProcessEntry32{}))}
+	var engines []uint32
+	for err = syscall.Process32First(snap, &e); err == nil; err = syscall.Process32Next(snap, &e) {
+		switch strings.ToLower(syscall.UTF16ToString(e.ExeFile[:])) {
+		case "proxifyre.exe":
+			engines = append(engines, e.ProcessID)
+		case "proxifyreui.exe", "proxifyre-2.10.1-win-x64-setup.exe", "proxifyre-2.11.0-win-x64-setup.exe":
+			return errors.New("сначала закройте окно ProxiFyre или его установщик")
+		}
+	}
+	if !errors.Is(err, syscall.Errno(18)) || !legacyProxiProcessesMatch(data[7], engines) {
+		return errors.New("обнаружена другая работающая копия ProxiFyre; закройте её и повторите")
+	}
+	if pid := data[7]; pid != 0 {
+		process, err := syscall.OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, pid)
+		if err != nil {
+			return errors.New("не удалось подтвердить путь запущенной службы ProxiFyre")
+		}
+		defer syscall.CloseHandle(process)
+		var path [32768]uint16
+		n := uint32(len(path))
+		ok, _, _ := kernel.NewProc("QueryFullProcessImageNameW").Call(uintptr(process), 0,
+			uintptr(unsafe.Pointer(&path[0])), uintptr(unsafe.Pointer(&n)))
+		if ok == 0 || n >= uint32(len(path)) || !strings.EqualFold(syscall.UTF16ToString(path[:n]), exe) {
+			return errors.New("путь работающего процесса не совпадает с проверенным файлом ProxiFyre")
+		}
+	}
+	return nil
+}
+
+func legacyProxiPackage(key string) (legacyProxiPackageFile, bool) {
+	for _, p := range []externalFilterPackage{externalFilterFrom, externalFilterTo} {
+		for _, mode := range []legacyProxiMode{legacyProxiBundleMode, legacyProxiMSIMode} {
+			f := legacyProxiPackageFile{p: p, mode: mode}
+			if key == f.key() {
+				return f, true
+			}
+		}
+	}
+	return legacyProxiPackageFile{}, false
 }
 
 // Cache paths are OS-derived, not whatever an ARP entry requests. A read
 // cache or network blob is treated only as data before checking pinned bytes.
-func legacyProxiPayload(ctx context.Context, p externalFilterPackage) ([]byte, error) {
+func legacyProxiPayload(ctx context.Context, p legacyProxiPackageFile) ([]byte, error) {
+	name, url, digest, size := p.spec()
 	programData, e := legacyProgramData()
-	if e == nil {
+	if e == nil && p.mode == legacyProxiBundleMode {
 		root := filepath.Join(programData, "Package Cache")
-		dir := filepath.Join(root, p.bundle)
+		dir := filepath.Join(root, p.p.bundle)
 		if nonReparse(root, true) && nonReparse(dir, true) {
-			file := filepath.Join(dir, p.filename())
-			if data, e := appUpdateReadLocal(file, p.size); e == nil && int64(len(data)) == p.size &&
-				filterFingerprintBytes(data) == p.digest {
+			file := filepath.Join(dir, name)
+			if data, e := appUpdateReadLocal(file, size); e == nil && int64(len(data)) == size &&
+				filterFingerprintBytes(data) == digest {
 				return data, nil
 			}
 		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	data, err := readComponentResponse(ctx, githubComponentClient(true), p.url(), p.size, false)
-	if err != nil || int64(len(data)) != p.size || filterFingerprintBytes(data) != p.digest {
+	data, err := readComponentResponse(ctx, githubComponentClient(true), url, size, false)
+	if err != nil || int64(len(data)) != size || filterFingerprintBytes(data) != digest {
 		return nil, errors.New("Официальный пакет ProxiFyre не удалось подготовить или проверить")
 	}
 	return data, nil
@@ -227,6 +478,10 @@ func legacyProxiPrepare(ctx context.Context, key string) (func(context.Context, 
 	if err != nil || !current.eligible || current.key != key {
 		return nil, nil, errors.New("Не подтверждён ProxiFyre для безопасной подготовки")
 	}
+	proof, ok := current.proof.(legacyProxiProof)
+	if !ok || proof.file != p {
+		return nil, nil, errors.New("Не подтверждён источник ProxiFyre")
+	}
 	data, err := legacyProxiPayload(ctx, p)
 	if err != nil {
 		return nil, nil, err
@@ -235,7 +490,8 @@ func legacyProxiPrepare(ctx context.Context, key string) (func(context.Context, 
 	if err != nil {
 		return nil, nil, err
 	}
-	path := filepath.Join(dir, p.filename())
+	name, _, _, _ := p.spec()
+	path := filepath.Join(dir, name)
 	logDir := filepath.Join(dir, legacyVendorPrivateLogs)
 	cleanup := func() {
 		if appUpdateProtectedDir(dir, false) != nil {
@@ -249,11 +505,11 @@ func legacyProxiPrepare(ctx context.Context, key string) (func(context.Context, 
 		}
 		_ = os.Remove(dir) // Never recursively delete diagnostic data or third-party files.
 	}
-	// The package stage permits BUILTIN Users to read its signed EXE.
+	// The package stage permits BUILTIN Users to read the verified package.
 	// Burn opens logs with inherited permissions; create a protected
 	// SYSTEM/Administrators-only child from the start, not after writing.
 	if err := filterUpdatePrivateDir(logDir, true); err != nil {
-		return nil, cleanup, errors.New("╨Э╨╡ ╤Г╨┤╨░╨╗╨╛╤Б╤М ╤Б╨╛╨╖╨┤╨░╤В╤М ╨┐╤А╨╕╨▓╨░╤В╨╜╤Л╨╣ ╨║╨░╤В╨░╨╗╨╛╨│ ╨╢╤Г╤А╨╜╨░╨╗╨░ ProxiFyre")
+		return nil, cleanup, errors.New("Не удалось создать приватный каталог журнала ProxiFyre")
 	}
 	if err := atomicWrite(path, data); err != nil {
 		return nil, cleanup, err
@@ -268,28 +524,48 @@ func legacyProxiPrepare(ctx context.Context, key string) (func(context.Context, 
 		if actual != key {
 			return false, nil, errors.New("Подготовленный пакет ProxiFyre не соответствует проверенной установке")
 		}
-		return legacyProxiRemoveStaged(ctx, p, dir)
+		return legacyProxiRemoveStaged(ctx, proof, dir)
 	}, cleanup, nil
 }
 
-func legacyProxiVerifyStaged(p externalFilterPackage, dir string) error {
+func legacyProxiVerifyStaged(p legacyProxiPackageFile, dir string) error {
+	closeFile, err := legacyProxiOpenStaged(p, dir)
+	if closeFile != nil {
+		closeFile()
+	}
+	return err
+}
+
+func legacyProxiOpenStaged(p legacyProxiPackageFile, dir string) (func(), error) {
 	if appUpdateProtectedDir(filepath.Dir(dir), false) != nil || appUpdateProtectedDir(dir, false) != nil {
-		return errors.New("Не подтверждён защищённый каталог пакета ProxiFyre")
+		return nil, errors.New("Не подтверждён защищённый каталог пакета ProxiFyre")
 	}
-	path := filepath.Join(dir, p.filename())
+	name, _, digest, size := p.spec()
+	path := filepath.Join(dir, name)
 	if err := appSetupCheckExecutable(path); err != nil {
-		return err
+		return nil, err
 	}
-	b, err := appUpdateReadLocal(path, p.size)
-	if err != nil || int64(len(b)) != p.size || filterFingerprintBytes(b) != p.digest {
-		return errors.New("Содержимое защищённого установщика ProxiFyre изменилось")
+	// The separate stage is held read-only. Windows Installer must remain
+	// free to stop/remove the service and delete its own installed/cache files.
+	h, info, closeFile, err := appFullUninstallCoreOpenAccess(path, false, false, false, true)
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	if uint64(info.FileSizeHigh)<<32|uint64(info.FileSizeLow) != uint64(size) {
+		closeFile()
+		return nil, errors.New("Размер защищённого пакета ProxiFyre изменился")
+	}
+	got, err := legacyProxiFileHash(h, info, uint64(size))
+	if err != nil || got != digest {
+		closeFile()
+		return nil, errors.New("Содержимое защищённого пакета ProxiFyre изменилось")
+	}
+	return closeFile, nil
 }
 
 // Execution is deliberately local-only. There is no invocation of the
 // downloader after the app has changed its own components or connection.
-func legacyProxiRemoveStaged(ctx context.Context, p externalFilterPackage, dir string) (bool, []string, error) {
+func legacyProxiRemoveStaged(ctx context.Context, proof legacyProxiProof, dir string) (bool, []string, error) {
 	if err := legacyVendorCheckIdle(); err != nil {
 		return false, nil, err
 	}
@@ -297,44 +573,61 @@ func legacyProxiRemoveStaged(ctx context.Context, p externalFilterPackage, dir s
 	if err != nil {
 		return false, nil, err
 	}
+	p := proof.file
 	s, err := legacyProxiObserve()
-	if err != nil || !s.eligible || s.key != p.bundle {
+	now, ok := s.proof.(legacyProxiProof)
+	if err != nil || !s.eligible || !ok || now != proof {
 		return false, nil, errors.New("Пакет ProxiFyre изменился перед запуском официального удаления")
 	}
-	if err := legacyProxiVerifyStaged(p, dir); err != nil {
+	closeFile, err := legacyProxiOpenStaged(p, dir)
+	if err != nil {
 		return false, nil, err
 	}
+	defer closeFile()
 	if err := ctx.Err(); err != nil {
 		return false, nil, err
 	}
-	path := filepath.Join(dir, p.filename())
+	name, _, _, _ := p.spec()
+	path := filepath.Join(dir, name)
 	logDir := filepath.Join(dir, legacyVendorPrivateLogs)
 	if err := filterUpdatePrivateDir(logDir, false); err != nil {
-		return false, nil, errors.New("╨Э╨╡ ╨┐╨╛╨┤╤В╨▓╨╡╤А╨╢╨┤╤С╨╜ ╨┐╤А╨╕╨▓╨░╤В╨╜╤Л╨╣ ╨║╨░╤В╨░╨╗╨╛╨│ ╨╢╤Г╤А╨╜╨░╨╗╨░ ProxiFyre")
+		return false, nil, errors.New("Не подтверждён приватный каталог журнала ProxiFyre")
 	}
 	logPath := filepath.Join(logDir, legacyVendorLogName)
 	if _, err := os.Lstat(logPath); !os.IsNotExist(err) {
-		return false, nil, errors.New("╨Я╤Г╤В╤М ╨┐╤А╨╕╨▓╨░╤В╨╜╨╛╨│╨╛ ╨╢╤Г╤А╨╜╨░╨╗╨░ ProxiFyre ╤Г╨╢╨╡ ╨╖╨░╨╜╤П╤В ╨╕╨╗╨╕ ╨╜╨╡ ╨┐╨╛╨┤╤В╨▓╨╡╤А╨╢╨┤╤С╨╜")
+		return false, nil, errors.New("Путь приватного журнала ProxiFyre уже занят или не подтверждён")
 	}
 	// Do not terminate an elevated MSI/Burn transaction on cancellation.
-	job := hidden(context.Background(), path, "/uninstall", "/quiet", "/norestart", "/log", logPath)
-	job.Dir = dir
-	err = job.Run()
-	var e *exec.ExitError
-	if errors.As(err, &e) {
-		if uint32(e.ExitCode()) == 1641 {
-			return true, []string{"Поставщик ProxiFyre сообщил о начале перезагрузки (1641). Удаление NDISRD не продолжено."}, errors.New("ProxiFyre: возврат 1641")
+	// Burn tears down its own registration; a standalone MSI has no
+	// bundle. Never execute commands or a cached MSI path from the registry.
+	var code uint32
+	if p.mode == legacyProxiMSIMode {
+		rc, e := appSpecialNDISRun("msiexec.exe", "/x", path, "/qn", "/norestart", "/L*v", logPath,
+			"REBOOT=ReallySuppress", "MSIRESTARTMANAGERCONTROL=Disable")
+		if e != nil {
+			return false, nil, errors.New("Не удалось запустить Windows Installer для удаления ProxiFyre")
 		}
-		result := externalFilterExit(uint32(e.ExitCode()))
-		if errors.Is(result, errExternalFilterReboot) {
-			return true, nil, nil
-		}
-		if result != nil {
-			return false, nil, result
+		code = uint32(rc)
+	} else {
+		job := hidden(context.Background(), path, "/uninstall", "/quiet", "/norestart", "/log", logPath)
+		job.Dir = dir
+		runErr := job.Run()
+		var e *exec.ExitError
+		if errors.As(runErr, &e) {
+			code = uint32(e.ExitCode())
+		} else if runErr != nil {
+			return false, nil, errors.New("Не удалось запустить официальный деинсталлятор ProxiFyre")
 		}
 	}
-	if err != nil {
-		return false, nil, errors.New("Штатное удаление ProxiFyre не подтвердило завершение")
+	if code == 1641 || code == 0x80070669 {
+		return true, []string{"Поставщик ProxiFyre сообщил о начале перезагрузки. Удаление NDISRD не продолжено."}, errors.New("ProxiFyre: возврат 1641")
+	}
+	result := externalFilterExit(code)
+	if errors.Is(result, errExternalFilterReboot) {
+		return true, nil, nil
+	}
+	if result != nil {
+		return false, nil, fmt.Errorf("Штатное удаление ProxiFyre вернуло код 0x%08X", code)
 	}
 	_, after, err := legacyProxiInventory()
 	if err != nil || before.facts.Net != after.facts.Net || before.facts.UCRT != after.facts.UCRT ||
@@ -342,8 +635,11 @@ func legacyProxiRemoveStaged(ctx context.Context, p externalFilterPackage, dir s
 		before.facts.DriverImage != after.facts.DriverImage || before.facts.DriverVersion != after.facts.DriverVersion {
 		return false, nil, errors.New("После удаления ProxiFyre не подтверждена сохранность драйвера или общих библиотек; дальнейшая очистка остановлена")
 	}
+	if _, err := os.Lstat(proof.resultExe); !os.IsNotExist(err) {
+		return false, nil, errors.New("После штатного удаления файл ProxiFyre.exe остался или его отсутствие не подтверждено")
+	}
 	var notes []string
-	if _, err := os.Lstat(filepath.Join(filepath.Dir(dir), "..", "ProxiFyre")); err == nil {
+	if entries, err := os.ReadDir(filepath.Dir(proof.resultExe)); err == nil && len(entries) != 0 {
 		notes = append(notes, "Файлы ProxiFyre, оставленные официальным деинсталлятором (например настройки), вручную не удалялись.")
 	}
 	return false, notes, nil
@@ -392,6 +688,11 @@ func legacyProgramData() (string, error) {
 func appLegacyVendorWindowsOps() appLegacyVendorOperations {
 	return appLegacyVendorOperations{
 		guard: legacyVendorCheckIdle, proxi: legacyProxiObserve,
+		sameProxi: func(a, b appLegacyVendorObservation) bool {
+			x, ok := a.proof.(legacyProxiProof)
+			y, ok2 := b.proof.(legacyProxiProof)
+			return ok && ok2 && x == y
+		},
 		driver: func() (appLegacyVendorObservation, error) {
 			p, err := appSpecialNDISPlan()
 			if err != nil {

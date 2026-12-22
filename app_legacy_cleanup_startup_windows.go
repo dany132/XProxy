@@ -7,13 +7,15 @@ import (
 	"strings"
 )
 
-// Special Cleanup only: immutability outside SYSTEM/BA is required to
-// use the scheduler's name-based DeleteTask; legacy uncertain tasks only
-// get the ordinary in-place disable.
-const appLegacyCleanupStartupProofPS = `
+// Name-based DeleteTask requires an immutable task leaf and a verified
+// namespace that does not let other principals replace it. The exact stock
+// Scheduler-root create-only grants are not accepted on the task leaf.
+const appLegacyCleanupStartupProofPS = startupPSTaskNamespace + `
 function ProtectedLegacyTaskObject($thing) {
-    $raw = $thing.GetSecurityDescriptor(5)
-    $sd = [Security.AccessControl.RawSecurityDescriptor]::new([string]$raw)
+    return (ProtectedLegacyTaskDescriptor ([string] $thing.GetSecurityDescriptor(5)))
+}
+function ProtectedLegacyTaskDescriptor([string] $sddl) {
+    $sd = [Security.AccessControl.RawSecurityDescriptor]::new($sddl)
     $trusted = @('S-1-5-18','S-1-5-32-544')
     if (!$sd.Owner -or $sd.Owner.Value -cnotin $trusted -or !$sd.DiscretionaryAcl) { return $false }
     # Write/add/rename/delete plus ability to modify owner or DACL.
@@ -28,7 +30,9 @@ function ProtectedLegacyTaskObject($thing) {
 function LegacyStartupFingerprint($candidate) {
     ConfirmTask $candidate
     if (!$candidate) { return 'absent' }
-    if (!(ProtectedLegacyTaskObject $candidate) -or !(ProtectedLegacyTaskObject $root)) { return 'retained' }
+    $leafSD = [string] $candidate.GetSecurityDescriptor(5)
+    $rootSD = [string] $root.GetSecurityDescriptor(5)
+    if (!(ProtectedLegacyTaskDescriptor $leafSD) -or !(ProtectedStartupTaskNamespace $rootSD)) { return 'retained' }
     $settings = [System.Xml.XmlReaderSettings]::new()
     $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
     $settings.XmlResolver = $null
@@ -50,7 +54,7 @@ function LegacyStartupFingerprint($candidate) {
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
         $sep = [string][char]10
-        $raw = [Text.Encoding]::UTF8.GetBytes($xml.OuterXml + $sep + $candidate.GetSecurityDescriptor(5) + $sep + $root.GetSecurityDescriptor(5))
+        $raw = [Text.Encoding]::UTF8.GetBytes($xml.OuterXml + $sep + $leafSD + $sep + $rootSD)
         return [BitConverter]::ToString($sha.ComputeHash($raw)).Replace('-','').ToLowerInvariant()
     } finally { $sha.Dispose() }
 }
@@ -75,7 +79,14 @@ func appLegacyCleanupRemoveStartup(sid, proof string) error {
 	if !appUpdateDigestPattern.MatchString(proof) {
 		return errors.New("Не подтверждена задача автозапуска XProxy")
 	}
-	out, err := appFullUninstallCoreStartupPS(sid, appLegacyCleanupStartupProofPS+"\n$approved = '"+proof+"'\n"+`
+	out, err := appFullUninstallCoreStartupPS(sid, appLegacyCleanupStartupProofPS+"\n$approved = '"+proof+"'\n"+appLegacyCleanupStartupRemovePS)
+	if err != nil || strings.TrimSpace(string(out)) != "absent" {
+		return errors.New("Автозапуск изменился или Планировщик не подтвердил удаление задачи XProxy")
+	}
+	return nil
+}
+
+const appLegacyCleanupStartupRemovePS = `
 $stage = 'validate'
 if (!$task -or $task.Enabled -or (LegacyStartupFingerprint $task) -cne $approved) {
     throw 'Task changed or was not disabled'
@@ -88,9 +99,4 @@ $root.DeleteTask($taskName, 0)
 $stage = 'verify'
 if (ReadExactTask) { throw 'Task was not removed' }
 'absent'
-`)
-	if err != nil || strings.TrimSpace(string(out)) != "absent" {
-		return errors.New("Автозапуск изменился или Планировщик не подтвердил удаление задачи XProxy")
-	}
-	return nil
-}
+`

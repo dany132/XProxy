@@ -105,6 +105,7 @@ if ($identity.User.Value -cne $expectedSid) { throw 'Identity check failed.' }
 $taskName = 'XProxy Logon ' + $expectedSid
 $stage = 'query'
 $exe = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxy\startup\XProxy.exe'
+$portableExe = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxyStartup\startup\XProxy.exe'
 $scheduler = New-Object -ComObject 'Schedule.Service'
 $scheduler.Connect()
 $root = $scheduler.GetFolder('\')
@@ -150,6 +151,7 @@ function TaskText($parent, [string] $name, [bool] $optional = $false) {
 }
 function ConfirmTask($candidate) {
     $script:startupReason = 'unknown'
+    $script:startupActionKind = 'none'
     if (!$candidate) { return }
 
     $script:startupReason = 'definition'
@@ -192,7 +194,12 @@ function ConfirmTask($candidate) {
         throw 'Unexpected scheduled task action.'
     }
     $script:startupReason = 'action-path'
-    if (![string]::Equals((TaskText $action 'Command'), $exe, [StringComparison]::OrdinalIgnoreCase)) {
+    $command = TaskText $action 'Command'
+    if ([string]::Equals($command, $exe, [StringComparison]::OrdinalIgnoreCase)) {
+        $script:startupActionKind = 'legacy'
+    } elseif ($portableExe -and [string]::Equals($command, $portableExe, [StringComparison]::OrdinalIgnoreCase)) {
+        $script:startupActionKind = 'portable'
+    } else {
         throw 'Unexpected executable.'
     }
     $script:startupReason = 'arguments'
@@ -249,21 +256,88 @@ ConfirmTask $task
 if ($task -and $task.Enabled) { throw 'Task is still enabled.' }
 `
 
-func runStartupTask(sid string, op startupOperation) (bool, error) {
-	if len(sid) > 184 || !startupSIDPattern.MatchString(sid) {
-		return false, errStartupIdentityUnknown
-	}
-	var mutation string
-	switch op {
-	case startupRead:
-	case startupEnable:
-		mutation = `
+// The only known non-administrator Scheduler-root grants are Microsoft's
+// exact stock create-task grants. They cannot delete or replace a protected
+// task. Share this predicate with the signed cleanup, never for a task leaf.
+const startupPSTaskNamespace = `
+# Windows allows standard accounts to create their own tasks in the stock
+# root. That is not permission to update or delete an existing protected task.
+# Accept only those exact stock grants and an inherit-only CREATOR OWNER grant.
+function ProtectedStartupTaskNamespace([string] $sddl) {
+    $sd = [Security.AccessControl.RawSecurityDescriptor]::new($sddl)
+    $trusted = @('S-1-5-18','S-1-5-32-544')
+    $stock = @('S-1-5-11','S-1-5-19','S-1-5-20')
+    if (!$sd.Owner -or $sd.Owner.Value -cnotin $trusted -or !$sd.DiscretionaryAcl) { return $false }
+    foreach ($ace in $sd.DiscretionaryAcl) {
+        if ($ace -isnot [Security.AccessControl.CommonAce]) { return $false }
+        if ($ace.AceQualifier -ne 'AccessAllowed' -or ($ace.AccessMask -band 0x520D0156) -eq 0) { continue }
+        $sid = $ace.SecurityIdentifier.Value
+        if ($sid -cin $trusted) { continue }
+        if ($sid -cin $stock -and $ace.AccessMask -eq 0x00120116 -and [int]$ace.AceFlags -eq 2) { continue }
+        if ($sid -ceq 'S-1-3-0' -and $ace.AccessMask -eq 0x001F01FF -and [int]$ace.AceFlags -eq 11) { continue }
+        return $false
+    }
+    return $true
+}
+`
+
+// Switch only the already validated own legacy definition after Go has prepared
+// the signed portable copy in the fresh protected directory. Do not copy or
+// execute anything from the legacy directory and do not change its ACL.
+const startupPSEnable = appLegacyCleanupStartupProofPS + `
+function SwitchLegacyStartupTask {
+    $script:startupReason = 'legacy-enabled'
+    if ($task.Enabled -or $task.GetInstances(0).Count -ne 0) { throw 'Legacy task is enabled or running.' }
+    $script:startupReason = 'task-security'
+    $rootSD = [string] $root.GetSecurityDescriptor(5)
+    if (!(ProtectedLegacyTaskObject $task) -or !(ProtectedStartupTaskNamespace $rootSD)) {
+        throw 'Task or scheduler folder security is not verified.'
+    }
+    $oldXml = [string] $task.Xml
+    $oldSD = [string] $task.GetSecurityDescriptor(7)
+
+    $definition = $task.Definition
+    $definition.Settings.Enabled = $false
+    $definition.Actions.Clear()
+    $replacement = $definition.Actions.Create(0)
+    $replacement.Path = $portableExe
+    $replacement.Arguments = '--startup'
+
+    $fresh = ReadExactTask
+    ConfirmTask $fresh
+    $script:startupReason = 'task-changed'
+    if (!$fresh -or $fresh.Enabled -or $fresh.GetInstances(0).Count -ne 0 -or
+        $script:startupActionKind -cne 'legacy' -or
+        [string]$fresh.Xml -cne $oldXml -or [string]$fresh.GetSecurityDescriptor(7) -cne $oldSD -or
+        [string]$root.GetSecurityDescriptor(5) -cne $rootSD) {
+        throw 'Task changed during preparation.'
+    }
+    # TASK_UPDATE | TASK_DISABLE | TASK_DONT_ADD_PRINCIPAL_ACE | TASK_IGNORE_REGISTRATION_TRIGGERS:
+    # never create/force-replace a task in this path. Preserve owner and DACL.
+    $null = $root.RegisterTaskDefinition($taskName, $definition, 60, $expectedSid, $null, 3, $null)
+    $switched = ReadExactTask
+    ConfirmTask $switched
+    $script:startupReason = 'task-changed'
+    if (!$switched -or $switched.Enabled -or $script:startupActionKind -cne 'portable' -or
+        [string]$switched.GetSecurityDescriptor(7) -cne $oldSD -or !(ProtectedLegacyTaskObject $switched)) {
+        throw 'The updated disabled task was not verified.'
+    }
+    $switched.Enabled = $true
+}
 $stage = 'register'
 if ($task) {
-    # Already validated above. Do not re-register it or replace its definition.
-    $task.Enabled = $true
+    if ($script:startupActionKind -ceq $requestedStartupAction) {
+        $task.Enabled = $true
+    } elseif ($script:startupActionKind -ceq 'legacy' -and $requestedStartupAction -ceq 'portable') {
+        SwitchLegacyStartupTask
+    } else {
+        $script:startupReason = 'action-path'
+        throw 'A different verified startup mode is already configured.'
+    }
 } else {
-    $action = New-ScheduledTaskAction -Execute $exe -Argument '--startup'
+    $requestedExe = $exe
+    if ($requestedStartupAction -ceq 'portable') { $requestedExe = $portableExe }
+    $action = New-ScheduledTaskAction -Execute $requestedExe -Argument '--startup'
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
     $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
@@ -273,16 +347,40 @@ if ($task) {
 $stage = 'verify'
 $task = ReadExactTask
 ConfirmTask $task
-if (!$task -or !$task.Enabled) { throw 'Task did not become enabled.' }
+if (!$task -or !$task.Enabled -or $script:startupActionKind -cne $requestedStartupAction) {
+    throw 'Task did not become enabled at the verified startup executable.'
+}
 `
+
+func runStartupTask(sid string, op startupOperation) (bool, error) {
+	if len(sid) > 184 || !startupSIDPattern.MatchString(sid) {
+		return false, errStartupIdentityUnknown
+	}
+	var mutation string
+	switch op {
+	case startupRead:
+	case startupEnable:
+		base, _, err := startupPaths()
+		if err != nil {
+			return false, err
+		}
+		requested := startupRequestedAction(base)
+		if requested == "portable" {
+			unlock, err := holdProtectedStartupParents(base)
+			if err != nil {
+				return false, err
+			}
+			defer unlock()
+		}
+		mutation = "$requestedStartupAction = '" + requested + "'\n" + startupPSEnable
 	case startupDisable:
 		mutation = startupPSDisable
 	default:
 		return false, errors.New("Неизвестная операция автозапуска")
 	}
-	b, err := ps(startupPowerShellEnvelope("$expectedSid = '" + sid + "'\n" + startupPSPrelude + mutation + `
+	b, err := appFullUninstallCoreStartupPS(sid, mutation+`
 if ($task -and $task.Enabled) { 'on' } else { 'off' }
-`))
+`)
 	if err != nil {
 		return false, startupPowerShellError(err)
 	}
@@ -314,7 +412,18 @@ func startupPowerShellError(err error) error {
 		case "validate":
 			cause = startupTaskValidationReason(m[4])
 		case "register":
-			cause = "не удалось создать или включить задание"
+			switch m[4] {
+			case "legacy-enabled":
+				return errors.New("Старая задача XProxy сейчас включена или выполняется. Отключите «Запуск вместе с ПК», затем включите снова")
+			case "task-security":
+				return errors.New("Права старой задачи XProxy не подтверждены. Задача оставлена без изменений")
+			case "task-changed":
+				cause = "определение задачи изменилось или переход на новый путь не подтверждён"
+			case "action-path":
+				cause = "режим запуска уже настроен для другой штатной копии XProxy"
+			default:
+				cause = "не удалось создать или включить задание"
+			}
 		case "remove":
 			cause = "не удалось отключить задание"
 		case "verify":
@@ -426,8 +535,26 @@ func readStartupExecutable(path string, installed bool) ([]byte, error) {
 	return b, nil
 }
 
+func startupRequestedAction(base string) string {
+	if strings.EqualFold(ownExe, filepath.Join(base, appUpdateInstalledName)) || strings.EqualFold(ownExe, appUpdateScheduledCopy(base)) {
+		return "legacy"
+	}
+	return "portable"
+}
+
 func copyStartupExecutable() error {
-	base, target, err := startupPaths()
+	base, _, err := startupPaths()
+	if err != nil {
+		return err
+	}
+	return copyStartupExecutableFor(base, startupRequestedAction(base))
+}
+
+// Background refresh must not redirect an enabled task. Its registered
+// canonical path, not the location this process was launched from, determines
+// which already-protected copy can be refreshed.
+func refreshStartupExecutable() error {
+	base, _, err := startupPaths()
 	if err != nil {
 		return err
 	}
@@ -435,7 +562,38 @@ func copyStartupExecutable() error {
 	if err != nil {
 		return err
 	}
-	if strings.EqualFold(ownExe, target) {
+	kind, err := appFullUninstallCoreStartupPS(sid, "$script:startupActionKind")
+	if err != nil {
+		return errors.New("Не удалось подтвердить текущий путь автозапуска XProxy; копия не обновлена")
+	}
+	switch strings.TrimSpace(string(kind)) {
+	case "legacy":
+		if err := startupEnsurePrivateDirectory(appUpdateScheduledCopy(base)); err != nil {
+			return errors.New("Старая папка автозапуска XProxy не защищена. Для перехода на новую копию выключите и снова включите «Запуск вместе с ПК»")
+		}
+		return copyStartupExecutableFor(base, "legacy")
+	case "portable":
+		return copyStartupExecutableFor(base, "portable")
+	default:
+		return errors.New("Не найдено подтверждённое задание автозапуска XProxy; копия не обновлена")
+	}
+}
+
+func copyStartupExecutableFor(base, kind string) error {
+	target := appUpdateScheduledCopy(base)
+	if kind == "portable" {
+		target = protectedStartupCopy(base)
+	} else if kind != "legacy" {
+		return errStartupTaskUnconfirmed
+	}
+	sid, err := startupUser()
+	if err != nil {
+		return err
+	}
+	if isStartupScheduledCopy(base, ownExe) {
+		if !strings.EqualFold(ownExe, target) {
+			return errors.New("Для смены пути автозапуска откройте текущий переносной EXE XProxy вручную")
+		}
 		// The currently running scheduled binary cannot be replaced in
 		// place. A rejected portable receipt must be repaired from a
 		// manually launched, signed EXE, not by guessing a legacy target.
@@ -446,7 +604,7 @@ func copyStartupExecutable() error {
 		return err
 	}
 	installed := filepath.Join(base, appUpdateInstalledName)
-	if !strings.EqualFold(ownExe, installed) {
+	if kind == "portable" || !strings.EqualFold(ownExe, installed) {
 		trust, err := configuredAppUpdate()
 		if err != nil {
 			return errStartupPortableConflict

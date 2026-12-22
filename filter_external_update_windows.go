@@ -288,7 +288,46 @@ func (u *externalFilterComponentUpdate) registeredInstallation(s externalFilterS
 	if p, ok := matchExternalFilterInstallation(filterFingerprintBytes(b), s.facts.Entries, filepath.Base, u.msiProductState); ok {
 		return p, nil
 	}
+
+	// WiX marks its child MSI hidden. Some supported Windows systems
+	// enumerate only the Burn row in ARP, even though Windows Installer
+	// maintains the exact native machine product. Do not equate that row
+	// with proof; use native component, package, service and file checks.
+	if p, ok := matchExternalFilterHiddenChild(filterFingerprintBytes(b), s.facts.Entries, filepath.Base, func(p externalFilterPackage) bool {
+		return u.proveHiddenMSIChild(s, p, exe)
+	}); ok {
+		return p, nil
+	}
+
 	return externalFilterPackage{}, fmt.Errorf("не совпали версии либо регистрации MSI и установщика ProxiFyre")
+}
+
+func (u *externalFilterComponentUpdate) proveHiddenMSIChild(s externalFilterStatus, p externalFilterPackage, exe string) bool {
+	f, err := fullFilterInspectSCM()
+	if err != nil || f == nil || f.Kind != 0x10 || f.Dependents ||
+		f.Display != "ProxiFyre Service" || f.Description != "Routes selected Windows applications through configured SOCKS5 proxies." ||
+		!strings.EqualFold(f.Account, "LocalSystem") || !strings.EqualFold(f.Dependency, driverName) ||
+		!strings.EqualFold(f.Image, s.service.PathName) ||
+		!strings.EqualFold(f.Image, "\""+exe+"\"") {
+		return false
+	}
+	msi, err := appSpecialNDISMsiDLL(u.sys)
+	if err != nil {
+		return false
+	}
+	for _, possible := range []externalFilterPackage{externalFilterFrom, externalFilterTo} {
+		machine, perUser, err := legacyProxiMSIScope(msi, possible.product)
+		if err != nil || perUser || machine != (possible == p) {
+			return false
+		}
+	}
+	alternate, err := legacyProxiAlternateMSI(msi, p.product)
+	if err != nil || alternate {
+		return false
+	}
+	proof, err := legacyProxiMSIProof(msi, u.sys, legacyProxiPackageFile{p: p, mode: legacyProxiBundleMode})
+	return err == nil && strings.EqualFold(proof.resultExe, exe) &&
+		legacyProxiInstalledExe(exe, p.engineDigest) == nil
 }
 
 // The version shown in the overview and permission to update are distinct.

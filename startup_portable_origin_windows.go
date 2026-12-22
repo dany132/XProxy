@@ -21,6 +21,14 @@ import (
 const startupPortableReceiptLeaf = "portable-origin.dpapi"
 const startupPortableReceiptLimit = 64 << 10
 
+func protectedStartupCopy(base string) string {
+	return filepath.Join(filepath.Dir(base), "XProxyStartup", "startup", "XProxy.exe")
+}
+
+func isStartupScheduledCopy(base, source string) bool {
+	return strings.EqualFold(source, appUpdateScheduledCopy(base)) || strings.EqualFold(source, protectedStartupCopy(base))
+}
+
 var errStartupPortableConflict = errors.New("Не подтверждён переносной источник автозапуска XProxy. Прежняя копия сохранена; запустите подписанный EXE вручную из своей папки и повторите настройку")
 var errStartupPortablePostcondition = errors.New("Не удалось подтвердить новую копию и квитанцию автозапуска XProxy. Повторите настройку из подписанного EXE в своей папке")
 var startupPortableOriginConflict bool // startup UI can report a rejected receipt without forwarding it
@@ -40,7 +48,7 @@ func portableStartupOriginShape(base, path string) bool {
 		strings.HasSuffix(path, " ") || strings.HasSuffix(path, ".") {
 		return false
 	}
-	for _, reserved := range []string{base, filepath.Dir(filepath.Dir(appUpdateScheduledCopy(base))), appUpdatePortableBase(base)} {
+	for _, reserved := range []string{base, filepath.Dir(filepath.Dir(appUpdateScheduledCopy(base))), filepath.Dir(filepath.Dir(protectedStartupCopy(base))), appUpdatePortableBase(base)} {
 		if strings.EqualFold(path, reserved) || strings.HasPrefix(strings.ToLower(path), strings.ToLower(reserved)+string(filepath.Separator)) {
 			return false
 		}
@@ -102,7 +110,15 @@ func startupReadExistingProtected(path string, limit int64) ([]byte, syscall.ByH
 }
 
 func startupPortableReceiptRead(base, sid, version string, trust appUpdateTrust) (r portableStartupReceipt, m appReleaseManifest, encrypted []byte, info syscall.ByHandleFileInformation, err error) {
-	encrypted, info, err = startupReadExistingProtected(filepath.Join(filepath.Dir(appUpdateScheduledCopy(base)), startupPortableReceiptLeaf), startupPortableReceiptLimit)
+	return startupPortableReceiptReadAt(base, appUpdateScheduledCopy(base), sid, version, trust)
+}
+
+func startupPortableReceiptReadAt(base, target, sid, version string, trust appUpdateTrust) (r portableStartupReceipt, m appReleaseManifest, encrypted []byte, info syscall.ByHandleFileInformation, err error) {
+	if !isStartupScheduledCopy(base, target) {
+		err = errStartupPortableConflict
+		return
+	}
+	encrypted, info, err = startupReadExistingProtected(filepath.Join(filepath.Dir(target), startupPortableReceiptLeaf), startupPortableReceiptLimit)
 	if err != nil {
 		return
 	}
@@ -119,26 +135,26 @@ func startupPortableReceiptRead(base, sid, version string, trust appUpdateTrust)
 func startupReadVerifiedBinary(path string, m appReleaseManifest) ([]byte, error) {
 	h, info, closeAll, err := appFullUninstallCoreOpenAccess(path, false, false, false, true)
 	if err != nil {
-		return nil, errStartupPortableConflict
+		return nil, errors.New("Не удалось безопасно прочитать исходный EXE для автозапуска. Запустите официальный XProxy с обычного локального диска и повторите")
 	}
 	defer closeAll()
 	if !appLegacyCleanupStartupFileMatches(h, info, m) {
-		return nil, errStartupPortableConflict
+		return nil, errors.New("Исходный EXE для автозапуска не совпадает с подписанным выпуском XProxy")
 	}
 	// The same read-locked file handle and held non-reparse ancestors protect
 	// both the digest check and the bytes copied to the startup directory.
 	b, err := startupReadHandle(h, m.Size)
 	if err != nil || int64(len(b)) != m.Size {
-		return nil, errStartupPortableConflict
+		return nil, errors.New("Не удалось полностью прочитать проверенный EXE для автозапуска")
 	}
 	p, err := pe.NewFile(bytes.NewReader(b))
 	if err != nil {
-		return nil, errStartupPortableConflict
+		return nil, errors.New("Файл для автозапуска не является корректным EXE XProxy")
 	}
 	defer p.Close()
 	if _, ok := p.OptionalHeader.(*pe.OptionalHeader64); !ok || p.Machine != pe.IMAGE_FILE_MACHINE_AMD64 ||
 		p.Characteristics&pe.IMAGE_FILE_DLL != 0 || p.Characteristics&pe.IMAGE_FILE_EXECUTABLE_IMAGE == 0 {
-		return nil, errStartupPortableConflict
+		return nil, errors.New("Для автозапуска нужна официальная сборка XProxy для Windows x64")
 	}
 	return b, nil
 }
@@ -160,8 +176,8 @@ func restorePortableStartupOrigin() bool {
 	if err != nil {
 		return false
 	}
-	target := appUpdateScheduledCopy(base)
-	if !strings.EqualFold(ownExe, target) {
+	target := ownExe
+	if !isStartupScheduledCopy(base, target) {
 		return false
 	}
 	appUpdatePortableOriginPath = ""
@@ -171,8 +187,8 @@ func restorePortableStartupOrigin() bool {
 		startupPortableOriginConflict = true
 		return true
 	}
-	r, m, _, _, err := startupPortableReceiptRead(base, sid, appVersion, trust)
-	if os.IsNotExist(err) {
+	r, m, _, _, err := startupPortableReceiptReadAt(base, target, sid, appVersion, trust)
+	if os.IsNotExist(err) && strings.EqualFold(target, appUpdateScheduledCopy(base)) {
 		return false // no receipt: legacy forward must independently confirm identical protected bytes
 	}
 	if err != nil || !startupPortableCopyMatches(target, m) {
@@ -193,36 +209,36 @@ func startupFetchPortableProof(trust appUpdateTrust, version string) (appSetupPr
 	client := appUpdateClient()
 	var manifest, sig bytes.Buffer
 	if err := appUpdateRequest(ctx, client, appDownloadURL(trust, "v"+version, appUpdateManifestAsset), &manifest, appUpdateMaxManifest); err != nil {
-		return appSetupProof{}, errStartupPortableConflict
+		return appSetupProof{}, errors.New("Не удалось получить подписанное описание текущего выпуска XProxy с GitHub. Проверьте соединение и повторите настройку автозапуска")
 	}
 	if err := appUpdateRequest(ctx, client, appDownloadURL(trust, "v"+version, appUpdateSignatureAsset), &sig, 256); err != nil {
-		return appSetupProof{}, errStartupPortableConflict
+		return appSetupProof{}, errors.New("Не удалось загрузить подпись текущего выпуска XProxy с GitHub")
 	}
 	p := appSetupProof{manifest.Bytes(), sig.Bytes()}
 	m, err := verifyAppRelease(trust, p.manifest, p.signature)
 	if err != nil || m.Version != version {
-		return appSetupProof{}, errStartupPortableConflict
+		return appSetupProof{}, errors.New("Не удалось подтвердить подпись или версию выпуска XProxy для автозапуска")
 	}
 	return p, nil
 }
 
 func startupCurrentPortableProof(base, source string, trust appUpdateTrust, known portableStartupReceipt) (appSetupProof, error) {
-	if appUpdatePortableOriginPath != "" && !strings.EqualFold(source, appUpdateScheduledCopy(base)) {
+	if appUpdatePortableOriginPath != "" && !isStartupScheduledCopy(base, source) {
 		stage := filepath.Dir(source)
 		cache := appUpdatePortableBase(base)
 		if !strings.EqualFold(filepath.Base(source), appUpdateInstalledName) ||
 			!appUpdatePortableStageTrusted(cache, stage, appUpdateProtectedDir) || appUpdateVerifyPortableFile(source) != nil {
-			return appSetupProof{}, errStartupPortableConflict
+			return appSetupProof{}, errors.New("Не подтверждена защищённая папка обновления, из которой запущен XProxy")
 		}
 		var p appSetupProof
 		for i, name := range []string{appUpdateManifestAsset, appUpdateSignatureAsset} {
 			path := filepath.Join(stage, name)
 			if appUpdateVerifyPortableFile(path) != nil {
-				return appSetupProof{}, errStartupPortableConflict
+				return appSetupProof{}, errors.New("Не подтверждены права на данные подписи запускаемого обновления XProxy")
 			}
 			b, err := appUpdateReadLocal(path, appUpdateMaxManifest)
 			if err != nil {
-				return appSetupProof{}, errStartupPortableConflict
+				return appSetupProof{}, errors.New("Не удалось прочитать данные подписи запускаемого обновления XProxy")
 			}
 			if i == 0 {
 				p.manifest = b
@@ -255,6 +271,54 @@ func startupEnsurePrivateDirectory(target string) error {
 	}
 	if !appFullUninstallCorePrivate(dir, true) {
 		return errStartupPortableConflict
+	}
+	return nil
+}
+
+// Never repair or repurpose the old potentially user-writable filter root.
+// The sibling itself and its child are created with their final protected
+// permissions; an existing lookalike or a reparse point is rejected.
+// The scheduled copy runs elevated at logon. Protect not just its leaf and
+// XProxyStartup directories, but also the parent chain against unprivileged
+// deletion/reparse or ACL changes. Stock create-only directory rights are OK.
+func holdProtectedStartupParents(base string) (func(), error) {
+	parent := filepath.Dir(base)
+	_, _, unlock, err := appFullUninstallCoreOpenAccess(parent, true, false, false, false)
+	if err != nil {
+		return nil, errors.New("Не удалось проверить системный каталог Program Files для автозапуска")
+	}
+	for dir := parent; ; dir = filepath.Dir(dir) {
+		if appSetupCommonDirectoryACL(dir, dir == parent) != nil {
+			unlock()
+			return nil, errors.New("Системный путь Program Files не защищён от подмены. Автозапуск не изменён")
+		}
+		if filepath.Dir(dir) == dir {
+			break
+		}
+	}
+	return unlock, nil
+}
+
+func ensureProtectedStartupSibling(base, target string) error {
+	if !strings.EqualFold(target, protectedStartupCopy(base)) {
+		return errors.New("Не подтверждён системный путь новой папки автозапуска XProxy")
+	}
+	root, dir := filepath.Dir(filepath.Dir(target)), filepath.Dir(target)
+	unlock, err := holdProtectedStartupParents(base)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := appUpdateProtectedDir(root, true); err != nil {
+		return errors.New("Не удалось создать или подтвердить защищённую папку XProxyStartup. Существующие файлы не изменены")
+	}
+	_, _, unlockRoot, err := appFullUninstallCoreOpenAccess(root, true, false, true, false)
+	if err != nil {
+		return errors.New("Не удалось удержать защищённую папку XProxyStartup")
+	}
+	defer unlockRoot()
+	if err := appUpdateProtectedDir(dir, true); err != nil {
+		return errors.New("Не удалось создать или подтвердить защищённую подпапку автозапуска XProxy")
 	}
 	return nil
 }
@@ -292,12 +356,25 @@ func startupIdentityUnchanged(path string, before syscall.ByHandleFileInformatio
 }
 
 func startupSameAccountScope(sid string) bool {
+	return startupAccountScope(sid) == nil
+}
+
+func startupAccountScope(sid string) error {
 	actual, err := startupUser()
-	if err != nil || actual != sid {
-		return false
+	if err != nil {
+		return err
+	}
+	if actual != sid {
+		return errStartupIdentityMismatch
 	}
 	s := appFullUninstallCoreReadStartup(sid)
-	return !s.unknown && !s.other
+	if s.unknown {
+		return errors.New("Не удалось проверить состояние заданий XProxy в Планировщике Windows. Автозапуск не изменён")
+	}
+	if s.other {
+		return errors.New("Обнаружена задача XProxy другой учётной записи Windows. Автозапуск не изменён")
+	}
+	return nil
 }
 
 // This is called only from the confirmed autostart copy path. Stage both
@@ -305,23 +382,23 @@ func startupSameAccountScope(sid string) bool {
 // name. Commit receipt first; a crash between moves is a visible proof
 // mismatch, never a silently authorized origin or stale legacy forward.
 func startupWritePortableCopy(base, target, sid string, trust appUpdateTrust) error {
-	if !startupSameAccountScope(sid) || startupEnsurePrivateDirectory(target) != nil {
-		return errStartupPortableConflict
+	if err := startupAccountScope(sid); err != nil {
+		return err
 	}
 	origin, source := ownExe, ownExe
 	if appUpdatePortableOriginPath != "" {
 		origin = appUpdatePortableOriginPath
 	}
 	if !portableStartupOriginShape(base, origin) {
-		return errStartupPortableConflict
+		return errors.New("Исходная папка переносного XProxy не подтверждена для автозапуска. Откройте официальный EXE с локального диска")
 	}
-	known, previousManifest, previous, prevInfo, err := startupPortableReceiptRead(base, sid, "", trust)
+	known, previousManifest, previous, prevInfo, err := startupPortableReceiptReadAt(base, target, sid, "", trust)
 	receiptExists := err == nil
 	if err != nil && !os.IsNotExist(err) {
-		return errStartupPortableConflict
+		return errors.New("Не удалось подтвердить прежние данные автозапуска XProxy для этой учётной записи. Прежняя копия сохранена")
 	}
 	if receiptExists && appIsNewer(previousManifest.Version, appVersion) {
-		return errStartupPortableConflict
+		return errors.New("В автозапуске уже сохранена более новая версия XProxy; она не заменена")
 	}
 	receiptPath := filepath.Join(filepath.Dir(target), startupPortableReceiptLeaf)
 	var copyInfo syscall.ByHandleFileInformation
@@ -330,15 +407,15 @@ func startupWritePortableCopy(base, target, sid string, trust appUpdateTrust) er
 	if copyExists {
 		closeCopy()
 	} else if !os.IsNotExist(err) {
-		return errStartupPortableConflict
+		return errors.New("Прежний EXE автозапуска XProxy не защищён или занят. Он не заменён")
 	}
 	proof, err := startupCurrentPortableProof(base, source, trust, known)
 	if err != nil {
-		return errStartupPortableConflict
+		return err
 	}
 	m, err := verifyAppRelease(trust, proof.manifest, proof.signature)
 	if err != nil || m.Version != appVersion {
-		return errStartupPortableConflict
+		return errors.New("Подпись текущей версии XProxy для автозапуска не подтверждена")
 	}
 	if copyExists {
 		proven := startupPortableCopyMatches(target, m) ||
@@ -351,14 +428,21 @@ func startupWritePortableCopy(base, target, sid string, trust appUpdateTrust) er
 			}
 		}
 		if !proven {
-			return errStartupPortableConflict
+			return errors.New("Не подтверждено, что прежний EXE автозапуска принадлежит XProxy. Файл не заменён")
 		}
 	}
 	b, err := startupReadVerifiedBinary(source, m)
 	if err != nil {
-		return errStartupPortableConflict
+		return err
 	}
 	defer clear(b)
+	if strings.EqualFold(target, protectedStartupCopy(base)) {
+		if err := ensureProtectedStartupSibling(base, target); err != nil {
+			return err
+		}
+	} else if err := startupEnsurePrivateDirectory(target); err != nil {
+		return errors.New("Старая папка автозапуска XProxy не защищена. Запустите текущий переносной EXE вручную и включите автозапуск из него")
+	}
 	raw, err := json.Marshal(portableStartupReceipt{1, sid, origin, proof.manifest, proof.signature})
 	if err != nil {
 		return errStartupPortableConflict
@@ -413,7 +497,7 @@ func startupWritePortableCopy(base, target, sid string, trust appUpdateTrust) er
 	if err := startupCommitPortablePair(newReceipt, receiptPath, receiptExists, newCopy, target, copyExists, appUpdateMove, rollbackReceipt); err != nil {
 		return err
 	}
-	finished, finishedManifest, _, _, verifyErr := startupPortableReceiptRead(base, sid, appVersion, trust)
+	finished, finishedManifest, _, _, verifyErr := startupPortableReceiptReadAt(base, target, sid, appVersion, trust)
 	if verifyErr != nil || finishedManifest != m || !strings.EqualFold(finished.Origin, origin) || !startupPortableCopyMatches(target, m) {
 		return errStartupPortablePostcondition
 	}
@@ -441,12 +525,16 @@ type startupPortableReceiptRemoval struct {
 }
 
 func startupPortableReceiptRemovalFor(base, sid string, trust appUpdateTrust) (startupPortableReceiptRemoval, appSetupProof, error) {
-	r, _, encrypted, info, err := startupPortableReceiptRead(base, sid, "", trust)
+	return startupPortableReceiptRemovalForAt(base, appUpdateScheduledCopy(base), sid, trust)
+}
+
+func startupPortableReceiptRemovalForAt(base, target, sid string, trust appUpdateTrust) (startupPortableReceiptRemoval, appSetupProof, error) {
+	r, _, encrypted, info, err := startupPortableReceiptReadAt(base, target, sid, "", trust)
 	if err != nil {
 		return startupPortableReceiptRemoval{}, appSetupProof{}, err
 	}
 	return startupPortableReceiptRemoval{
-		path:     filepath.Join(filepath.Dir(appUpdateScheduledCopy(base)), startupPortableReceiptLeaf),
+		path:     filepath.Join(filepath.Dir(target), startupPortableReceiptLeaf),
 		identity: info, digest: sha256.Sum256(encrypted),
 	}, appSetupProof{r.Manifest, r.Signature}, nil
 }
@@ -455,7 +543,8 @@ func startupPortableReceiptRemovalFor(base, sid string, trust appUpdateTrust) (s
 // and the bound SID identify the receipt owner. The origin is never opened.
 func startupPortableReceiptDeleteWith(p startupPortableReceiptRemoval, base, sid string, trust appUpdateTrust,
 	open func(string, bool) (syscall.Handle, syscall.ByHandleFileInformation, func(), error), taskAbsent func() bool) error {
-	if p.path != filepath.Join(filepath.Dir(appUpdateScheduledCopy(base)), startupPortableReceiptLeaf) {
+	if !strings.EqualFold(filepath.Base(p.path), startupPortableReceiptLeaf) ||
+		!isStartupScheduledCopy(base, filepath.Join(filepath.Dir(p.path), appUpdateInstalledName)) {
 		return errStartupPortableConflict
 	}
 	h, info, closeAll, err := open(p.path, true)

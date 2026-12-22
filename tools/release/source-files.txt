@@ -15,9 +15,13 @@ app_full_uninstall_filter_windows.go
 app_full_uninstall_filter_windows_test.go
 app_legacy_cleanup_profile_windows.go
 app_legacy_cleanup_profile_windows_test.go
+app_legacy_cleanup_registration_test.go
 app_legacy_cleanup_registry_windows.go
+app_legacy_cleanup_setup_paths_windows.go
+app_legacy_cleanup_setup_paths_windows_test.go
 app_legacy_cleanup_startup_copy_windows.go
 app_legacy_cleanup_startup_copy_windows_test.go
+app_legacy_cleanup_startup_scan_windows_test.go
 app_legacy_cleanup_startup_windows.go
 app_legacy_cleanup_trust_windows.go
 app_legacy_cleanup_vendor.go
@@ -56,6 +60,7 @@ app_update_ui_windows.go
 app_version.go
 backup.go
 backup_import_windows_test.go
+backup_save_dialog_windows_test.go
 backup_test.go
 backup_windows.go
 browser_https_windows_test.go
@@ -182,6 +187,7 @@ site_rules_windows_test.go
 speed_windows_test.go
 startup_portable_origin_windows.go
 startup_portable_origin_windows_test.go
+startup_scheduler_migration_qa_windows_test.go
 startup_windows.go
 startup_windows_test.go
 subscriptions.go

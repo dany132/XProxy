@@ -49,7 +49,7 @@ func queryStartupStatus() {
 // app announces that it is ready before starting this optional work.
 func beginStartupCopyRefresh(h uintptr) {
 	pendingUpdateStartupCopy.start(
-		func() startupCopyResult { return refreshConfirmedStartupCopy(startupEnabled, copyStartupExecutable) },
+		func() startupCopyResult { return refreshConfirmedStartupCopy(startupEnabled, refreshStartupExecutable) },
 		func() { call("PostMessageW", h, wmUpdateStartupCopy, 0, 0) },
 	)
 }
@@ -230,9 +230,9 @@ func settingsMenuItems() []menuItem {
 	}
 	exporter := item(idExport, "Экспорт настроек")
 	dns := checked(idDNSSettings, dnsSettingsTitle, state.DNS.anyEnabled())
-	route := checked(idCheckRoute, "Проверять маршрут в фоне…", prefs.CheckRoute)
-	subscriptions := item(idSubscriptionsDialog, "Подписки…")
-	sites := checked(idSiteRules, "Правила сайтов (GeoSite)…", state.Sites.Enabled)
+	route := checked(idCheckRoute, "Проверять маршрут в фоне", prefs.CheckRoute)
+	subscriptions := item(idSubscriptionsDialog, "Подписки")
+	sites := checked(idSiteRules, "Правила сайтов (GeoSite)", state.Sites.Enabled)
 	if unavailable {
 		for _, row := range []*menuItem{&minimized, &connect, &exporter, &dns, &route, &subscriptions, &sites} {
 			row.flags |= 3
@@ -246,13 +246,13 @@ func settingsMenuItems() []menuItem {
 		item(idCheckComponents, "Проверить компоненты"), item(idComponentUpdates, componentUpdateMenuLabel()),
 	}
 	if _, _, ok := selectedCoreUpdate(); ok {
-		items = append(items, item(idRevertComponentCore, "Вернуть встроенный Xray…"))
+		items = append(items, item(idRevertComponentCore, "Вернуть встроенный Xray"))
 	}
 	update := appUpdateMenuItem()
 	if startupCopyPending {
 		update.flags |= 3
 	}
-	items = append(items, sep, update, sep, item(idDiagnostics, "Диагностика…"), route, item(idHelp, "Справка"))
+	items = append(items, sep, update, sep, item(idDiagnostics, "Диагностика"), route, item(idHelp, "Справка"))
 	if !trayReady {
 		items = append(items, sep, item(idTrayExit, "Выход"))
 	}

@@ -8,15 +8,23 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"unsafe"
 )
 
+const (
+	backupExportTitle     = "Экспорт настроек"
+	backupExportFilter    = "Настройки XProxy (*.xproxy)"
+	backupExportFileName  = "XProxy-settings.xproxy"
+	backupExportExtension = "xproxy"
+)
+
 func backupFileFilter(saving bool) []uint16 {
 	label, pattern := "Настройки XProxy (*.json; *.xproxy)", "*.json;*.xproxy"
 	if saving {
-		label, pattern = "Настройки XProxy (*.xproxy)", "*.xproxy"
+		label, pattern = backupExportFilter, "*.xproxy"
 	}
 	return backupDialogFilter(label, pattern)
 }
@@ -28,26 +36,145 @@ func backupDialogFilter(label, pattern string) []uint16 {
 }
 
 func chooseBackup(saving bool) string {
+	if saving {
+		if path, shown := chooseBackupSave(win); shown {
+			return path
+		}
+	}
+	// Retain the legacy picker if the native Common Item Dialog cannot be
+	// configured, and keep the import picker and its filename filter unchanged.
 	f := make([]uint16, 32768)
 	filter := backupFileFilter(saving)
-	ext := "xproxy"
 	name := "GetOpenFileNameW"
 	title := "Импорт настроек из доверенного файла"
 	flags := uint32(0x80000 | 0x800 | 0x8 | 0x1000)
+	var initialDir *uint16
 	if saving {
-		filename := "XProxy-settings.xproxy"
 		name = "GetSaveFileNameW"
-		title = "Экспорт настроек"
-		flags = 0x80000 | 0x800 | 0x8 | 2
-		initial, _ := syscall.UTF16FromString(filename)
+		title = backupExportTitle
+		flags = 0x02000000 | 0x80000 | 0x800 | 0x8 | 2
+		initial, _ := syscall.UTF16FromString(backupExportFileName)
 		copy(f, initial)
+		if desktop := backupDesktopPath(); desktop != "" {
+			initialDir = utf(desktop)
+		}
 	}
-	o := openFile{Owner: win, Title: utf(title), Filter: &filter[0], FilterIndex: 1, File: &f[0], MaxFile: uint32(len(f)), DefExt: utf(ext), Flags: flags}
+	o := openFile{Owner: win, Title: utf(title), Filter: &filter[0], FilterIndex: 1, File: &f[0], MaxFile: uint32(len(f)), DefExt: utf(backupExportExtension), Flags: flags, InitialDir: initialDir}
 	o.Size = uint32(unsafe.Sizeof(o))
 	if r, _, _ := comdlg.NewProc(name).Call(uintptr(unsafe.Pointer(&o))); r == 0 {
 		return ""
 	}
 	return syscall.UTF16ToString(f)
+}
+
+var (
+	backupDesktopID     = syscall.GUID{Data1: 0xb4bfcc3a, Data2: 0xdb2c, Data3: 0x424c, Data4: [8]byte{0xb0, 0x29, 0x7f, 0xe9, 0x9a, 0x87, 0xc6, 0x41}}
+	backupSaveDialogID  = syscall.GUID{Data1: 0xc0b4e2f3, Data2: 0xba21, Data3: 0x4773, Data4: [8]byte{0x8d, 0xba, 0x33, 0x5e, 0xc9, 0x46, 0xeb, 0x8b}}
+	backupFileDialogIID = syscall.GUID{Data1: 0x42f85136, Data2: 0xdb7e, Data3: 0x439c, Data4: [8]byte{0x85, 0xf1, 0xe4, 0x07, 0x5d, 0x13, 0x5f, 0xc8}}
+	backupShellItemIID  = syscall.GUID{Data1: 0x43826d1e, Data2: 0xe718, Data3: 0x42ee, Data4: [8]byte{0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe}}
+)
+
+func backupDesktopItem() uintptr {
+	var item uintptr
+	rc, _, _ := shell.NewProc("SHGetKnownFolderItem").Call(uintptr(unsafe.Pointer(&backupDesktopID)), 0, 0, uintptr(unsafe.Pointer(&backupShellItemIID)), uintptr(unsafe.Pointer(&item)))
+	if int32(rc) < 0 {
+		return 0
+	}
+	return item
+}
+
+func backupDesktopPath() string {
+	var p *uint16
+	rc, _, _ := shell.NewProc("SHGetKnownFolderPath").Call(uintptr(unsafe.Pointer(&backupDesktopID)), 0, 0, uintptr(unsafe.Pointer(&p)))
+	return backupTakeShellPath(p, rc)
+}
+
+func backupTakeShellPath(p *uint16, rc uintptr) string {
+	if p == nil {
+		return ""
+	}
+	defer appUpdateOle.NewProc("CoTaskMemFree").Call(uintptr(unsafe.Pointer(p)))
+	if int32(rc) < 0 {
+		return ""
+	}
+	for n := 0; n < 32768; n++ {
+		if *(*uint16)(unsafe.Add(unsafe.Pointer(p), 2*n)) == 0 {
+			return syscall.UTF16ToString(unsafe.Slice(p, n))
+		}
+	}
+	return ""
+}
+
+// newBackupSaveDialog runs on an initialized STA; its caller owns the
+// returned IFileDialog reference. SetFolder overrides the last-used folder;
+// using the known folder also handles a Desktop redirected to OneDrive.
+func newBackupSaveDialog() uintptr {
+	desktop := backupDesktopItem()
+	if desktop == 0 {
+		return 0
+	}
+	defer appSetupCOM(desktop, 2) // Release
+	var d uintptr
+	rc, _, _ := appUpdateOle.NewProc("CoCreateInstance").Call(uintptr(unsafe.Pointer(&backupSaveDialogID)), 0, 1, uintptr(unsafe.Pointer(&backupFileDialogIID)), uintptr(unsafe.Pointer(&d)))
+	if int32(rc) < 0 || d == 0 {
+		return 0
+	}
+	// IFileDialog vtable, after IUnknown and IModalWindow::Show.
+	const (
+		setFileTypes        = 4
+		setFileTypeIndex    = 5
+		setOptions          = 9
+		getOptions          = 10
+		setFolder           = 12
+		setFileName         = 15
+		setTitle            = 17
+		setDefaultExtension = 22
+		overwritePrompt     = 0x02
+		noChangeDir         = 0x08
+		forceFileSystem     = 0x40
+		pathMustExist       = 0x800
+		dontAddToRecent     = 0x02000000
+	)
+	var options uint32
+	filter := struct{ name, spec *uint16 }{utf(backupExportFilter), utf("*.xproxy")}
+	if int32(appSetupCOM(d, getOptions, uintptr(unsafe.Pointer(&options)))) < 0 ||
+		int32(appSetupCOM(d, setOptions, uintptr(options|overwritePrompt|noChangeDir|forceFileSystem|pathMustExist|dontAddToRecent))) < 0 ||
+		int32(appSetupCOM(d, setFileTypes, 1, uintptr(unsafe.Pointer(&filter)))) < 0 ||
+		int32(appSetupCOM(d, setFileTypeIndex, 1)) < 0 ||
+		int32(appSetupCOM(d, setFolder, desktop)) < 0 ||
+		int32(appSetupCOM(d, setFileName, uintptr(unsafe.Pointer(utf(backupExportFileName))))) < 0 ||
+		int32(appSetupCOM(d, setTitle, uintptr(unsafe.Pointer(utf(backupExportTitle))))) < 0 ||
+		int32(appSetupCOM(d, setDefaultExtension, uintptr(unsafe.Pointer(utf(backupExportExtension))))) < 0 {
+		appSetupCOM(d, 2) // Release
+		return 0
+	}
+	return d
+}
+
+func chooseBackupSave(owner uintptr) (path string, shown bool) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	init, _, _ := appUpdateOle.NewProc("CoInitializeEx").Call(0, 2 /* COINIT_APARTMENTTHREADED */)
+	if int32(init) < 0 {
+		return "", false
+	}
+	defer appUpdateOle.NewProc("CoUninitialize").Call()
+	d := newBackupSaveDialog()
+	if d == 0 {
+		return "", false
+	}
+	defer appSetupCOM(d, 2) // Release
+	if rc := appSetupCOM(d, 3 /* Show */, owner); int32(rc) < 0 {
+		return "", true // Do not open a second dialog after cancellation.
+	}
+	var item uintptr
+	if rc := appSetupCOM(d, 20 /* GetResult */, uintptr(unsafe.Pointer(&item))); int32(rc) < 0 || item == 0 {
+		return "", true
+	}
+	defer appSetupCOM(item, 2) // Release
+	var p *uint16
+	rc := appSetupCOM(item, 5 /* GetDisplayName */, 0x80058000 /* SIGDN_FILESYSPATH */, uintptr(unsafe.Pointer(&p)))
+	return backupTakeShellPath(p, rc), true
 }
 
 var portableRoots = []string{"LOCALAPPDATA", "APPDATA", "ProgramFiles", "ProgramFiles(x86)", "USERPROFILE"}
@@ -372,15 +499,10 @@ func importSettingsFile(path string, s State) taskResult {
 }
 
 func transferSettings(saving bool) {
-	transferSettingsWith(saving, message, chooseBackup, cloneState, task)
+	transferSettingsWith(saving, chooseBackup, cloneState, task)
 }
 
-func transferSettingsWith(saving bool, confirm func(string, uintptr) uintptr, pick func(bool) string, snapshot func() State, run func(func() taskResult)) {
-	const yes = 6
-	const yesNoWarningDefaultNo = 0x134
-	if saving && confirm("Файл настроек будет содержать пароли и ключи серверов, а также ссылки подписок без шифрования. Храните его как пароль и не отправляйте посторонним. Если включён DNS для сайтов, для импорта нужен XProxy 0.7.28 или новее. Продолжить?", yesNoWarningDefaultNo) != yes {
-		return
-	}
+func transferSettingsWith(saving bool, pick func(bool) string, snapshot func() State, run func(func() taskResult)) {
 	path := pick(saving)
 	if path == "" {
 		return
@@ -391,11 +513,7 @@ func transferSettingsWith(saving bool, confirm func(string, uintptr) uintptr, pi
 			if err := exportSettingsFile(path, s); err != nil {
 				return taskResult{err: err}
 			}
-			msg := "Настройки экспортированы. Не передавайте файл посторонним."
-			if s.DNS.SitesEnabled {
-				msg += " Для импорта нужен XProxy 0.7.28 или новее."
-			}
-			return taskResult{msg: msg}
+			return taskResult{msg: "Настройки экспортированы."}
 		}
 		return importSettingsFile(path, s)
 	})

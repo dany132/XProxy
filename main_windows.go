@@ -159,6 +159,7 @@ func makeUI() {
 	statusHandle := ctrl("STATIC", dashboardStatusDisconnected, 0x4000, 0, 87, 42, 218, 34, idStatus)
 	send(statusHandle, 0x30, mainFonts[4], 1)
 	mainSurfaceLabels[statusHandle] = true
+	dashboardConnectHint = surfaceLabel("", 87, 77, 218, 18, small, true)
 	dashboardServerCaption = surfaceLabel("ВЫБРАННЫЙ СЕРВЕР", 334, 40, 172, 18, small, true)
 	dashboardServerName = surfaceLabel("Не выбран", 334, 61, 171, 24, mainFonts[5], false)
 	dashboardRouteCaption = surfaceLabel("НАСТРОЕННЫЕ ПРАВИЛА", 539, 40, 175, 18, small, true)
@@ -308,10 +309,16 @@ func dashboardSessionActive() bool {
 		(!activeBrowserLease.failed(r) || len(state.Rules) != 0)
 }
 func status() {
+	recovery := hasJournal()
 	updateDashboardStatus(dashboardSessionActive())
 	updateSiteCard()
-	setMainButtonVisible(controls[idStart], active == nil && !hasJournal())
-	setMainButtonVisible(controls[idStop], active != nil || hasJournal())
+	startHint := ""
+	if active == nil {
+		startHint = dashboardConnectBlockHint(state, busy, locked, recovery)
+	}
+	setDashboardText(dashboardConnectHint, startHint)
+	setMainButtonVisible(controls[idStart], active == nil && !recovery)
+	setMainButtonVisible(controls[idStop], active != nil || recovery)
 	profile, rule := sel(idProfiles), selectedRuleIndex()
 	hasSelection := profile >= 0 && profile < len(state.Profiles)
 	hasRule := rule >= 0 && rule < len(state.Rules)
@@ -322,7 +329,7 @@ func status() {
 			enable = true
 		}
 		if i == idStop {
-			enable = (!busy || siteApplyCancel != nil && !siteApplyStopRequested) && (active != nil || hasJournal())
+			enable = (!busy || siteApplyCancel != nil && !siteApplyStopRequested) && (active != nil || recovery)
 		}
 		switch i {
 		case idTCP, idTest, idSpeed, idCheckAll, idServerCheckMenu:
@@ -336,12 +343,12 @@ func status() {
 		case idSwitch:
 			enable = enable && canSwitch
 		}
-		if i != idStop && i != idHelp && i != idSettings && i != idServerCheckMenu && i != idTCP && i != idTest && i != idSpeed && i != idCheckAll && i != idSitesInMain && (active != nil || hasJournal()) {
+		if i != idStop && i != idHelp && i != idSettings && i != idServerCheckMenu && i != idTCP && i != idTest && i != idSpeed && i != idCheckAll && i != idSitesInMain && (active != nil || recovery) {
 			enable = enable && (i == idSwitch || i == idAdd || i == idExport || i == idBrowse || i == idRunning || i == idDelRule)
 			enable = enable && !busy && !locked && active != nil && active.alive()
 		}
 		if i == idStart {
-			enable = enable && state.hasRoutes() && globalServer(state) != ""
+			enable = active == nil && startHint == ""
 		}
 		if i == idProgramTab || i == idSitesTab || i == idJournalFilter {
 			enable = true
@@ -512,6 +519,19 @@ func applyRuleState(next State, msg, path string) {
 	}
 	startProgramRuleApply(active, cloneState(), next, msg, path)
 }
+
+func deleteServerPrompt(s State, serverID string) string {
+	if globalServer(s) != serverID {
+		return "Удалить сервер? Правила останутся без изменений."
+	}
+	for _, p := range s.Profiles {
+		if p.ID != serverID {
+			return "Удалить сервер? Правила сохранятся. Для подключения будет выбран первый из оставшихся серверов."
+		}
+	}
+	return "Удалить сервер? Правила сохранятся, но для подключения нужно будет добавить сервер."
+}
+
 func handle(id int) {
 	switch id {
 	case idProgramTab, idSitesTab:
@@ -544,7 +564,7 @@ func handle(id int) {
 		if !ok {
 			return
 		}
-		if !confirm("Удалить профиль и все его правила?") {
+		if !confirm(deleteServerPrompt(state, p.ID)) {
 			return
 		}
 		s := cloneState()

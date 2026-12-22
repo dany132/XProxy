@@ -98,6 +98,33 @@ func TestBrowserProxyLeavesThirdPartyChangesAndRecoversPartialFailure(t *testing
 		t.Fatal("rewrote new third-party settings")
 	}
 }
+func TestBrowserProxyRetainsJournalWhenPACAndOwnedExplicitEndpointCoexist(t *testing.T) {
+	b := &fakeBrowserProxy{state: browserProxyState{Flags: browserProxyDirect | browserProxyDetect}}
+	j := &fakeBrowserJournal{}
+	tx := browserProxyTxn{b, j}
+	if e := tx.start(19382); e != nil {
+		t.Fatal(e)
+	}
+	saved := *j.saved
+	b.state.Flags |= browserProxyPAC
+	b.state.PACHash = headerMask("new-pac")
+	changed := b.state
+	writes, notifications := b.writes, b.notifications
+	if restored, e := tx.restore(); restored || e == nil || !strings.Contains(e.Error(), saved.Applied.Server) ||
+		j.saved == nil || *j.saved != saved || b.state != changed || b.writes != writes || b.notifications != notifications {
+		t.Fatalf("mixed proxy must not be overwritten or treated as released: %v", e)
+	}
+
+	// After the user disables only the explicit proxy, the same inactive
+	// address may remain stored, but an independent PAC owns the route.
+	b.state.Flags &^= browserProxyExplicit
+	changed = b.state
+	if restored, e := tx.restore(); restored || e != nil ||
+		j.saved != nil || b.state != changed || b.writes != writes || b.notifications != notifications {
+		t.Fatalf("confirmed release must keep the new PAC unchanged: %v", e)
+	}
+}
+
 func TestBrowserProxyPreservesIndependentBypassEdit(t *testing.T) {
 	b := &fakeBrowserProxy{state: browserProxyState{Flags: browserProxyDirect | browserProxyDetect, BypassHash: headerMask("<local>")}}
 	j := &fakeBrowserJournal{}

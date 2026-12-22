@@ -45,20 +45,28 @@ type appLegacyCleanupSetupPlan struct {
 	identity     syscall.ByHandleFileInformation
 	started      bool // already has a verified durable normal uninstall intent
 	unsafeKey    bool
+	unsafeApp    bool
+	unsafePrior  bool
 	orphan       []appLegacyCleanupOrphanArtifact
+	files        []appLegacyCleanupSetupFile
+}
+
+func (p appLegacyCleanupSetupPlan) ready() bool {
+	return p.mode != "" || len(p.orphan) != 0 || len(p.files) != 0
 }
 
 type appLegacyCleanupPlanState struct {
-	sid             string
-	setup           appLegacyCleanupSetupPlan
-	core            appFullUninstallCorePlanState
-	filter          appFullUninstallFilterPlanState
-	filterAllowed   bool
-	startupProof    string
-	startupRetained bool
-	startupCopy     appLegacyCleanupStartupCopyPlan
-	vendor          appLegacyCleanupVendorStep
-	remove, retain  []string
+	sid                  string
+	setup                appLegacyCleanupSetupPlan
+	core                 appFullUninstallCorePlanState
+	filter               appFullUninstallFilterPlanState
+	filterAllowed        bool
+	startupProof         string
+	startupRetained      bool
+	startupCopy          appLegacyCleanupStartupCopyPlan
+	startupCopyProtected appLegacyCleanupStartupCopyPlan
+	vendor               appLegacyCleanupVendorStep
+	remove, retain       []string
 }
 
 func appLegacyCleanupOnlyPlan(args []string) (bool, error) {
@@ -113,20 +121,23 @@ func appLegacyCleanupVerifyOrigin(base, exe string) (string, error) {
 func appLegacyCleanupSetupSnapshot(base string) (appLegacyCleanupSetupPlan, error) {
 	p := appLegacyCleanupSetupPlan{base: base}
 	target := filepath.Join(base, appUpdateInstalledName)
-	present, err := appSetupIsOrdinary(target)
-	if err != nil {
-		return p, errors.New("Путь к установленному XProxy не подтверждён; ничего не удалено")
-	}
 	_, baseErr := os.Lstat(base)
 	baseOK := baseErr == nil && appUpdateProtectedDir(base, false) == nil
-	if baseErr != nil && !os.IsNotExist(baseErr) || present && !baseOK {
-		return p, errors.New("Защита папки установки XProxy не подтверждена")
+	if !baseOK && !os.IsNotExist(baseErr) {
+		// This fixed subtree may contain foreign or inaccessible files. It
+		// must not veto independently proved objects of other cleanup phases.
+		p.unsafeApp = true
+		return p, nil
 	}
+	var present bool
 	var proof appSetupProof
-	if baseOK && !present {
-		p.orphan = appLegacyCleanupOrphanLauncher(base)
-	}
+	var err error
 	if baseOK {
+		present, err = appSetupIsOrdinary(target)
+		if err != nil {
+			p.unsafeApp = true
+			return p, nil
+		}
 		if intent, e := appSetupReadIntent(base); e != nil || intent != nil {
 			return p, errors.New("Сначала завершите предыдущую установку XProxy")
 		}
@@ -138,48 +149,80 @@ func appLegacyCleanupSetupSnapshot(base string) (appLegacyCleanupSetupPlan, erro
 	reg, regErr := appLegacyCleanupReadRegistration(base, present && baseOK)
 	if regErr != nil {
 		p.unsafeKey = true
-		if present {
-			return p, fmt.Errorf("запись установленного XProxy: %w", regErr)
-		}
+		p.unsafeApp = present
+		// Do not treat inaccessible, linked or unexpected registration as
+		// absence or remove the app it might still reference.
+		return p, nil
+	}
+	if !baseOK && reg.version == "" {
 		return p, nil
 	}
 	p.registration = reg
 	if !p.started && reg.version != "" {
 		proof = reg.proof
 	}
-	if !present && reg.version == "" {
-		return p, nil
-	}
 	trust, err := configuredAppUpdate()
 	if err != nil {
 		return p, err
 	}
-	m, err := verifyAppRelease(trust, proof.manifest, proof.signature)
-	if err != nil || reg.version != "" && reg.version != m.Version {
-		if present {
-			return p, errors.New("Подпись или версия установленного XProxy не подтверждена")
+	if p.started || reg.version != "" {
+		m, err := verifyAppRelease(trust, proof.manifest, proof.signature)
+		if err != nil || reg.version != "" && reg.version != m.Version {
+			p.unsafeApp = present || p.started
+			p.unsafeKey = reg.version != ""
+			return p, nil
 		}
-		p.unsafeKey = reg.version != ""
+		if present {
+			physical, info, err := appSetupRemovalFileIdentity(target)
+			if err != nil || !strings.EqualFold(physical, `\\?\`+target) {
+				p.unsafeApp = true
+				return p, nil
+			}
+			if _, err := appSetupVerifyFileProof(target, proof); err != nil {
+				p.unsafeApp = true
+				return p, nil
+			}
+			p.mode, p.identity = "installed", appFullUninstallCoreIdentity(info, false)
+		} else if reg.version != "" {
+			p.mode = "stale-registration"
+		} else if p.started {
+			// A surviving removal intent with neither executable nor ARP
+			// cannot confirm a completed uninstall. Keep its recovery file.
+			p.unsafeApp = true
+			return p, nil
+		}
+		p.proof = proof
+	}
+	if !baseOK {
 		return p, nil
 	}
-	p.proof = proof
 	if !present {
-		p.mode = "stale-registration"
-		return p, nil
+		p.orphan = appLegacyCleanupOrphanLauncher(base)
 	}
-	physical, info, err := appSetupRemovalFileIdentity(target)
-	if err != nil || !strings.EqualFold(physical, `\\?\`+target) {
-		return p, errors.New("Физический путь установленного XProxy не подтверждён")
+	proofs := appLegacyCleanupHistoricalStartupProofs()
+	if len(proof.manifest) != 0 {
+		proofs = append([]appSetupProof{proof}, proofs...)
 	}
-	if _, err := appSetupVerifyFileProof(target, proof); err != nil {
-		return p, err
+	if present && p.mode == "" {
+		// Registration is proven absent. This is the one exact installed
+		// target, not a portable copy picked up outside XProxyApp.
+		f, retained := appLegacyCleanupScanSetupReleaseFile(base, appUpdateInstalledName, trust, proofs, appUpdateOpenProtectedLegacyTarget)
+		p.unsafeApp = retained || f.leaf == ""
+		if p.unsafeApp {
+			return p, nil
+		}
+		p.files = append(p.files, f)
 	}
-	p.mode, p.identity = "installed", appFullUninstallCoreIdentity(info, false)
+	f, retained := appLegacyCleanupScanSetupReleaseFile(base, appUpdatePreviousName, trust, proofs, appUpdateOpenProtectedLegacyTarget)
+	p.unsafePrior = retained
+	if f.leaf != "" {
+		p.files = append(p.files, f)
+	}
 	return p, nil
 }
 
 func appLegacyCleanupRemoveSetup(p appLegacyCleanupSetupPlan, stage string) error {
-	if p.mode == "" && len(p.orphan) == 0 {
+	if !p.ready() {
 		return nil
 	}
 	now, err := appLegacyCleanupSetupSnapshot(p.base)
@@ -194,45 +237,66 @@ func appLegacyCleanupRemoveSetup(p appLegacyCleanupSetupPlan, stage string) erro
 			return err
 		}
 	}
-	if p.mode == "" {
-		return nil
-	}
-	if p.mode == "stale-registration" {
+	switch p.mode {
+	case "":
+	case "stale-registration":
 		// The canonical executable is already absent, but the exact key
 		// still carries the verified signed XProxy release envelope.
 		if err := appLegacyCleanupRemoveRegistration(p.base, p.registration, false); err != nil {
 			return err
 		}
-		return appSetupFlushRegistrationArea()
-	}
-	if p.mode != "installed" {
-		return errors.New("Неподдерживаемое состояние установки XProxy")
-	}
-	if !p.started {
-		if err := appSetupWriteRemovalIntent(p.base, p.proof); err != nil {
+		if err := appSetupFlushRegistrationArea(); err != nil {
 			return err
 		}
-	}
-	// The independently verified special helper already owns the idle
-	// guard. Keep the existing worker's durable intent and exact proof.
-	store := appSetupWindowsStore()
-	store.ownership = func(base string) (string, error) {
-		got, err := appLegacyCleanupReadRegistration(base, true)
+	case "installed":
+		if !p.started {
+			if err := appSetupWriteRemovalIntent(p.base, p.proof); err != nil {
+				return err
+			}
+		}
+		// The verified special helper already owns the idle guard. Preserve
+		// the existing worker's durable intent and exact registration proof.
+		store := appSetupWindowsStore()
+		store.ownership = func(base string) (string, error) {
+			got, err := appLegacyCleanupReadRegistration(base, true)
+			if err != nil {
+				return "", err
+			}
+			if !reflect.DeepEqual(got, p.registration) {
+				return "", errLegacyCleanupRegistryProof
+			}
+			return got.version, nil
+		}
+		store.removeRegistration = func() error { return appLegacyCleanupRemoveRegistration(p.base, p.registration, true) }
+		removed, err := appSetupRemoveOwned(p.base, stage, store)
 		if err != nil {
-			return "", err
+			return err
 		}
-		if !reflect.DeepEqual(got, p.registration) {
-			return "", errLegacyCleanupRegistryProof
+		if !removed {
+			return errors.New("Windows ещё не подтвердила удаление XProxy")
 		}
-		return got.version, nil
+	default:
+		return errors.New("Неподдерживаемое состояние установки XProxy")
 	}
-	store.removeRegistration = func() error { return appLegacyCleanupRemoveRegistration(p.base, p.registration, true) }
-	removed, err := appSetupRemoveOwned(p.base, stage, store)
+	if len(p.files) == 0 {
+		return nil
+	}
+	trust, err := configuredAppUpdate()
 	if err != nil {
 		return err
 	}
-	if !removed {
-		return errors.New("Windows ещё не подтвердила удаление XProxy")
+	for _, f := range p.files {
+		if f.leaf == appUpdateInstalledName {
+			// Recheck at the mutation boundary as well. A contradictory
+			// registration is not part of this orphan-file cleanup.
+			recheck, err := appLegacyCleanupReadRegistration(p.base, true)
+			if err != nil || recheck.version != "" {
+				return errLegacyCleanupRegistryProof
+			}
+		}
+		if err := appLegacyCleanupRemoveSetupReleaseFile(p.base, f, trust, appUpdateOpenProtectedLegacyTarget); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -251,7 +315,7 @@ func appLegacyCleanupPrepare(base, stage, sid string) (appLegacyCleanupPlanState
 	if p.core.paths.sid != sid {
 		return p, errors.New("Не подтверждена исходная учётная запись Windows")
 	}
-	if p.core.sharedMachine && (p.setup.mode != "" || len(p.setup.orphan) != 0) {
+	if p.core.sharedMachine && p.setup.ready() {
 		p.retain = append(p.retain, "Установка Windows может использоваться другой учётной записью; системные записи XProxy сохранены.")
 	} else {
 		switch p.setup.mode {
@@ -263,9 +327,23 @@ func appLegacyCleanupPrepare(base, stage, sid string) (appLegacyCleanupPlanState
 		if len(p.setup.orphan) != 0 {
 			p.remove = append(p.remove, "Сохранившийся подтверждённый деинсталлятор и его запись.")
 		}
+		for _, f := range p.setup.files {
+			switch f.leaf {
+			case appUpdateInstalledName:
+				p.remove = append(p.remove, "Подписанный XProxy в Program Files без записи установки.")
+			case appUpdatePreviousName:
+				p.remove = append(p.remove, "Подписанная предыдущая версия XProxy в Program Files.")
+			}
+		}
 	}
 	if p.setup.unsafeKey {
-		p.retain = append(p.retain, "Запись в реестре не подтверждена как XProxy.")
+		p.retain = append(p.retain, "Запись XProxy в Windows сохранена: не совпали точное место, права или подписанные данные.")
+	}
+	if p.setup.unsafeApp {
+		p.retain = append(p.retain, "Установка XProxy в Program Files сохранена: путь, права или подписанные данные файла не совпали.")
+	}
+	if p.setup.unsafePrior {
+		p.retain = append(p.retain, "Предыдущая копия XProxy в Program Files сохранена: её подпись, путь или права не прошли проверку.")
 	}
 	p.remove = append(p.remove, p.core.Remove...)
 	p.startupProof, p.startupRetained = appLegacyCleanupStartupProof(sid)
@@ -279,10 +357,12 @@ func appLegacyCleanupPrepare(base, stage, sid string) (appLegacyCleanupPlanState
 		if p.setup.mode == "installed" {
 			installedProof = p.setup.proof
 		}
-		p.startupCopy = appLegacyCleanupPlanStartupCopy(base, stage, sid, p.startupProof, installedProof)
+		p.startupCopy, p.startupCopyProtected = appLegacyCleanupPlanStartupCopies(base, stage, sid, p.startupProof, installedProof, appLegacyCleanupPlanStartupCopyAt)
 	}
 	p.remove = append(p.remove, p.startupCopy.Remove...)
+	p.remove = append(p.remove, p.startupCopyProtected.Remove...)
 	p.retain = append(p.retain, appLegacyCleanupCoreDisplayRetain(p.core.Retain, p.startupCopy)...)
+	p.retain = append(p.retain, p.startupCopyProtected.Retain...)
 	p.filterAllowed = !p.core.sharedMachine
 	if p.filterAllowed {
 		p.filter, err = appFullUninstallFilterPlan()
@@ -310,7 +390,7 @@ func appLegacyCleanupCoreDisplayRetain(core []string, startupCopy appLegacyClean
 	for _, note := range core {
 		if note == "Профили, пароли и настройки текущей учётной записи" ||
 			note == "Копия XProxy для автозапуска: подлинность файла не подтверждена" &&
-				(len(startupCopy.Remove) != 0 || len(startupCopy.Retain) != 0) {
+				(startupCopy.checkedAbsent || len(startupCopy.Remove) != 0 || len(startupCopy.Retain) != 0) {
 			continue
 		}
 		retained = append(retained, note)
@@ -486,7 +566,7 @@ func appLegacyCleanupApplyMachine(base, stage, sid string) (string, error) {
 		},
 		core: func() error { return appLegacyCleanupCoreExecute(p.core) },
 	}
-	if !p.core.sharedMachine && (p.setup.mode != "" || len(p.setup.orphan) != 0) {
+	if !p.core.sharedMachine && p.setup.ready() {
 		steps.setup = func() error { return appLegacyCleanupRemoveSetup(p.setup, stage) }
 	}
 	if p.filterAllowed && p.filter.proof != nil {
@@ -504,8 +584,10 @@ func appLegacyCleanupApplyMachine(base, stage, sid string) (string, error) {
 	if p.startupProof != "" {
 		steps.startup = func() error { return appLegacyCleanupRemoveStartup(sid, p.startupProof) }
 	}
-	if !p.core.sharedMachine && p.startupCopy.Ready() {
-		steps.startupCopy = func() error { return appLegacyCleanupExecuteStartupCopy(p.startupCopy) }
+	if !p.core.sharedMachine && (p.startupCopy.Ready() || p.startupCopyProtected.Ready()) {
+		steps.startupCopy = func() error {
+			return appLegacyCleanupExecuteStartupCopies(appLegacyCleanupExecuteStartupCopy, p.startupCopy, p.startupCopyProtected)
+		}
 	}
 	vendor, cleanup, err := appLegacyCleanupPrepareVendorForApply(steps, p.vendor)
 	if cleanup != nil {
@@ -524,10 +606,16 @@ func appLegacyCleanupMachineResult(p appLegacyCleanupPlanState, text string, err
 		incomplete = append(incomplete, "Удаление задачи автозапуска текущей учётной записи не подтверждено.")
 	}
 	if p.startupCopy.keptKnown {
-		incomplete = append(incomplete, "Штатная копия XProxy для автозапуска осталась или не была проверена.")
+		incomplete = append(incomplete, "Копия XProxy в прежней папке автозапуска осталась или не была проверена.")
+	}
+	if p.startupCopyProtected.keptKnown {
+		incomplete = append(incomplete, "Копия XProxy в защищённой папке автозапуска осталась или не была проверена.")
 	}
 	if p.setup.unsafeKey {
 		incomplete = append(incomplete, "Удаление записи установки XProxy в Windows не подтверждено.")
+	}
+	if p.setup.unsafeApp || p.setup.unsafePrior {
+		incomplete = append(incomplete, "Часть файлов установки XProxy в Program Files осталась или не была проверена.")
 	}
 	if p.core.keptKnown {
 		incomplete = append(incomplete, "Часть штатных файлов XProxy в системной папке осталась или не была проверена.")

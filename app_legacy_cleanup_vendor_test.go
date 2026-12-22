@@ -286,3 +286,62 @@ func TestAppLegacyVendorOnlyBlocksCompletionForProvenRetainedItems(t *testing.T)
 		})
 	}
 }
+
+func TestAppLegacyVendorSamePackageDifferentProofIsNotRemoved(t *testing.T) {
+	before := appLegacyVendorObservation{eligible: true, key: "proxifyre-key", proof: "protected-old-location"}
+	after := before
+	after.proof = "changed-location"
+	driver := appLegacyVendorObservation{key: "ndis-key", eligible: true}
+	obs := before
+	var ops = appLegacyVendorOperations{
+		guard:      func() error { return nil },
+		proxi:      func() (appLegacyVendorObservation, error) { return obs, nil },
+		driver:     func() (appLegacyVendorObservation, error) { return driver, nil },
+		sameProxi:  func(a, b appLegacyVendorObservation) bool { return a.proof == b.proof },
+		sameDriver: func(a, b appLegacyVendorObservation) bool { return a.key == b.key },
+		removeProxi: func(context.Context, string) (bool, []string, error) {
+			t.Fatal("cannot remove a different observation of the same ProxiFyre version")
+			return false, nil, nil
+		},
+		removeDriver: func(context.Context, appLegacyVendorObservation) (bool, bool, []string, error) {
+			t.Fatal("cannot remove NDISRD while ProxiFyre is ambiguous")
+			return false, false, nil, nil
+		},
+	}
+	p, err := appLegacyVendorPlanWith(ops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs = after
+	out, err := appLegacyVendorExecuteWith(context.Background(), p, ops)
+	if err != nil || !out.Partial || len(out.Removed) != 0 {
+		t.Fatalf("out=%+v err=%v", out, err)
+	}
+}
+
+func TestAppLegacyVendorStartTypeAndProcessReadiness(t *testing.T) {
+	for _, tt := range []struct {
+		start, delay uint32
+		want         bool
+	}{
+		{2, 0, true}, {2, 1, true}, {3, 0, true}, {4, 0, true},
+		{0, 0, false}, {1, 0, false}, {2, 2, false}, {4, 1, false}, {5, 0, false},
+	} {
+		if got := legacyProxiStartMatches(tt.start, tt.delay); got != tt.want {
+			t.Errorf("start %d delay %d: ready=%v want %v", tt.start, tt.delay, got, tt.want)
+		}
+	}
+	for _, tt := range []struct {
+		pid     uint32
+		engines []uint32
+		want    bool
+	}{
+		{0, nil, true}, {0, []uint32{7}, false},
+		{7, []uint32{7}, true}, {7, nil, false}, {7, []uint32{42}, false},
+		{7, []uint32{7, 42}, false},
+	} {
+		if got := legacyProxiProcessesMatch(tt.pid, tt.engines); got != tt.want {
+			t.Errorf("service PID %d engine PIDs %v: ready=%v want %v", tt.pid, tt.engines, got, tt.want)
+		}
+	}
+}

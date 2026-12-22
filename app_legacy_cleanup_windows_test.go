@@ -115,6 +115,7 @@ func TestAppLegacyCleanupStartupCopyRetainedLabelsDoNotClaimRemoval(t *testing.T
 		want []string
 	}{
 		{"shared-or-unexamined-keeps-core-warning", appLegacyCleanupStartupCopyPlan{}, []string{generic, unrelated}},
+		{"empty-startup-directory-is-not-a-copy", appLegacyCleanupStartupCopyPlan{checkedAbsent: true}, []string{unrelated}},
 		{"copy-retained-with-reason", appLegacyCleanupStartupCopyPlan{Retain: []string{details}}, []string{unrelated, details}},
 		{"copy-only-planned", appLegacyCleanupStartupCopyPlan{Remove: []string{"Копия запланирована к удалению"}}, []string{unrelated}},
 	} {
@@ -207,12 +208,12 @@ func TestAppLegacyCleanupRegistryACLRejectsOnlyEffectiveWrites(t *testing.T) {
 }
 
 func TestAppLegacyCleanupStockInstalledRecordRequiresLiveSignedCanonicalAnchor(t *testing.T) {
-	for _, v := range []string{"0.7.21", "0.7.22", "0.7.23", "0.7.24", "0.7.25", "0.7.26", "0.7.27", "0.7.28", "0.7.29"} {
+	for _, v := range []string{"0.7.21", "0.7.22", "0.7.23", "0.7.24", "0.7.25", "0.7.26", "0.7.27", "0.7.28", "0.7.29", "0.7.30"} {
 		if !appLegacyCleanupKnownStockRegistryVersion(v) {
 			t.Fatalf("known Setup version %s excluded", v)
 		}
 	}
-	for _, v := range []string{"", "0.7.20", "0.7.30", "0.7.24-beta", "0.7.25-beta", "0.7.26-preview.1", "0.7.26.0"} {
+	for _, v := range []string{"", "0.7.20", "0.7.31", "0.7.24-beta", "0.7.25-beta", "0.7.26-preview.1", "0.7.26.0"} {
 		if appLegacyCleanupKnownStockRegistryVersion(v) {
 			t.Fatalf("unknown version %q eligible for the stock ACL case", v)
 		}
@@ -368,8 +369,11 @@ func TestAppLegacyCleanupKnownRetainedSeparatesPartialFromIntentionalKeeps(t *te
 		want    string
 	}{
 		{"own startup task", appLegacyCleanupPlanState{startupRetained: true}, true, "Задачи"},
-		{"own canonical startup copy", appLegacyCleanupPlanState{startupCopy: appLegacyCleanupStartupCopyPlan{keptKnown: true}}, true, "копия XProxy"},
+		{"own canonical startup copy", appLegacyCleanupPlanState{startupCopy: appLegacyCleanupStartupCopyPlan{keptKnown: true}}, true, "прежней папке"},
+		{"own protected startup copy", appLegacyCleanupPlanState{startupCopyProtected: appLegacyCleanupStartupCopyPlan{keptKnown: true}}, true, "защищённой папке"},
 		{"unconfirmed canonical ARP", appLegacyCleanupPlanState{setup: appLegacyCleanupSetupPlan{unsafeKey: true}}, true, "записи установки"},
+		{"unsigned canonical XProxy executable", appLegacyCleanupPlanState{setup: appLegacyCleanupSetupPlan{unsafeApp: true}}, true, "Program Files"},
+		{"unsigned previous build", appLegacyCleanupPlanState{setup: appLegacyCleanupSetupPlan{unsafePrior: true}}, true, "Program Files"},
 		{"known core", appLegacyCleanupPlanState{core: appFullUninstallCorePlanState{keptKnown: true}}, true, "системной папке"},
 		{"known filter", appLegacyCleanupPlanState{filter: appFullUninstallFilterPlanState{keptKnown: true}}, true, "ProxiFyre"},
 		{"foreign or manually copied files", appLegacyCleanupPlanState{retain: []string{"Другая учётная запись", "Отдельный portable EXE"}, vendor: appLegacyCleanupVendorStep{Retain: []string{"Иная установка"}}}, false, ""},

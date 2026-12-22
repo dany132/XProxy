@@ -50,15 +50,9 @@ func TestSettingsExportAndImportCommandsRoundTrip(t *testing.T) {
 	destination := filepath.Join(dir, "XProxy-settings.xproxy")
 	step := 0
 	var result taskResult
-	transferSettingsWith(true, func(warning string, flags uintptr) uintptr {
+	transferSettingsWith(true, func(saving bool) string {
 		step++
-		if step != 1 || flags != 0x134 || !strings.Contains(warning, "без шифрования") || !strings.Contains(warning, "ссылки подписок") {
-			t.Fatalf("plaintext credentials warning: step=%d flags=%#x text=%q", step, flags, warning)
-		}
-		return 6
-	}, func(saving bool) string {
-		step++
-		if !saving || step != 2 {
+		if !saving || step != 1 {
 			t.Fatal("export invoked the incorrect native-dialog workflow")
 		}
 		return destination
@@ -69,7 +63,7 @@ func TestSettingsExportAndImportCommandsRoundTrip(t *testing.T) {
 		step++
 		result = run()
 	})
-	if step != 4 || result.err != nil || result.newState != nil {
+	if step != 3 || result.err != nil || result.newState != nil || result.msg != "Настройки экспортированы." {
 		t.Fatalf("settings export did not finish: step=%d err=%v", step, result.err)
 	}
 	raw, err := os.ReadFile(destination)
@@ -83,10 +77,7 @@ func TestSettingsExportAndImportCommandsRoundTrip(t *testing.T) {
 	}
 
 	t.Setenv("LOCALAPPDATA", destinationRoot)
-	transferSettingsWith(false, func(string, uintptr) uintptr {
-		t.Fatal("settings import must not display an export warning")
-		return 0
-	}, func(saving bool) string {
+	transferSettingsWith(false, func(saving bool) string {
 		if saving {
 			t.Fatal("import opened a save dialog")
 		}
@@ -119,30 +110,38 @@ func TestSettingsExportAndImportCommandsRoundTrip(t *testing.T) {
 	}
 }
 
-func TestSettingsExportDoesNotReadStateBeforeConsentAndDestination(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		consent    uintptr
-		wantPicker bool
-	}{
-		{"default-no", 7, false},
-		{"cancel-save-dialog", 6, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			picked := false
-			transferSettingsWith(true, func(string, uintptr) uintptr { return tc.consent }, func(bool) string {
-				picked = true
-				return ""
-			}, func() State {
-				t.Fatal("export read settings before consent and a destination")
-				return State{}
-			}, func(func() taskResult) {
-				t.Fatal("export task ran without consent and a destination")
-			})
-			if picked != tc.wantPicker {
-				t.Fatalf("save dialog choice: got %t, want %t", picked, tc.wantPicker)
-			}
-		})
+func TestSettingsExportCancelledDialogDoesNotReadState(t *testing.T) {
+	picked := 0
+	transferSettingsWith(true, func(saving bool) string {
+		picked++
+		if !saving {
+			t.Fatal("export opened an import dialog")
+		}
+		return ""
+	}, func() State {
+		t.Fatal("export read settings before a destination was selected")
+		return State{}
+	}, func(func() taskResult) {
+		t.Fatal("export task ran without a destination")
+	})
+	if picked != 1 {
+		t.Fatalf("save picker ran %d times, want one", picked)
+	}
+}
+
+func TestSettingsExportReturnsRealWriteError(t *testing.T) {
+	// An existing directory cannot be atomically replaced by a file.
+	path := filepath.Join(t.TempDir(), backupExportFileName)
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var result taskResult
+	transferSettingsWith(true, func(bool) string { return path }, func() State { return State{} }, func(run func() taskResult) { result = run() })
+	if result.err == nil || result.msg != "" || result.newState != nil {
+		t.Fatal("export did not report the failed write without changing profiles")
+	}
+	if fi, err := os.Stat(path); err != nil || !fi.IsDir() {
+		t.Fatalf("export modified the previous destination: %v", err)
 	}
 }
 
@@ -255,7 +254,7 @@ func TestFullTransferRebasesPathsAndRegeneratesLocalPassword(t *testing.T) {
 	}
 }
 
-func TestWebsiteDNSSettingsTransferralPreservesScopeAndWarnsOldReaders(t *testing.T) {
+func TestWebsiteDNSSettingsTransferralPreservesScopeAndFormat(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("LOCALAPPDATA", filepath.Join(dir, "Primary"))
 	p, err := parseProfile("socks5://backup-fixture.invalid:1080#Site-DNS")
@@ -269,18 +268,13 @@ func TestWebsiteDNSSettingsTransferralPreservesScopeAndWarnsOldReaders(t *testin
 	}
 	file := filepath.Join(dir, "dns-transfer-v4.xproxy")
 	var result taskResult
-	transferSettingsWith(true, func(warning string, flags uintptr) uintptr {
-		if flags != 0x134 || !strings.Contains(warning, "0.7.28") || !strings.Contains(warning, "без шифрования") {
-			t.Fatal("version or privacy notice missing")
-		}
-		return 6
-	}, func(saving bool) string {
+	transferSettingsWith(true, func(saving bool) string {
 		if !saving {
 			t.Fatal("wrong dialog mode")
 		}
 		return file
 	}, func() State { return s }, func(run func() taskResult) { result = run() })
-	if result.err != nil || !strings.Contains(result.msg, "0.7.28") {
+	if result.err != nil || result.msg != "Настройки экспортированы." {
 		t.Fatalf("v4 export failed: %v", result.err)
 	}
 	raw, err := os.ReadFile(file)

@@ -384,7 +384,7 @@ func openEditorMode(dns, socks bool) {
 		add("BUTTON", action, 0x1000b, 0, 526, 294, 119, 36, idAdd)
 	} else {
 		add("BUTTON", "Настроить SOCKS5…", 0x1000b, 0, 22, 206, 153, 36, idSOCKSForm)
-		add("BUTTON", "Подписки…", 0x1000b, 0, 181, 206, 105, 36, idSubscriptionsDialog)
+		add("BUTTON", "Подписки", 0x1000b, 0, 181, 206, 105, 36, idSubscriptionsDialog)
 		add("BUTTON", "Изменить…", 0x1000b, 0, 292, 206, 106, 36, idSOCKSEdit)
 		add("STATIC", "Вставьте VLESS, SOCKS5, Trojan или HTTP-ссылки, по одной на строку.", 0, 0, 22, 18, 620, 25, 0)
 		addInput = add("EDIT", "", 0x211044, 0x200, 22, 51, 623, 138, idLink)

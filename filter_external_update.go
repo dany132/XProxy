@@ -107,6 +107,23 @@ func matchExternalFilterInstallation(digest string, entries []externalFilterRegi
 	return externalFilterPackage{}, false
 }
 
+// An exact Burn record is only a candidate, never sufficient on its own.
+// Keep this fallback separate from the existing ARP/update offer predicate:
+// an MSI-only install must not be sent through a Burn-owned upgrade/rollback.
+func matchExternalFilterHiddenChild(digest string, entries []externalFilterRegistration, basename func(string) string,
+	prove func(externalFilterPackage) bool,
+) (externalFilterPackage, bool) {
+	if len(entries) != 1 || prove == nil {
+		return externalFilterPackage{}, false
+	}
+	for _, p := range []externalFilterPackage{externalFilterFrom, externalFilterTo} {
+		if digest == p.engineDigest && legacyProxiRegistration(p, entries, basename) == legacyProxiBundleMode && prove(p) {
+			return p, true
+		}
+	}
+	return externalFilterPackage{}, false
+}
+
 type externalFilterPhase string
 
 const (

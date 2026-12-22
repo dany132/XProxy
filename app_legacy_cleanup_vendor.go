@@ -4,10 +4,63 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 const appLegacyProxiLabel = "Официальный ProxiFyre"
 const appLegacyNDISLabel = "Windows Packet Filter (NDISRD)"
+
+type legacyProxiMode uint8
+
+const (
+	legacyProxiBundleMode legacyProxiMode = iota + 1
+	legacyProxiMSIMode
+)
+
+// Both the vendor bundle and the standalone x64 MSI are documented installation
+// paths. The official Burn sets Visible=no on its child MSI; some Windows
+// versions expose only the Burn listing. This classifies an exact ARP row,
+// not ownership. The caller must independently verify the pinned product
+// ID, package, machine context, cache and live engine before uninstalling.
+func legacyProxiRegistration(p externalFilterPackage, entries []externalFilterRegistration, basename func(string) string) legacyProxiMode {
+	if p.registrationMatches(entries, basename) {
+		return legacyProxiBundleMode
+	}
+	if len(entries) != 1 {
+		return 0
+	}
+	r := entries[0]
+	if r.View != "native" || r.Name != "ProxiFyre" || r.Manufacturer != "NT KERNEL" ||
+		!externalFilterVersionMatches(r.Version, p.version) {
+		return 0
+	}
+	if strings.EqualFold(r.Key, p.bundle) && r.MSI == 0 &&
+		externalFilterVersionMatches(r.BundleVersion, p.version) && len(r.UpgradeCodes) == 1 &&
+		strings.EqualFold(r.UpgradeCodes[0], externalFilterBundleUpgradeCode) &&
+		strings.EqualFold(r.Provider, p.bundle) && basename(r.CachePath) == p.filename() {
+		return legacyProxiBundleMode
+	}
+	if strings.EqualFold(r.Key, p.product) &&
+		r.MSI == 1 && r.BundleVersion == "" && len(r.UpgradeCodes) == 0 && r.Provider == "" && r.CachePath == "" {
+		return legacyProxiMSIMode
+	}
+	return 0
+}
+
+// Versions 2.10.1/2.11 specifically preserve these choices across repair
+// and upgrade. Startup type does not identify a foreign installer.
+func legacyProxiStartMatches(start, delayed uint32) bool {
+	return start == 2 && delayed <= 1 || (start == 3 || start == 4) && delayed == 0
+}
+
+// Let the pinned vendor uninstall stop its own service. Never terminate
+// another console process by name, or proceed from a transitioning SCM state.
+func legacyProxiProcessesMatch(servicePID uint32, enginePIDs []uint32) bool {
+	if servicePID == 0 {
+		return len(enginePIDs) == 0
+	}
+	return len(enginePIDs) == 1 && enginePIDs[0] == servicePID
+}
 
 var errLegacyCleanupComponentsRemaining = errors.New("Очистка подтверждённых компонентов не завершена")
 
@@ -20,6 +73,7 @@ type appLegacyVendorObservation struct {
 type appLegacyVendorOperations struct {
 	guard         func() error
 	proxi, driver func() (appLegacyVendorObservation, error)
+	sameProxi     func(appLegacyVendorObservation, appLegacyVendorObservation) bool
 	sameDriver    func(appLegacyVendorObservation, appLegacyVendorObservation) bool
 	removeProxi   func(context.Context, string) (bool, []string, error)
 	removeDriver  func(context.Context, appLegacyVendorObservation) (bool, bool, []string, error)
@@ -94,7 +148,7 @@ func appLegacyVendorExecuteWith(ctx context.Context, p appLegacyCleanupVendorPla
 		return out, nil
 	}
 	switch {
-	case p.proxi.eligible && proxi.eligible && proxi.key == p.proxi.key:
+	case p.proxi.eligible && proxi.eligible && proxi.key == p.proxi.key && (ops.sameProxi == nil || ops.sameProxi(p.proxi, proxi)):
 		reboot, notes, err := ops.removeProxi(ctx, proxi.key)
 		out.Retained = append(out.Retained, notes...)
 		out.Reboot = reboot
@@ -104,6 +158,7 @@ func appLegacyVendorExecuteWith(ctx context.Context, p appLegacyCleanupVendorPla
 			return out, err
 		}
 		if current := appLegacyObserve(appLegacyProxiLabel, ops.proxi); !current.absent {
+			out.Partial = true
 			out.Retained = append(out.Retained, appLegacyNDISLabel+": ProxiFyre ещё зарегистрирован или его остатки неоднозначны.")
 			return out, errors.New("Официальный установщик завершился, но удаление ProxiFyre не подтверждено")
 		}
@@ -140,6 +195,7 @@ func appLegacyVendorExecuteWith(ctx context.Context, p appLegacyCleanupVendorPla
 		return out, err
 	}
 	if current := appLegacyObserve(appLegacyNDISLabel, ops.driver); !current.absent {
+		out.Partial = true
 		return out, fmt.Errorf("%s: удаление не подтверждено, остатки сохранены", appLegacyNDISLabel)
 	}
 	out.Removed = append(out.Removed, appLegacyNDISLabel)

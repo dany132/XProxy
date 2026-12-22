@@ -125,13 +125,18 @@ func forwardAppUpdateStartup() bool {
 }
 
 func forwardAppUpdateStartupWith(base, source string, restorePortable func() bool, forwardLegacy func() bool) bool {
-	if !strings.EqualFold(source, appUpdateScheduledCopy(base)) {
+	if !isStartupScheduledCopy(base, source) {
 		return false
 	}
 	// A valid portable receipt sets the restricted-token update origin.
 	// An invalid receipt also suppresses legacy forwarding; keep running
 	// this scheduled copy rather than silently starting an older product.
 	if restorePortable() {
+		return false
+	}
+	// Only the old fixed scheduler path ever supported forwarding to a
+	// legacy installed copy; a missing receipt at the new path never does.
+	if !strings.EqualFold(source, appUpdateScheduledCopy(base)) {
 		return false
 	}
 	return forwardLegacy()

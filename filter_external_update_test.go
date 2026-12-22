@@ -121,3 +121,47 @@ func TestProxiFyre211DriverCompatibility(t *testing.T) {
 		}
 	}
 }
+
+func TestExternalFilterHiddenChildRequiresExactNativeProof(t *testing.T) {
+	for _, p := range []externalFilterPackage{externalFilterFrom, externalFilterTo} {
+		t.Run(p.version, func(t *testing.T) {
+			burn := externalFilterRegistration{
+				Key: p.bundle, View: "native", Name: "ProxiFyre", Manufacturer: "NT KERNEL",
+				Version: p.version, BundleVersion: p.version, Provider: p.bundle,
+				CachePath: p.filename(), UpgradeCodes: []string{externalFilterBundleUpgradeCode},
+			}
+			msiOnly := externalFilterRegistration{Key: p.product, View: "native", Name: "ProxiFyre", Manufacturer: "NT KERNEL", Version: p.version, MSI: 1}
+			foreign := burn
+			foreign.Provider = "{UNKNOWN}"
+			basename := func(s string) string { return s }
+			for _, tt := range []struct {
+				name         string
+				digest       string
+				entries      []externalFilterRegistration
+				native, want bool
+				calls        int
+			}{
+				{"exact-hidden-child", p.engineDigest, []externalFilterRegistration{burn}, true, true, 1},
+				{"missing-or-conflicting-child", p.engineDigest, []externalFilterRegistration{burn}, false, false, 1},
+				{"standalone-not-Burn-upgradeable", p.engineDigest, []externalFilterRegistration{msiOnly}, true, false, 0},
+				{"wrong-engine", "wrong-bytes", []externalFilterRegistration{burn}, true, false, 0},
+				{"foreign-bundle-provider", p.engineDigest, []externalFilterRegistration{foreign}, true, false, 0},
+				{"duplicate-unchanged-ARP", p.engineDigest, []externalFilterRegistration{burn, burn}, true, false, 0},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					called := 0
+					got, ok := matchExternalFilterHiddenChild(tt.digest, tt.entries, basename, func(proof externalFilterPackage) bool {
+						called++
+						if proof != p {
+							t.Fatalf("foreign MSI identity chosen: %#v", proof)
+						}
+						return tt.native
+					})
+					if ok != tt.want || called != tt.calls || (ok && got != p) {
+						t.Fatalf("got=%#v ok=%v called=%d want %v/%d", got, ok, called, tt.want, tt.calls)
+					}
+				})
+			}
+		})
+	}
+}

@@ -437,6 +437,53 @@ func TestDashboardStatusUsesOnlyLiveSession(t *testing.T) {
 	}
 }
 
+func TestDashboardConnectBlockHint(t *testing.T) {
+	first := Profile{ID: "one"}
+	state := State{Profiles: []Profile{first}}
+	selected := withGlobalServer(state, first.ID)
+	programs := selected
+	programs.Rules = []Rule{{Path: "App.exe", ProfileID: first.ID}}
+	sites := selected
+	sites.Sites = SiteRules{Enabled: true, Domains: []string{"example.test"}}
+	for _, tt := range []struct {
+		name     string
+		s        State
+		busy     bool
+		locked   bool
+		recovery bool
+		want     string
+	}{
+		{name: "empty", want: "Добавьте сервер"},
+		{name: "first row only", s: state, want: "Выберите сервер"},
+		{name: "server only", s: selected, want: "Добавьте программу или сайт"},
+		{name: "program ready", s: programs},
+		{name: "sites only ready", s: sites},
+		{name: "operation", s: programs, busy: true, want: "Дождитесь завершения операции"},
+		{name: "recover session", s: programs, recovery: true, want: "Требуется восстановление"},
+		{name: "locked beats operation", s: programs, locked: true, busy: true, want: "Запуск заблокирован. См. журнал"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := dashboardConnectBlockHint(tt.s, tt.busy, tt.locked, tt.recovery); got != tt.want {
+				t.Fatalf("connect hint = %q; want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDeleteServerPromptDescribesWhatHappensToRules(t *testing.T) {
+	s := State{Profiles: []Profile{{ID: "one"}, {ID: "two"}}, SelectedProfileID: "one"}
+	if got := deleteServerPrompt(s, "two"); !strings.Contains(got, "без изменений") {
+		t.Fatalf("deleting an unselected server: %q", got)
+	}
+	if got := deleteServerPrompt(s, "one"); !strings.Contains(got, "первый из оставшихся") || !strings.Contains(got, "Правила сохранятся") {
+		t.Fatalf("deleting the selected server: %q", got)
+	}
+	s.Profiles = s.Profiles[:1]
+	if got := deleteServerPrompt(s, "one"); !strings.Contains(got, "добавить сервер") || !strings.Contains(got, "Правила сохранятся") {
+		t.Fatalf("deleting the only server: %q", got)
+	}
+}
+
 func newDashboardCaptionFixture(t *testing.T, name string, legacy bool) uintptr {
 	t.Helper()
 	instance, class := moduleHandle(), utf(name)

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
@@ -28,7 +29,7 @@ func appLegacyStartupTestProductionTrust(t *testing.T) appUpdateTrust {
 func TestAppLegacyCleanupStartupCopyHistoricalReceipts(t *testing.T) {
 	trust := appLegacyStartupTestProductionTrust(t)
 	proofs := appLegacyCleanupHistoricalStartupProofs()
-	want := []string{"0.7.21", "0.7.22", "0.7.23", "0.7.24", "0.7.25", "0.7.26", "0.7.27", "0.7.28"}
+	want := []string{"0.7.14", "0.7.15", "0.7.16", "0.7.17", "0.7.18", "0.7.19", "0.7.20", "0.7.21", "0.7.22", "0.7.23", "0.7.24", "0.7.25", "0.7.26", "0.7.27", "0.7.28", "0.7.29"}
 	if len(proofs) != len(want) {
 		t.Fatalf("unexpected fixed set of release receipts: %d", len(proofs))
 	}
@@ -38,8 +39,11 @@ func TestAppLegacyCleanupStartupCopyHistoricalReceipts(t *testing.T) {
 			if err != nil || m.Version != want[i] {
 				t.Fatalf("official release signature failed: %#v %v", m, err)
 			}
-			if i == 4 && (m.Size != 9998848 || m.SHA256 != "37345dc45de3e0ce92fd73936002f7bab1712524ce3ae80aff12e815c158c2c1") {
+			if m.Version == "0.7.25" && (m.Size != 9998848 || m.SHA256 != "37345dc45de3e0ce92fd73936002f7bab1712524ce3ae80aff12e815c158c2c1") {
 				t.Fatalf("published release 0.7.25 identity is not exact: %#v", m)
+			}
+			if m.Version == "0.7.29" && (m.Size != 10376704 || m.SHA256 != "ef995e7bb62c90dd9b0adfa21388f9bfb4ff5d7bff704a4ca53ae16e239b7a47") {
+				t.Fatalf("published release 0.7.29 identity is not exact: %#v", m)
 			}
 			tampered := bytes.Replace(p.manifest, []byte(m.Version), []byte("9.9.99"), 1)
 			if _, err := verifyAppRelease(trust, tampered, p.signature); err == nil {
@@ -186,10 +190,20 @@ func TestAppLegacyCleanupStartupCopyOfficial025Fixture(t *testing.T) {
 	if src == "" {
 		t.Skip("pass the SHA-pinned official portable EXE as a read-only fixture")
 	}
-	p := appLegacyCleanupHistoricalStartupProofs()[4]
-	m, err := verifyAppRelease(appLegacyStartupTestProductionTrust(t), p.manifest, p.signature)
-	if err != nil {
-		t.Fatal(err)
+	trust := appLegacyStartupTestProductionTrust(t)
+	var m appReleaseManifest
+	for _, p := range appLegacyCleanupHistoricalStartupProofs() {
+		verified, err := verifyAppRelease(trust, p.manifest, p.signature)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if verified.Version == "0.7.25" {
+			m = verified
+			break
+		}
+	}
+	if m.Version != "0.7.25" {
+		t.Fatal("missing signed official .25 receipt")
 	}
 	path := appLegacyStartupTestPath(t)
 	body, err := os.ReadFile(src)
@@ -212,5 +226,165 @@ func TestAppLegacyCleanupStartupCopyOfficial025Fixture(t *testing.T) {
 	}
 	if _, err := os.Stat(src); err != nil {
 		t.Fatal("the read-only official asset was changed:", err)
+	}
+}
+
+func TestAppLegacyCleanupPlansOnlyTheTwoFixedStartupCopies(t *testing.T) {
+	base := `D:\Program Files\XProxyApp`
+	legacyPath := `D:\Program Files\XProxy\startup\XProxy.exe`
+	protectedPath := `D:\Program Files\XProxyStartup\startup\XProxy.exe`
+	stage, sid, task := "expected stage", "expected SID", "expected scheduler proof"
+	proof := appSetupProof{[]byte("expected manifest"), []byte("expected signature")}
+	var checked []string
+	legacy, protected := appLegacyCleanupPlanStartupCopies(base, stage, sid, task, proof,
+		func(gotBase, target, gotStage, gotSID, gotTask string, gotProof appSetupProof) appLegacyCleanupStartupCopyPlan {
+			if gotBase != base || gotStage != stage || gotSID != sid || gotTask != task || !reflect.DeepEqual(gotProof, proof) {
+				t.Fatalf("plan lost runtime scope: %q, %q, %q, %q, %#v", gotBase, gotStage, gotSID, gotTask, gotProof)
+			}
+			checked = append(checked, target)
+			p := appLegacyCleanupStartupCopyPlan{path: target}
+			if target == legacyPath {
+				p.Remove = []string{"Подписанная копия"}
+				p.proof = proof
+			} else {
+				p.Retain = []string{"Неподтверждённая квитанция"}
+				p.keptKnown = true
+			}
+			return p
+		})
+	if !reflect.DeepEqual(checked, []string{legacyPath, protectedPath}) ||
+		legacy.path != legacyPath || !legacy.Ready() || !reflect.DeepEqual(legacy.Remove, []string{"Подписанная копия"}) ||
+		protected.path != protectedPath || protected.Ready() || !protected.keptKnown ||
+		!reflect.DeepEqual(protected.Retain, []string{"Защищённая папка автозапуска: Неподтверждённая квитанция"}) {
+		t.Fatalf("unbound or mixed startup copy plans: %q %#v %#v", checked, legacy, protected)
+	}
+	outside := `D:\Users\Other\XProxy.exe`
+	for _, path := range []string{outside, filepath.Join(filepath.Dir(protectedPath), "different.exe"), filepath.Join(filepath.Dir(legacyPath), "other", "XProxy.exe")} {
+		got := appLegacyCleanupPlanStartupCopyAt(base, path, stage, sid, task, proof)
+		if got.Ready() || !got.keptKnown {
+			t.Fatalf("unowned filename was considered eligible for cleanup: %q", path)
+		}
+	}
+}
+
+func TestAppLegacyCleanupExecuteDualStartupCopiesStopsOnLostProof(t *testing.T) {
+	loose := appLegacyCleanupStartupCopyPlan{path: "absent or unverified"}
+	old := appLegacyCleanupStartupCopyPlan{path: "legacy", proof: appSetupProof{manifest: []byte("signed")}}
+	next := appLegacyCleanupStartupCopyPlan{path: "protected", receipt: startupPortableReceiptRemoval{path: "receipt"}}
+	lost := errors.New("owner, signed file, or scheduler changed")
+	for _, tc := range []struct {
+		name, fail string
+		want       []string
+	}{
+		{"both-owned", "", []string{"legacy", "protected"}},
+		{"old-proof-lost", "legacy", []string{"legacy"}},
+		{"protected-proof-lost", "protected", []string{"legacy", "protected"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			err := appLegacyCleanupExecuteStartupCopies(func(p appLegacyCleanupStartupCopyPlan) error {
+				calls = append(calls, p.path)
+				if p.path == tc.fail {
+					return lost
+				}
+				return nil
+			}, loose, old, next)
+			if !reflect.DeepEqual(calls, tc.want) || (tc.fail == "" && err != nil) || (tc.fail != "" && !errors.Is(err, lost)) {
+				t.Fatalf("cleanup did not preserve its proof boundary: calls=%q err=%v", calls, err)
+			}
+		})
+	}
+}
+
+func TestAppLegacyCleanupLimitedStartupCopyNeverOpensOutsideFixedLegacyLeaf(t *testing.T) {
+	base := `C:\Program Files\XProxyApp`
+	legacy := appUpdateScheduledCopy(base)
+	const sid = "S-1-5-21-1234-42-42-1010"
+	outside := `C:\Users\Me\Desktop\XProxy.exe`
+	for _, tc := range []struct {
+		name, target, request, linked string
+		wantToken, wantOpen           bool
+	}{
+		{"legacy-only", legacy, legacy, sid, true, true},
+		{"unrelated-portable", outside, outside, sid, false, false},
+		{"new-protected-copy", protectedStartupCopy(base), protectedStartupCopy(base), sid, false, false},
+		{"linked-other-user", legacy, legacy, "S-1-5-21-1234-42-42-999", true, false},
+		{"receipt-not-allowed", legacy, filepath.Join(filepath.Dir(legacy), startupPortableReceiptLeaf), sid, true, false},
+		{"request-changed", legacy, outside, sid, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var token, inToken, opened bool
+			err := appLegacyCleanupWithLimitedStartupCopyUsing(base, tc.target, sid, func(want string, cb func(string) error) error {
+				if want != sid {
+					t.Fatalf("wrong expected SID: %q", want)
+				}
+				token, inToken = true, true
+				defer func() { inToken = false }()
+				return cb(tc.linked)
+			}, func(path string, deleting bool) (syscall.Handle, syscall.ByHandleFileInformation, func(), error) {
+				if path != legacy || !deleting || !inToken {
+					t.Fatal("mutation attempted outside authorized file and token")
+				}
+				opened = true
+				return 0, syscall.ByHandleFileInformation{}, func() {}, nil
+			}, func(open appLegacyCleanupStartupOpen) error {
+				_, _, closeFile, err := open(tc.request, true)
+				if err == nil {
+					closeFile()
+				}
+				return err
+			})
+			if token != tc.wantToken || opened != tc.wantOpen || (err == nil) != tc.wantOpen {
+				t.Fatalf("unexpected token/open decision: token=%t open=%t err=%v", token, opened, err)
+			}
+		})
+	}
+}
+
+func TestAppLegacyCleanupLimitedStartupCopyNativeBoundRemoval(t *testing.T) {
+	for _, tasksAbsent := range []bool{false, true} {
+		name := "foreign-or-surviving-task"
+		if tasksAbsent {
+			name = "no-tasks"
+		}
+		t.Run(name, func(t *testing.T) {
+			p := appLegacyStartupTestPath(t)
+			base := filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(p))), appUpdateInstalledDir)
+			body := bytes.Repeat([]byte{0x71}, 2048)
+			if err := os.WriteFile(p, body, 0600); err != nil {
+				t.Fatal(err)
+			}
+			const sid = "S-1-5-21-1234-42-42-1010"
+			var inScope bool
+			err := appLegacyCleanupWithLimitedStartupCopyUsing(base, p, sid, func(_ string, cb func(string) error) error {
+				inScope = true
+				defer func() { inScope = false }()
+				return cb(sid)
+			}, func(path string, deleting bool) (syscall.Handle, syscall.ByHandleFileInformation, func(), error) {
+				if !inScope {
+					t.Fatal("filesystem access escaped the token scope")
+				}
+				return appLegacyStartupTestOpen(path, deleting)
+			}, func(open appLegacyCleanupStartupOpen) error {
+				_, id, closeFile, err := open(p, false)
+				if err != nil {
+					return err
+				}
+				closeFile()
+				digest := sha256.Sum256(body)
+				return appLegacyCleanupDeleteStartupCopy(p, id,
+					appReleaseManifest{Size: int64(len(body)), SHA256: hex.EncodeToString(digest[:])}, open, func() bool {
+						if !inScope {
+							t.Fatal("final task check escaped the held handle scope")
+						}
+						return tasksAbsent
+					})
+			})
+			_, remaining := os.Stat(p)
+			if tasksAbsent && (err != nil || !os.IsNotExist(remaining)) ||
+				!tasksAbsent && (err == nil || remaining != nil) {
+				t.Fatalf("unsafe or incomplete native result: remove=%v stat=%v", err, remaining)
+			}
+		})
 	}
 }
