@@ -256,7 +256,7 @@ func signedReleasePlan(source, dist, commit, notes string, pub ed25519.PublicKey
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&m); err != nil || dec.Decode(new(any)) != io.EOF ||
 		m.Repo != publisherRepo || !canonicalVersion.MatchString(m.Version) || m.Asset != assetName(m.Version) ||
-		m.OS != "windows" || m.Arch != "amd64" || m.Size < 1024 || m.Size > maxExeSize || len(m.SHA256) != 64 {
+		m.OS != "windows" || m.Arch != "amd64" || m.Size < 1024 || m.Size > maxExeSize || len(m.SHA256) != 64 || releaseGitHubPortable(m.Version) {
 		return plan, errors.New("invalid or unexpected signed XProxy release manifest")
 	}
 	versionSource, err := releaseReadFile(s, "app_version.go", 8192)
@@ -361,7 +361,7 @@ type releaseDownload struct {
 func showReleaseDownloads(plan releasePlan) bool {
 	// Preserve the exact descriptions and metadata of already published releases.
 	v := strings.TrimPrefix(plan.tag, "v")
-	return !plan.preview && (releasePortableOnly(v) || releaseSetupOnly(v))
+	return !plan.preview && (releasePortableOnly(v) || releaseSetupOnly(v) || releaseGitHubPortable(v))
 }
 
 func releaseBATAssetName(plan releasePlan) string {
@@ -373,6 +373,10 @@ func releasePrimaryDownloads(plan releasePlan) []releaseDownload {
 		return nil
 	}
 	v := strings.TrimPrefix(plan.tag, "v")
+	if releaseGitHubPortable(v) {
+		name := assetName(v)
+		return []releaseDownload{{name, name, "переносное приложение Windows x64, установщик не нужен"}}
+	}
 	main := releaseDownload{assetName(v), "Портативная версия", "один EXE, запускается из любой обычной папки, в том числе с рабочего стола"}
 	if releaseSetupOnly(v) {
 		main = releaseDownload{setupAssetName(v), "Установщик XProxy", "скачайте и запустите в Windows; не запускайте BAT при обычном обновлении"}
@@ -415,7 +419,7 @@ func verifyReleaseAsset(plan releasePlan, want releaseFile, got githubAsset, dra
 	if got.Name != want.name || got.State != "uploaded" || got.Digest != want.digest || got.Size != int64(len(want.data)) {
 		return false
 	}
-	if label := releaseAssetLabel(plan, want.name); label != "" {
+	if label := releaseAssetLabel(plan, want.name); label != "" || releaseGitHubPortable(strings.TrimPrefix(plan.tag, "v")) {
 		return got.Label == label && (got.BrowserDownloadURL == releaseAssetDownloadURL(plan, want.name) ||
 			draft && releaseDraftDownloadURL(want.name, got.BrowserDownloadURL))
 	}
@@ -445,6 +449,9 @@ func releaseDownloadText(plan releasePlan, notes string) string {
 	}
 	b.WriteString("\n")
 	b.WriteString(notes)
+	if releaseGitHubPortable(strings.TrimPrefix(plan.tag, "v")) {
+		return b.String()
+	}
 	b.WriteString("\n\n<details>\n<summary>Служебные файлы: подписи, контрольные суммы и лицензии</summary>\n\n")
 	b.WriteString("Для запуска XProxy отдельно скачивать их не нужно. Они остаются доступны в списке Assets; программа использует подписанный манифест для проверки обновлений.\n\n")
 	for _, f := range plan.files {
@@ -667,6 +674,18 @@ func (p publisherHTTP) verifyPublic(ctx context.Context, plan releasePlan, expec
 	if commit.SHA != plan.commit {
 		return errors.New("public release tag points to a different commit")
 	}
+	if releaseGitHubPortable(strings.TrimPrefix(plan.tag, "v")) && !plan.preview {
+		var latest githubRelease
+		if err := public.get(ctx, publisherPath+"/releases/latest", nil, &latest); err != nil {
+			return fmt.Errorf("verify latest public release: %w", err)
+		}
+		if latest.ID != expectedID {
+			return errors.New("GitHub latest release differs from the verified portable release")
+		}
+		if _, err := matchRelease(plan, latest, false); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -732,6 +751,8 @@ func (p publisherHTTP) publish(ctx context.Context, plan releasePlan) error {
 	latest := "legacy"
 	if plan.preview {
 		latest = "false"
+	} else if releaseGitHubPortable(strings.TrimPrefix(plan.tag, "v")) {
+		latest = "true"
 	}
 	var published githubRelease
 	if err := p.JSON(ctx, http.MethodPatch, path, map[string]any{"draft": false, "make_latest": latest}, &published); err != nil {
@@ -744,21 +765,22 @@ func (p publisherHTTP) publish(ctx context.Context, plan releasePlan) error {
 }
 
 func requiresReleaseCleanup(plan releasePlan) bool {
-	return !plan.preview && plan.tag == "v"+cleanupVersion
+	return !plan.preview && !releaseGitHubPortable(strings.TrimPrefix(plan.tag, "v")) && plan.tag == "v"+cleanupVersion
 }
 
 func runPublisher(args []string, out io.Writer, transport http.RoundTripper, auth func() (string, error)) error {
 	cmd := args[0]
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
-	var source, dist, commit, notes, manualCleanup string
+	var source, dist, commit, notes, manualCleanup, expectedSHA string
 	var dry bool
 	if cmd == "publish" {
 		fs.StringVar(&source, "source", "", "clean allowlisted source directory used to build the release")
-		fs.StringVar(&dist, "dist", "", "signed Windows x64 release directory")
+		fs.StringVar(&dist, "dist", "", "Windows x64 release directory")
 		fs.StringVar(&commit, "commit", "", "exact GitHub source commit SHA")
 		fs.StringVar(&notes, "notes", "", "UTF-8 release notes file")
-		fs.StringVar(&manualCleanup, "cleanup-package", "", "optional signed manual cleanup BAT")
-		fs.BoolVar(&dry, "check", false, "validate credentials, signed files, and source without GitHub writes")
+		fs.StringVar(&manualCleanup, "cleanup-package", "", "historical signed manual cleanup BAT only")
+		fs.StringVar(&expectedSHA, "sha256", "", "SHA-256 printed by the audited portable build (0.7.34+)")
+		fs.BoolVar(&dry, "check", false, "validate credentials, release files, and source without GitHub writes")
 	}
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
@@ -771,9 +793,22 @@ func runPublisher(args []string, out io.Writer, transport http.RoundTripper, aut
 		if source == "" || dist == "" || commit == "" || notes == "" {
 			return errors.New("provide explicit -source, -dist, -commit and -notes")
 		}
+		version, err := releaseSourceVersion(source)
+		if err != nil {
+			return err
+		}
 		pub, _ := hex.DecodeString(publisherKey)
-		var err error
-		plan, err = signedReleasePlan(source, dist, commit, notes, pub)
+		if releaseGitHubPortable(version) {
+			if manualCleanup != "" {
+				return errors.New("portable XProxy releases contain only the versioned EXE; omit -cleanup-package")
+			}
+			plan, err = portableReleasePlan(source, dist, commit, notes, expectedSHA)
+		} else {
+			if expectedSHA != "" {
+				return errors.New("-sha256 is only for the new portable release contract")
+			}
+			plan, err = signedReleasePlan(source, dist, commit, notes, pub)
+		}
 		if err != nil {
 			return err
 		}
@@ -830,7 +865,7 @@ func runPublisher(args []string, out io.Writer, transport http.RoundTripper, aut
 				}
 			}
 		}
-		fmt.Fprintf(out, "Verified signed files, repository and exact commit for %s. No writes performed.\n", plan.tag)
+		fmt.Fprintf(out, "Verified release files, repository and exact commit for %s. No writes performed.\n", plan.tag)
 		return nil
 	}
 	if err := p.publish(ctx, plan); err != nil {

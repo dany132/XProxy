@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-// Command release builds signed XProxy artifacts offline and can publish them to GitHub.
+// Command release builds XProxy artifacts offline and can publish them to GitHub.
 package main
 
 import (
@@ -69,8 +69,23 @@ func run(args []string, out io.Writer) error {
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
-	if fs.NArg() != 0 || *key == "" {
-		return errors.New("supply an explicit -key path and named options only")
+	if fs.NArg() != 0 {
+		return errors.New("supply named options only")
+	}
+	if cmd == "build" {
+		version, e := releaseSourceVersion(*source)
+		if e != nil {
+			return e
+		}
+		if releaseGitHubPortable(version) {
+			if *key != "" {
+				return errors.New("portable GitHub releases no longer use a private signing key; omit -key")
+			}
+			return buildGitHubPortable(*source, *dist, *repo, *goTool, out)
+		}
+	}
+	if *key == "" {
+		return errors.New("supply an explicit -key path for historical signed release commands")
 	}
 	k, err := filepath.Abs(*key)
 	if err != nil {
@@ -173,13 +188,13 @@ func writeNew(path string, b []byte) error {
 
 // Keep the published 0.7.25–0.7.30 artifact contract unchanged.
 func releasePortableOnly(version string) bool {
-	return releaseAtLeast(version, 25) && !releaseSetupOnly(version)
+	return releaseAtLeast(version, 25) && !releaseAtLeast(version, 31)
 }
 
-// The inner application remains the signed update/cleanup payload, but is
-// no longer an individually downloadable application in public releases.
+// In 0.7.31–0.7.33 the inner application is the signed update/cleanup payload,
+// exposed publicly only inside the Setup bundle.
 func releaseSetupOnly(version string) bool {
-	return releaseAtLeast(version, 31)
+	return releaseAtLeast(version, 31) && !releaseGitHubPortable(version)
 }
 
 func releaseAtLeast(version string, patchFloor int) bool {
@@ -232,6 +247,9 @@ func buildAndSign(source, outDir, repo, goTool, key string, priv ed25519.Private
 		return errors.New("invalid appVersion in source")
 	}
 	version := string(ms[0][1])
+	if releaseGitHubPortable(version) {
+		return errors.New("current portable releases must use the keyless GitHub build")
+	}
 	asset := assetName(version)
 	stage, e := os.MkdirTemp(parent, ".xproxy-release-")
 	if e != nil {

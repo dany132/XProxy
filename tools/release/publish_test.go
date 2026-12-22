@@ -286,7 +286,7 @@ func (f *publisherMock) roundTrip(req *http.Request) (*http.Response, error) {
 			return publisherResponse(200, []any{}), nil
 		}
 		return publisherResponse(200, []githubRelease{*f.release}), nil
-	case req.Method == "GET" && path == pub:
+	case req.Method == "GET" && (path == pub || path == publisherPath+"/releases/latest"):
 		if req.Header.Get("Authorization") != "" || f.release == nil || f.release.Draft {
 			f.t.Fatal("public verification is not anonymous or release is not published")
 		}
@@ -356,6 +356,8 @@ func (f *publisherMock) roundTrip(req *http.Request) (*http.Response, error) {
 		latest := "legacy"
 		if p.preview {
 			latest = "false"
+		} else if releaseGitHubPortable(strings.TrimPrefix(p.tag, "v")) {
+			latest = "true"
 		}
 		if f.release == nil || !f.release.Draft || len(f.release.Assets) != len(p.files) || len(body) != 2 || body["draft"] != false || body["make_latest"] != latest {
 			f.t.Fatal("publish attempted before verification")
@@ -624,7 +626,7 @@ func TestSetupOnlyPublisherEnglishPrimaryLinksFrom032(t *testing.T) {
 		old[1].label != "\u041f\u043e\u043b\u043d\u0430\u044f \u043e\u0447\u0438\u0441\u0442\u043a\u0430 (.bat)" {
 		t.Fatalf("published 0.7.31 labels changed: %+v", old)
 	}
-	for _, version := range []string{"0.7.32", "0.8.0"} {
+	for _, version := range []string{"0.7.32", "0.7.33"} {
 		t.Run(version, func(t *testing.T) {
 			p := mockPlanForTag("v" + version)
 			setup, bat := setupAssetName(version), releaseBATAssetName(p)
