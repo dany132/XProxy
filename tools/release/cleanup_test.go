@@ -136,13 +136,14 @@ func TestCleanupBATPreservesUpdaterAndPinsAllInputs(t *testing.T) {
 	_, right, ok := strings.Cut(w, "$cmd=")
 	expr, _, end := strings.Cut(right, ";$enc=")
 	if !ok || !end || len(expr) < 2 || expr[0] != 0x27 || expr[len(expr)-1] != 0x27 ||
-		strings.Count(expr, "'+$a+'") != 1 || strings.Count(expr, "'+$d+'") != 1 ||
+		strings.Count(expr, "'+$a+'") != 1 || strings.Count(expr, "'+$d+'") != 1 || strings.Count(expr, "'+$v+'") != 1 ||
 		!strings.Contains(w, "$xcBatchPath.Length -gt 520") || !strings.Contains(w, "$ps.Length -gt 520") ||
 		!strings.Contains(w, flags) || !strings.Contains(w, "$enc.Length -gt 28000") {
 		t.Fatal("cannot prove size for the actual UAC loader and both path limits")
 	}
 	expr = strings.Replace(expr, "'+$a+'", strings.Repeat("A", base64Length(2*maxSourceCodeUnits)), 1)
 	expr = strings.Replace(expr, "'+$d+'", strings.Repeat("A", base64Length(compressed.Len())), 1)
+	expr = strings.Replace(expr, "'+$v+'", "1", 1)
 	exactLoader := strings.ReplaceAll(expr[1:len(expr)-1], "''", "'")
 	required := base64Length(2 * len(exactLoader))
 	fullCommand := required + len(flags) + maxSystemExeCodeUnits + 4 // quotes, separator, final NUL
@@ -288,6 +289,40 @@ func TestCleanupBATRequiresExactlyFivePortableReleaseFiles(t *testing.T) {
 		modified.files[len(modified.files)-1].name = name
 		if _, err := buildCleanupBAT(modified, key); err == nil {
 			t.Fatalf("unexpected or duplicate asset accepted in place of a license: %s", name)
+		}
+	}
+}
+
+func TestCleanupBATReportsTrustedOutcomeWithoutPausingPipes(t *testing.T) {
+	plan, _, key := cleanupFixture(t)
+	bat, err := buildCleanupBAT(plan, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := cleanupFixturePrefix(t, bat)
+	stage, err := cleanupDecodeFrame(prefix, cleanupStageBegin, cleanupStageEnd, cleanupStageLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := bytes.Index(prefix, []byte(cleanupCRLF+cleanupStageBegin+cleanupCRLF))
+	if start < 0 {
+		t.Fatal("missing cleanup stage boundary")
+	}
+	for _, source := range []string{string(stage), string(prefix[:start])} {
+		if !strings.Contains(source, "[Console]::IsInputRedirected") ||
+			!strings.Contains(source, "[Console]::IsOutputRedirected") || !strings.Contains(source, "[Console]::ReadKey($true)") {
+			t.Fatal("completion must wait on an interactive console only")
+		}
+	}
+	for _, required := range []string{
+		"Assert-ExactACL $report $false 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)'",
+		"Read-OrdinaryFile $report 1 65536",
+		"if ($exitCode -eq 0 -and [string]::IsNullOrWhiteSpace($details)) { $exitCode = 1 }",
+		"Write-CleanupResult $exitCode $details",
+		"Профили XProxy: (удалены|не найдены|сохранены|очистка не подтверждена)",
+	} {
+		if !strings.Contains(string(stage), required) {
+			t.Fatalf("missing protected result branch: %q", required)
 		}
 	}
 }

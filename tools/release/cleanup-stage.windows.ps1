@@ -1,6 +1,34 @@
 # Embedded by the release packer; not an independently executable installer.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
+
+# Keep redirected diagnostics UTF-8 without changing the caller console codepage.
+function Write-CleanupLine([string]$line) {
+    if ([Console]::IsOutputRedirected) {
+        $raw = [Text.Encoding]::UTF8.GetBytes($line+[Environment]::NewLine)
+        [Console]::OpenStandardOutput().Write($raw,0,$raw.Length)
+    } else { [Console]::WriteLine($line) }
+}
+
+function Write-CleanupResult([int]$status,[string]$details) {
+    $message = 'Очистка не завершена. Настройки могли остаться.'
+    if ($status -eq 0) { $message = 'Обработка подтверждённых компонентов завершена. Проверьте в отчёте, что было сохранено.' }
+    if ($status -eq 2) { $message = 'Очистка не началась или её результат не удалось проверить.' }
+    Write-CleanupLine $message
+    foreach ($line in ($details -split '\r?\n')) {
+        if ($line -cmatch '^Профили XProxy: (удалены|не найдены|сохранены|очистка не подтверждена)\.$' -or
+            ($status -ne 0 -and $line -cmatch '^Очистка не завершена: [^\p{C}]{1,240}$')) {
+            Write-CleanupLine $line
+        }
+    }
+    if ($xcWait -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected) {
+        try {
+            [Console]::WriteLine('Нажмите любую клавишу, чтобы закрыть окно.')
+            [void][Console]::ReadKey($true)
+        } catch { }
+    }
+}
+
 try {
     if (-not [Environment]::Is64BitProcess -or -not $xcBatchPath) { throw 'Use the official signed XProxy cleanup BAT for Windows x64.' }
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -234,11 +262,21 @@ try {
     $run = [Diagnostics.Process]::Start($start)
     try { $run.WaitForExit(); $exitCode = $run.ExitCode }
     finally { $run.Dispose() }
+
     $report = [IO.Path]::Combine($stage,'cleanup-report.txt')
-    if ([IO.File]::Exists($report)) { [Console]::WriteLine('XProxy report (administrator access): '+$report) }
-    if ($exitCode -ne 0) { [Console]::WriteLine('XProxy cleanup stopped or did not finish (exit code '+$exitCode+').') }
+    $details = ''
+    if ([IO.File]::Exists($report)) {
+        try {
+            Assert-ExactACL $report $false 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)'
+            $details = [Text.UTF8Encoding]::new($false,$true).GetString((Read-OrdinaryFile $report 1 65536))
+            [Console]::WriteLine('XProxy report (administrator access): '+$report)
+        } catch { }
+    }
+    if ($exitCode -eq 0 -and [string]::IsNullOrWhiteSpace($details)) { $exitCode = 1 }
+    Write-CleanupResult $exitCode $details
     exit $exitCode
 } catch {
     [Console]::Error.WriteLine('XProxy cleanup was not started or could not finish: '+$_.Exception.Message)
+    Write-CleanupResult 2 ''
     exit 2
 }
