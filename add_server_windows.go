@@ -199,6 +199,9 @@ func setSOCKSPasswordVisible(visible bool) {
 }
 
 func addServerWnd(h, m, w, l uintptr) uintptr {
+	if handleDNSDialogResize(h, m, w, l) {
+		return 0
+	}
 	switch m {
 	case wmSOCKSResult:
 		showSOCKSResults()
@@ -266,6 +269,9 @@ func addServerWnd(h, m, w, l uintptr) uintptr {
 		call("DestroyWindow", h)
 		return 0
 	case 2:
+		if dnsEditorLayout.hwnd == h {
+			dnsEditorLayout = dnsEditorLayoutState{}
+		}
 		addWindow, dnsMode, dnsSitesMode = 0, 0, 0
 		return 0
 	}
@@ -314,15 +320,19 @@ func openEditorMode(dns, socks bool) {
 	}
 	var bounds windowRect
 	call("GetWindowRect", win, uintptr(unsafe.Pointer(&bounds)))
-	height := uintptr(300)
-	if dns {
-		height = 352
-	}
+	width, height := 685, 300
+	x, y := int(bounds.left)+50, int(bounds.top)+70
 	if socks {
 		height = 385
 	}
-	addWindow = call("CreateWindowExW", 0x10001, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(utf(title))), 0x80c80000,
-		uintptr(int(bounds.left)+50), uintptr(int(bounds.top)+70), 685, height, win, 0, instance, 0)
+	if dns {
+		width, height = dnsEditorOuterSize(dnsPixels(mainUIScale, dnsEditorClientWidth), dnsPixels(mainUIScale, dnsEditorClientHeight), mainWindowDPI(win))
+		work := mainWorkArea(call("MonitorFromWindow", win, 2))
+		x = max(int(work.left), min(x, int(work.right)-width))
+		y = max(int(work.top), min(y, int(work.bottom)-height))
+	}
+	addWindow = call("CreateWindowExW", addEditorExStyle, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(utf(title))), addEditorWindowStyle(dns),
+		uintptr(x), uintptr(y), uintptr(width), uintptr(height), win, 0, instance, 0)
 	if addWindow == 0 {
 		return
 	}
@@ -335,25 +345,9 @@ func openEditorMode(dns, socks bool) {
 		return h
 	}
 	if dns {
-		dnsMode = add("BUTTON", "DNS через выбранное соединение для программ", 0x10003, 0, 22, 16, 620, 28, idDNSMode)
-		dnsSitesMode = add("BUTTON", "DNS через выбранное соединение для сайтов", 0x10003, 0, 22, 49, 620, 28, idDNSSitesMode)
-		if state.DNS.Enabled {
-			send(dnsMode, 0xf1, 1, 0)
-		}
-		if state.DNS.SitesEnabled {
-			send(dnsSitesMode, 0xf1, 1, 0)
-		}
-		add("STATIC", "HTTPS-адрес DNS (по умолчанию Cloudflare)", 0, 0, 22, 88, 623, 23, 0)
-		addInput = add("EDIT", state.DNS.endpoint(), 0x10080, 0x200, 22, 113, 623, 30, idLink)
-		send(addInput, 0xc5, 2048, 0)
-		siteNote := "Для сайтов: только домены, совпавшие с правилами сайтов по имени. Прямые подключения и системный DNS Windows не меняются."
-		if !state.Sites.Enabled || len(state.Sites.Domains)+len(state.Sites.Categories) == 0 {
-			siteNote += "\r\nСейчас нет включённых правил сайтов по имени."
-		}
-		add("STATIC", siteNote, 0, 0, 22, 160, 623, 56, 0)
-		add("STATIC", "Для программ: только когда имя разрешает сам XProxy.", 0, 0, 22, 223, 623, 23, 0)
-		add("STATIC", "Применится при следующем подключении.", 0, 0, 22, 276, 367, 28, 0)
-		add("BUTTON", "Сохранить", 0x1000b, 0, 526, 266, 119, 36, idAdd)
+		dnsEditorLayout = newDNSDialogLayout(addWindow, add, state, mainUIScale)
+		dnsMode, dnsSitesMode, addInput = dnsEditorLayout.child[dnsProgramsControl], dnsEditorLayout.child[dnsSitesControl], dnsEditorLayout.child[dnsResolverInput]
+		dnsEditorLayout.layout()
 	} else if socks {
 		field := func(label string, y int, style, max uintptr) uintptr {
 			add("STATIC", label, 0, 0, 22, y+5, 226, 23, 0)
@@ -396,14 +390,13 @@ func openEditorMode(dns, socks bool) {
 		addInput = add("EDIT", "", 0x211044, 0x200, 22, 51, 623, 138, idLink)
 		add("BUTTON", "Добавить", 0x1000b, 0, 526, 206, 119, 36, idAdd)
 	}
-	cancelY := 206
-	if dns {
-		cancelY = 266
+	if !dns {
+		cancelY := 206
+		if socks {
+			cancelY = 294
+		}
+		add("BUTTON", "Отмена", 0x1000b, 0, 404, cancelY, 112, 36, pickerCancel)
 	}
-	if socks {
-		cancelY = 294
-	}
-	add("BUTTON", "Отмена", 0x1000b, 0, 404, cancelY, 112, 36, pickerCancel)
 	call("EnableWindow", win, 0)
 	call("ShowWindow", addWindow, 1)
 	if dns {

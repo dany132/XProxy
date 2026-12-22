@@ -43,6 +43,8 @@ diagnostics.go
 diagnostics_test.go
 diagnostics_windows.go
 dns.go
+dns_dialog_layout_windows.go
+dns_dialog_layout_windows_test.go
 dns_test.go
 dns_sites_windows_test.go
 filter_component_update.go
