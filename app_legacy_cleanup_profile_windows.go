@@ -78,7 +78,11 @@ func appLegacyProfileScan(p appFullUninstallCorePaths) (appLegacyProfileInventor
 			continue
 		}
 		out.known++
-		isProfile := leaf == "profiles.dpapi"
+		// A retained automatic profile snapshot can restore credentials and
+		// rules even if the primary file has gone. Do not report the profiles
+		// absent/removed while that snapshot survives.
+		isProfile := leaf == "profiles.dpapi" || leaf == "profiles.previous.dpapi" ||
+			leaf == "profiles.rejected.dpapi" || leaf == "settings.pre-update.dpapi"
 		out.primary = out.primary || isProfile
 		if folded[leaf] != 1 {
 			continue

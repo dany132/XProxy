@@ -85,11 +85,17 @@ func TestFullUninstallCoreFixtureLeavesUnknownAndDifferentPaths(t *testing.T) {
 	}
 	runCfg := write(filepath.Join("Protected", "runtime", "run-123", "config.json"))
 	ownedLocal := write(filepath.Join("Current", "profiles.dpapi"))
+	automatic := make([]string, 0, 6)
+	for _, n := range []string{"profiles.previous.dpapi", "preferences.previous.dpapi", "settings.pre-update.dpapi", "settings.version.dpapi", "profiles.rejected.dpapi", "preferences.rejected.dpapi"} {
+		automatic = append(automatic, write(filepath.Join("Current", n)))
+	}
+	manualLocal := write(filepath.Join("Current", "profiles.dpapi.recovery-20261222-132200"))
 	otherLocal := write(filepath.Join("Current", "backup-compartir.xproxy"))
 	unknownRun := write(filepath.Join("Protected", "runtime", "run-external", "config.json"))
 	unknownCore := write(filepath.Join("Protected", "core-vcustom", "xray.exe"))
 	startup := write(filepath.Join("Protected", "startup", "XProxy.exe"))
 	other := write(filepath.Join("Different", "profiles.dpapi"))
+	otherAutomatic := write(filepath.Join("Different", "settings.pre-update.dpapi"))
 	browserJournal := write(filepath.Join("Current", "browser-proxy-recovery.dpapi"))
 	readStartup := func(string) appFullUninstallCoreStartup { return appFullUninstallCoreStartup{} }
 	owner := func(path string, _ bool, _ string) error {
@@ -121,8 +127,44 @@ func TestFullUninstallCoreFixtureLeavesUnknownAndDifferentPaths(t *testing.T) {
 			return appFullUninstallCoreScan(p, readStartup, func(string) error { return errors.New("ACL unconfirmed") }, owner, verify)
 		},
 	})
-	if err != nil || len(protectedPlan.items) != 1 || protectedPlan.items[0].path != ownedLocal {
+	if err != nil || len(protectedPlan.items) != 1+len(automatic) {
 		t.Fatalf("unconfirmed system directory was targeted: %+v, %v", protectedPlan, err)
+	}
+	for _, item := range protectedPlan.items {
+		if filepath.Dir(item.path) != p.local {
+			t.Fatalf("non-local item was planned: %v", item)
+		}
+	}
+	keep := p
+	keep.purgeProfiles = false
+	keepPlan, err := appFullUninstallCorePlanWith(keep, ops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range keepPlan.items {
+		if filepath.Dir(item.path) == p.local || item.path == p.local {
+			t.Fatalf("automatic backup planned without explicit profile purge: %v", item)
+		}
+	}
+	foreignBackup := automatic[0]
+	partialPlan, err := appFullUninstallCorePlanWith(p, appFullUninstallCoreOps{
+		scan: func(p appFullUninstallCorePaths) (appFullUninstallCoreInventory, error) {
+			return appFullUninstallCoreScan(p, readStartup, rootACL,
+				func(path string, _ bool, _ string) error {
+					if path == foreignBackup {
+						return errors.New("foreign backup owner")
+					}
+					return nil
+				}, verify)
+		},
+	})
+	if err != nil || !partialPlan.keptKnown {
+		t.Fatalf("unverified automatic backup not marked retained: %+v %v", partialPlan, err)
+	}
+	for _, item := range partialPlan.items {
+		if item.path == foreignBackup {
+			t.Fatal("foreign backup planned for deletion")
+		}
 	}
 	ownerPlan, err := appFullUninstallCorePlanWith(p, appFullUninstallCoreOps{
 		scan: func(p appFullUninstallCorePaths) (appFullUninstallCoreInventory, error) {
@@ -140,12 +182,12 @@ func TestFullUninstallCoreFixtureLeavesUnknownAndDifferentPaths(t *testing.T) {
 	if err := appFullUninstallCoreExecuteWith(plan, ops); err != nil {
 		t.Fatal(err)
 	}
-	for _, x := range []string{ownedLocal, filepath.Join(p.root, "core-v"+embeddedXrayVersion)} {
+	for _, x := range append([]string{ownedLocal, filepath.Join(p.root, "core-v"+embeddedXrayVersion)}, automatic...) {
 		if _, err := os.Lstat(x); !os.IsNotExist(err) {
 			t.Fatalf("managed item was not removed: %q, %v", x, err)
 		}
 	}
-	for _, x := range []string{otherLocal, runCfg, unknownRun, unknownCore, startup, other} {
+	for _, x := range []string{otherLocal, manualLocal, runCfg, unknownRun, unknownCore, startup, other, otherAutomatic} {
 		if got, err := os.ReadFile(x); err != nil || string(got) != "fixture" {
 			t.Fatalf("unrelated item changed: %q, %v", x, err)
 		}
@@ -194,7 +236,10 @@ func TestFullUninstallCoreXrayPackagePolicy(t *testing.T) {
 		appFullUninstallCorePackageLeaf("core-update-v26.11.9-"+strings.ToUpper(digest)) ||
 		appFullUninstallCorePackageLeaf("core-stage-123") ||
 		appFullUninstallCoreLocalFile("browser-proxy-recovery.dpapi") ||
-		appFullUninstallCoreLocalFile("backup.xproxy") {
+		appFullUninstallCoreLocalFile("backup.xproxy") ||
+		appFullUninstallCoreLocalFile("profiles.dpapi.recovery-20261222-132200") ||
+		appFullUninstallCoreLocalFile("profiles.previous.dpapi.bak") ||
+		appFullUninstallCoreLocalFile("settings.pre-update.dpapi:other") {
 		t.Fatal("manifest, journal or export scope was not confined")
 	}
 }

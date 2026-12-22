@@ -102,26 +102,53 @@ func consumeAppUpdateResume(raw string, exclude syscall.Handle) (data appUpdateR
 }
 
 type appUpdateOrigin struct {
-	run    *coreRun
-	config appUpdateResume
-	resume appUpdateResume
+	run       *coreRun
+	config    appUpdateResume
+	resume    appUpdateResume
+	integrity appUpdateProfileIntegrity
 }
 
 var errAppUpdateSessionChanged = errors.New("сеанс или настройки изменились во время загрузки. Повторите обновление вручную")
 var errAppUpdateInactive = errors.New("текущий сеанс требует восстановления. Сначала штатно отключите XProxy")
+var errAppUpdateComponentRecovery = errors.New("обнаружено незавершённое обновление ProxiFyre. Сначала завершите восстановление компонентов")
+
+// An active session has its own recovery journal by design. A component
+// transaction is different: never overlap it with application replacement.
+// When disconnected, even a browser-only recovery journal blocks the update.
+func appUpdateRecoveryGuard(connected, journal, componentPending bool) error {
+	if componentPending {
+		return errAppUpdateComponentRecovery
+	}
+	if !connected && journal {
+		return errAppUpdateInactive
+	}
+	return nil
+}
 
 func captureAppUpdateOrigin(version string) (appUpdateOrigin, error) {
 	if busy || locked || exitRequested || pendingUpdateStartupCopy.pending() || browserProxyShuttingDown.Load() || !appIsNewer(version, appVersion) {
 		return appUpdateOrigin{}, errors.New("XProxy сейчас выполняет другую операцию или недоступен для обновления")
 	}
+	if err := appUpdateRecoveryGuard(active != nil, hasJournal(), anyFilterComponentUpdatePending()); err != nil {
+		return appUpdateOrigin{}, err
+	}
 	digest, err := appUpdateRouteDigest(version, state, nil, nil)
 	if err != nil {
 		return appUpdateOrigin{}, errAppUpdateSessionChanged
 	}
-	origin := appUpdateOrigin{run: active, config: digest}
+	integrity, err := captureAppUpdateProfileIntegrity()
+	if err != nil {
+		return appUpdateOrigin{}, err
+	}
+	disk, loadErr := loadState()
+	saved, hashErr := appUpdateRouteDigest(version, disk, nil, nil)
+	if loadErr != nil || hashErr != nil || saved != digest || validateAppUpdateProfileIntegrity(integrity) != nil {
+		return appUpdateOrigin{}, errAppUpdateSessionChanged
+	}
+	origin := appUpdateOrigin{run: active, config: digest, integrity: integrity}
 	if active == nil {
-		if hasJournal() {
-			return origin, errAppUpdateInactive
+		if err := appUpdateRecoveryGuard(false, hasJournal(), anyFilterComponentUpdatePending()); err != nil {
+			return origin, err
 		}
 		return origin, nil
 	}
@@ -159,9 +186,10 @@ func captureAppUpdateOrigin(version string) (appUpdateOrigin, error) {
 	} else if hasBrowserProxyJournal() {
 		return origin, errAppUpdateInactive
 	}
-	disk, loadErr := loadState()
-	saved, hashErr := appUpdateRouteDigest(version, disk, nil, nil)
-	if loadErr != nil || hashErr != nil || saved != digest {
+	if err := appUpdateRecoveryGuard(true, false, anyFilterComponentUpdatePending()); err != nil {
+		return origin, err
+	}
+	if validateAppUpdateProfileIntegrity(integrity) != nil {
 		return origin, errAppUpdateSessionChanged
 	}
 	origin.resume, err = appUpdateRouteDigest(version, state, before, filter)
@@ -169,7 +197,8 @@ func captureAppUpdateOrigin(version string) (appUpdateOrigin, error) {
 }
 
 func appUpdateSameOrigin(captured, current appUpdateOrigin) bool {
-	return captured.run == current.run && captured.config == current.config && captured.resume == current.resume
+	return captured.run == current.run && captured.config == current.config && captured.resume == current.resume &&
+		captured.integrity == current.integrity
 }
 
 func appUpdateReadyToResume(s State, wanted appUpdateResume, version string, before *browserProxyState, filter *appUpdateFilterBaseline) bool {
@@ -187,7 +216,7 @@ func startAppUpdateResume(s State, wanted appUpdateResume) taskResult {
 	unclean := func() taskResult {
 		return taskResult{err: errors.New("XProxy обновлён, но переподключение пропущено: настройки или состояние системы изменились. Проверьте их и нажмите «Подключить».")}
 	}
-	if hasJournal() || browserProxyShuttingDown.Load() {
+	if appUpdateRecoveryGuard(false, hasJournal(), anyFilterComponentUpdatePending()) != nil || browserProxyShuttingDown.Load() {
 		return unclean()
 	}
 	disk, e := loadState()

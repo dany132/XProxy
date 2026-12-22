@@ -1051,6 +1051,7 @@ func wnd(h, m, w, l uintptr) uintptr {
 		recoverLostBrowserProxy()
 		watchFilter()
 		now := time.Now()
+		periodicAppUpdateMetadata.step(now, !busy && !locked && !exitRequested && !appUpdateCheckPending && appUpdateDownloadCancel == nil && appUpdateStopping == nil && !appUpdatePromptOpen, func() { startAppUpdateCheckMode(false, false) })
 		pollProgramPathWatch(now, active, !busy && !locked && !exitRequested)
 		checkActiveBrowserLease(now)
 		activeRouteProbe.step(now, selectedRouteProbeKey(), !busy, probeSelectedHTTPS)
@@ -1109,6 +1110,12 @@ func main() {
 		return
 	}
 	updateReady, updateResume, updateResumeIntended := appUpdateRestartHandle(os.Args[1:])
+	if appUpdateRestartProtocolError != nil {
+		if updateReady != 0 {
+			syscall.CloseHandle(updateReady)
+		}
+		return
+	}
 	startup := len(os.Args) > 1 && os.Args[1] == "--startup"
 	if !admin() {
 		args := ""
@@ -1120,6 +1127,17 @@ func main() {
 		}
 		return
 	}
+	identityRelease, identityErr := initializeProfileIdentityForStartup(startup)
+	if identityErr != nil {
+		if updateReady != 0 {
+			syscall.CloseHandle(updateReady)
+			return
+		}
+		message(identityErr.Error(), 0x10)
+		return
+	}
+	defer identityRelease()
+	initializeAppUpdatePortableLaunchIdentity()
 	if startup && forwardAppUpdateStartup() {
 		return
 	}
@@ -1133,10 +1151,51 @@ func main() {
 		return
 	}
 	defer kernel.NewProc("CloseHandle").Call(mu)
-	defer appDiagnostics.flush()
-	defer restoreBrowserProxy()
+	if updateReady != 0 && appUpdateRestartIntegrity != (appUpdateProfileIntegrity{}) {
+		if err := validateAppUpdateProfileIntegrity(appUpdateRestartIntegrity); err != nil {
+			syscall.CloseHandle(updateReady)
+			return
+		}
+	}
+	// Restore only this verified user's prior browser lease before opening settings.
 	pendingBrowserRecovery := hasBrowserProxyJournal()
-	browserRestoreError := restoreBrowserProxy()
+	var browserRestoreError error
+	if updateReady != 0 {
+		// An update must start from a cleanly stopped session. Do not recover
+		// or modify network state before the outgoing helper can roll back.
+		if pendingBrowserRecovery || hasJournal() || anyFilterComponentUpdatePending() {
+			syscall.CloseHandle(updateReady)
+			return
+		}
+	} else {
+		browserRestoreError = restoreBrowserProxy()
+	}
+	if err := initializeSettingsGuard(); err != nil {
+		if updateReady != 0 {
+			syscall.CloseHandle(updateReady)
+			return
+		}
+		if !settingsRecoveryAvailable() || !confirm("Не удалось безопасно открыть сохранённые настройки. Найдена проверенная резервная копия. Восстановить отсутствующие или повреждённые настройки?") {
+			message("Настройки защищены от перезаписи: "+err.Error(), 0x10)
+			return
+		}
+		if recoverErr := recoverSettingsFromPrevious(); recoverErr != nil {
+			message("Не удалось восстановить настройки: "+recoverErr.Error(), 0x10)
+			return
+		}
+	}
+	if err := checkpointSettingsOnLaunch(); err != nil {
+		if updateReady != 0 {
+			syscall.CloseHandle(updateReady)
+			return
+		}
+		message("Не удалось создать защищённую копию настроек: "+err.Error(), 0x10)
+		return
+	}
+	defer appDiagnostics.flush()
+	if updateReady == 0 {
+		defer restoreBrowserProxy()
+	}
 	instance := moduleHandle()
 	name := utf(mainWindowClass)
 	windowBrush, _, _ = gdi.NewProc("CreateSolidBrush").Call(backgroundColor)
@@ -1161,11 +1220,19 @@ func main() {
 	placementReady = true
 	firstMainShow = true
 	if err := initProtected(); err != nil {
+		if updateReady != 0 {
+			syscall.CloseHandle(updateReady)
+			return
+		}
 		locked = true
 		message("Не удалось защитить рабочую папку. Операции заблокированы: "+err.Error(), 0x10)
 	}
 	state, e = loadState()
 	if e != nil {
+		if updateReady != 0 {
+			syscall.CloseHandle(updateReady)
+			return
+		}
 		locked = true
 		message("Не удалось открыть сохранённые профили. Файл не перезаписывается.\n"+e.Error(), 0x10)
 	} else if !locked && updateReady == 0 {
@@ -1182,10 +1249,17 @@ func main() {
 	state = withGlobalServer(state, globalServer(state))
 	refresh()
 	if e := readPreferences(); e != nil {
+		if updateReady != 0 {
+			syscall.CloseHandle(updateReady)
+			return
+		}
+		locked = true
 		log("Не удалось прочитать параметры запуска: " + e.Error())
 	}
 	prepareTray()
-	startStartupUpdateChecks()
+	if updateReady == 0 {
+		startStartupUpdateChecks()
+	}
 	if !locked && !startup && updateReady == 0 {
 		beginStartupCopyRefresh(win)
 	} else if updateReady == 0 || locked {
@@ -1209,7 +1283,7 @@ func main() {
 	// Snapshot unresolved recovery before starting any asynchronous work.
 	filterRecoveryPending := anyFilterComponentUpdatePending()
 	resumeAllowed := updateResumeIntended && !locked && browserRestoreError == nil && !pendingBrowserRecovery && !hasJournal() && !filterRecoveryPending
-	if !locked {
+	if !locked && updateReady == 0 {
 		saved := cloneState()
 		auto := startup && prefs.AutoConnect && saved.hasRoutes() && globalServer(saved) != ""
 		if hasJournal() || auto || filterRecoveryPending {
@@ -1243,8 +1317,21 @@ func main() {
 		}
 	}
 	if updateReady != 0 {
+		if appUpdateRestartIntegrity != (appUpdateProfileIntegrity{}) {
+			if err := validateAppUpdateProfileIntegrity(appUpdateRestartIntegrity); err != nil {
+				syscall.CloseHandle(updateReady)
+				return
+			}
+		}
 		if !locked {
+			if hasJournal() || hasBrowserProxyJournal() || anyFilterComponentUpdatePending() {
+				syscall.CloseHandle(updateReady)
+				return
+			}
 			signalAppUpdateReady(updateReady)
+			defer restoreBrowserProxy()
+			cleanupRuntime()
+			startStartupUpdateChecks()
 			log("Обновление XProxy установлено: " + appVersion)
 			// Handshake proves the application launched, not that a remote
 			// server works. Never roll back a working EXE on a network error.
@@ -1257,6 +1344,7 @@ func main() {
 			beginStartupCopyRefresh(win)
 		} else {
 			syscall.CloseHandle(updateReady)
+			return
 		}
 	}
 	var m msg

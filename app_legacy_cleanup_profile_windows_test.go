@@ -52,12 +52,22 @@ func TestAppLegacyCleanupProfileNativeWindowsAliasesAndNoRestoration(t *testing.
 		t.Fatalf("ordinary native filesystem must load its case alias: %d %v", len(before.Profiles), err)
 	}
 	prefs := filepath.Join(localDir(), "Preferences.JSON")
+	automatic := []string{
+		filepath.Join(localDir(), "Profiles.PREVIOUS.DPAPI"),
+		filepath.Join(localDir(), "preferences.previous.dpapi"),
+		filepath.Join(localDir(), "settings.pre-update.dpapi"),
+		filepath.Join(localDir(), "settings.version.dpapi"),
+		filepath.Join(localDir(), "profiles.rejected.dpapi"),
+		filepath.Join(localDir(), "preferences.rejected.dpapi"),
+	}
 	backup := filepath.Join(localDir(), "manual-backup.xproxy")
+	manual := filepath.Join(localDir(), "profiles.dpapi.recovery-20261222-132200")
 	other := filepath.Join(root, "other-account", "profiles.dpapi")
+	otherAutomatic := filepath.Join(root, "other-account", "settings.pre-update.dpapi")
 	if err = os.MkdirAll(filepath.Dir(other), 0700); err != nil {
 		t.Fatal(err)
 	}
-	for _, f := range []string{prefs, backup, other} {
+	for _, f := range append([]string{prefs, backup, manual, other, otherAutomatic}, automatic...) {
 		if err = os.WriteFile(f, []byte("fixture, not user data"), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -94,12 +104,12 @@ func TestAppLegacyCleanupProfileNativeWindowsAliasesAndNoRestoration(t *testing.
 	if err != nil || len(after.Profiles) != 0 || after.SelectedProfileID != "" {
 		t.Fatalf("main entry state was not cleared: %d %v", len(after.Profiles), err)
 	}
-	for _, f := range []string{alias, prefs} {
+	for _, f := range append([]string{alias, prefs}, automatic...) {
 		if _, err := os.Lstat(f); !os.IsNotExist(err) {
 			t.Fatalf("known local settings remain: %v", err)
 		}
 	}
-	for _, f := range []string{backup, other} {
+	for _, f := range []string{backup, manual, other, otherAutomatic} {
 		if b, err := os.ReadFile(f); err != nil || string(b) != "fixture, not user data" {
 			t.Fatalf("unrelated or manual archive modified: %v", err)
 		}
@@ -107,6 +117,30 @@ func TestAppLegacyCleanupProfileNativeWindowsAliasesAndNoRestoration(t *testing.
 	status, err = appLegacyProfileExecute(ops)
 	if status != appLegacyProfileAbsent || err != nil || startupCalls != 1 {
 		t.Fatalf("already clean: %q, %v", status, err)
+	}
+
+	// A crash or interrupted cleanup can leave only an automatic snapshot.
+	// In that case never claim the profile is absent or removed until the
+	// snapshot itself has been removed. The manually copied file remains.
+	left := filepath.Join(localDir(), "settings.pre-update.dpapi")
+	if err = os.WriteFile(left, []byte("fixture automatic snapshot"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	failOps := ops
+	failOps.remove = func(item appFullUninstallCoreItem) error { return errors.New("synthetic sharing violation") }
+	status, err = appLegacyProfileExecute(failOps)
+	if status != appLegacyProfileRetained || !errors.Is(err, errLegacyCleanupProfileRemaining) {
+		t.Fatalf("retained automatic snapshot not reported: %q, %v", status, err)
+	}
+	status, err = appLegacyProfileExecute(ops)
+	if status != appLegacyProfileRemoved || err != nil {
+		t.Fatalf("snapshot-only profile was not removed: %q, %v", status, err)
+	}
+	if _, err = os.Lstat(left); !os.IsNotExist(err) {
+		t.Fatalf("automatic snapshot remains: %v", err)
+	}
+	if got, err := os.ReadFile(manual); err != nil || string(got) != "fixture, not user data" {
+		t.Fatalf("manual recovery copy modified: %v", err)
 	}
 }
 
@@ -164,7 +198,11 @@ func TestAppLegacyCleanupProfileOnlyAcceptsExactASCIIAllowedAliases(t *testing.T
 	for name, want := range map[string]string{
 		"Profiles.DPAPI": "profiles.dpapi", "PREFERENCES.JSON": "preferences.json", "site-EDITOR-layout.json": "site-editor-layout.json",
 		"profİles.dpapi": "", "profiles.dpapi.bak": "", "profiles.dpapi ": "", "profiles.dpapi:alternate": "",
+		"Profiles.Previous.DPAPI": "profiles.previous.dpapi", "preferences.previous.dpapi": "preferences.previous.dpapi",
+		"settings.pre-update.dpapi": "settings.pre-update.dpapi", "settings.version.dpapi": "settings.version.dpapi",
+		"profiles.rejected.dpapi": "profiles.rejected.dpapi", "preferences.rejected.dpapi": "preferences.rejected.dpapi",
 		"browser-proxy-recovery.dpapi": "", "XProxy-settings.xproxy": "", "legacy-profiles.json": "", ".xproxy-0123456789": "",
+		"profiles.dpapi.recovery-20261222-132200": "", "profiles.previous.dpapi.bak": "", "settings.pre-update.dpapi:alternate": "",
 	} {
 		if canonical := appLegacyProfileCanonicalLeaf(name); canonical != want {
 			t.Fatalf("name %q: got %q want %q", name, canonical, want)

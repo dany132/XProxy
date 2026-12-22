@@ -45,7 +45,12 @@ func shellOpen(verb, file, args string) error {
 	}
 	return nil
 }
-func localDir() string     { return filepath.Join(os.Getenv("LOCALAPPDATA"), "XProxy") }
+func localDir() string {
+	if bound := validatedProfileLocalDir(); bound != "" {
+		return bound
+	}
+	return filepath.Join(os.Getenv("LOCALAPPDATA"), "XProxy")
+}
 func protectedDir() string { return filepath.Join(os.Getenv("ProgramFiles"), "XProxy") }
 func coreExe() string      { return filepath.Join(protectedDir(), "core-v26.11.9", "xray.exe") }
 func journalPath() string  { return filepath.Join(protectedDir(), "session.json") }
@@ -113,31 +118,25 @@ func atomicWrite(p string, b []byte) error {
 	return nil
 }
 func loadState() (State, error) {
-	var s State
-	b, e := os.ReadFile(filepath.Join(localDir(), "profiles.dpapi"))
-	if os.IsNotExist(e) {
-		return s, nil
+	localSettingsMu.Lock()
+	defer localSettingsMu.Unlock()
+	raw, err := checkedLocalSettingsRead(true)
+	if err != nil {
+		return State{}, err
 	}
-	if e != nil {
-		return s, e
-	}
-	b, e = dpapi(b, false)
-	if e != nil {
-		return s, e
-	}
-	e = json.Unmarshal(b, &s)
-	return s, e
+	return decodeLocalProfile(raw)
 }
 func saveState(s State) error {
-	b, e := json.Marshal(s)
-	if e != nil {
-		return e
+	b, err := json.Marshal(s)
+	if err != nil {
+		return err
 	}
-	b, e = dpapi(b, true)
-	if e != nil {
-		return e
+	defer clear(b)
+	cipher, err := dpapi(b, true)
+	if err != nil {
+		return err
 	}
-	return atomicWrite(filepath.Join(localDir(), "profiles.dpapi"), b)
+	return saveLocalSettings(true, cipher)
 }
 func jsonBytes(o any) []byte    { b, _ := json.MarshalIndent(o, "", "  "); return b }
 func systemExe(s string) string { return filepath.Join(os.Getenv("SystemRoot"), "System32", s) }

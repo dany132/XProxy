@@ -195,7 +195,7 @@ func toggleRouteProbe() {
 	if next.CheckRoute && !confirm("Проверять маршрут? Пока XProxy подключён, он будет выполнять один HTTPS-запрос к www.gstatic.com через выбранный сервер примерно раз в полторы минуты. После сбоя повторит запрос с задержкой. Адреса посещённых сайтов и журнал не отправляются. Проверку можно выключить здесь же.") {
 		return
 	}
-	if err := atomicWrite(preferencesPath(), jsonBytes(next)); err != nil {
+	if err := savePreferences(next); err != nil {
 		message(err.Error(), 0x10)
 		return
 	}

@@ -366,7 +366,9 @@ func appFullUninstallCoreKnownPackageFile(name string) bool {
 
 func appFullUninstallCoreLocalFile(name string) bool {
 	switch name {
-	case "profiles.dpapi", "preferences.json", "diagnostics.json", "dashboard-panels.json", "window-layout.json", "site-editor-layout.json":
+	case "profiles.dpapi", "preferences.json", "diagnostics.json", "dashboard-panels.json", "window-layout.json", "site-editor-layout.json",
+		"profiles.previous.dpapi", "preferences.previous.dpapi", "settings.pre-update.dpapi", "settings.version.dpapi",
+		"profiles.rejected.dpapi", "preferences.rejected.dpapi":
 		return true
 	}
 	return false
@@ -489,6 +491,7 @@ func appFullUninstallCoreScan(p appFullUninstallCorePaths, readStartup func(stri
 		path := filepath.Join(p.local, entry.Name())
 		if e := localOwner(path, false, p.sid); e != nil {
 			all = false
+			i.keptKnown = true
 			continue
 		}
 		if x, e := appFullUninstallCoreCapture(path, false); e == nil {
@@ -496,6 +499,7 @@ func appFullUninstallCoreScan(p appFullUninstallCorePaths, readStartup func(stri
 			i.local = append(i.local, x)
 		} else {
 			all = false
+			i.keptKnown = true
 		}
 	}
 	if all {

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"unsafe"
 )
@@ -80,19 +79,26 @@ func finishUpdateStartupCopy() bool {
 func preferencesPath() string { return filepath.Join(localDir(), "preferences.json") }
 
 func readPreferences() error {
-	b, err := os.ReadFile(preferencesPath())
-	if os.IsNotExist(err) {
-		return nil
-	}
+	localSettingsMu.Lock()
+	defer localSettingsMu.Unlock()
+	raw, err := checkedLocalSettingsRead(false)
 	if err != nil {
 		return err
 	}
-	next := prefs
-	if err := json.Unmarshal(b, &next); err != nil {
+	next, err := decodeLocalPrefs(raw, prefs)
+	if err != nil {
 		return err
 	}
 	prefs = next
 	return nil
+}
+
+func savePreferences(next preferences) error {
+	b, err := json.Marshal(next)
+	if err != nil {
+		return err
+	}
+	return saveLocalSettings(false, b)
 }
 
 type menuItem struct {
@@ -228,7 +234,7 @@ func settingsMenuItems() []menuItem {
 	subscriptions := item(idSubscriptionsDialog, "Подписки…")
 	sites := checked(idSiteRules, "Правила сайтов (GeoSite)…", state.Sites.Enabled)
 	if unavailable {
-		for _, row := range []*menuItem{&exporter, &dns, &route, &subscriptions, &sites} {
+		for _, row := range []*menuItem{&minimized, &connect, &exporter, &dns, &route, &subscriptions, &sites} {
 			row.flags |= 3
 		}
 	}
@@ -278,13 +284,16 @@ func settingsMenu() {
 			return taskResult{msg: msg, startup: &next}
 		})
 	case idStartupTray, idAutoConnect:
+		if locked || busy {
+			return
+		}
 		next := prefs
 		if id == idStartupTray {
 			next.StartInTray = !prefs.StartInTray
 		} else {
 			next.AutoConnect = !prefs.AutoConnect
 		}
-		if err := atomicWrite(preferencesPath(), jsonBytes(next)); err != nil {
+		if err := savePreferences(next); err != nil {
 			message(err.Error(), 0x10)
 			return
 		}
