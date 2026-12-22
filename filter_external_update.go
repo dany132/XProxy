@@ -48,6 +48,25 @@ type externalFilterRegistration struct {
 	UpgradeCodes                                                               []string
 }
 
+func filterVersionAtLeast(v, floor [4]uint32) bool {
+	for i := range v {
+		if v[i] != floor[i] {
+			return v[i] > floor[i]
+		}
+	}
+	return true
+}
+
+func filter211DriverIssue(v [4]uint32) string {
+	if v[0] == 0 {
+		return "не удалось определить версию драйвера Windows Packet Filter"
+	}
+	if v[0] != 3 || !filterVersionAtLeast(v, [4]uint32{3, 6, 1, 0}) {
+		return fmt.Sprintf("Windows Packet Filter %d.%d.%d.%d несовместим с ProxiFyre 2.11.0: нужен драйвер от 3.6.1 до версии 4", v[0], v[1], v[2], v[3])
+	}
+	return ""
+}
+
 func externalFilterVersionMatches(got, expected string) bool {
 	return got == expected || got == expected+".0"
 }

@@ -92,7 +92,13 @@ func finishComponentInstallUI(result taskResult) bool {
 	if result.err == nil && result.msg == "" {
 		componentInstallOverviewStatus = "Обновление завершено. Можно проверить версии."
 	}
-	renderComponentOverview()
+	if result.err == nil && result.componentResumeReady && componentOverviewWindow != 0 && !exitRequested {
+		// Show the actually installed versions after the successful restart;
+		// never reuse the pre-update offer or report the intended version.
+		startComponentUpdateCheck(true)
+	} else {
+		renderComponentOverview()
+	}
 	return componentOverviewWindow != 0
 }
 
@@ -240,6 +246,11 @@ func runComponentInstall(ctx context.Context, current *coreRun, saved State, gat
 			}
 			if externalFilter.Found && !externalFilterBundleEligible() {
 				return errors.New("отдельная установка ProxiFyre изменилась во время подготовки")
+			}
+			if filter.Found {
+				if err := checkManagedFilterCompatibility(filter.Latest); err != nil {
+					return err
+				}
 			}
 			if current == nil {
 				if hasJournal() {

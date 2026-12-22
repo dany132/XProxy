@@ -101,3 +101,23 @@ func TestExternalFilterInstalledIdentityUsesEngineAndBothRegistrations(t *testin
 		}
 	}
 }
+
+func TestProxiFyre211DriverCompatibility(t *testing.T) {
+	for _, tt := range []struct {
+		version [4]uint32
+		want    string
+	}{
+		{[4]uint32{}, "не удалось определить"},
+		{[4]uint32{3, 5, 9, 0}, "3.5.9.0 несовместим"},
+		{[4]uint32{3, 6, 0, 65535}, "3.6.0.65535 несовместим"},
+		{[4]uint32{3, 6, 1, 0}, ""},
+		{[4]uint32{3, 6, 2, 1}, ""},
+		{[4]uint32{3, 9, 0, 0}, ""},
+		{[4]uint32{4, 0, 0, 0}, "4.0.0.0 несовместим"},
+	} {
+		got := filter211DriverIssue(tt.version)
+		if tt.want == "" && got != "" || !strings.Contains(got, tt.want) {
+			t.Fatalf("ProxiFyre compatibility for %v: got %q; want %q", tt.version, got, tt.want)
+		}
+	}
+}

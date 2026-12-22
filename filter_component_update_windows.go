@@ -119,17 +119,61 @@ func managedFilterVersionForUpdate(s service) (string, bool) {
 		return "", false
 	}
 	u := newFilterComponentUpdate(root)
-	if filterComponentUpdatePending() || !nonReparse(u.live(), true) {
-		return "", true
+	legacy := fullFilterLegacyPackage
+	if legacy.Version != embeddedFilterVersion || legacy.Archive != dependencies.filter.sha256 {
+		legacy = filterComponentIdentity{}
 	}
-	m, err := u.marker(u.live())
-	if os.IsNotExist(err) {
-		return embeddedFilterVersion, true // exact path of the pinned installation
+	return u.installedVersion(legacy), true
+}
+
+func checkManagedFilterCompatibility(target string) error {
+	// The driver is managed separately. Never silently uninstall or alter it.
+	driver, present, err := inspectService(driverName)
+	if err != nil {
+		return fmt.Errorf("не удалось прочитать состояние драйвера Windows Packet Filter")
 	}
-	if err != nil || u.secure(u.live()) != nil || !u.matchesFiles(u.live(), m, true) {
-		return "", true
+	if !present || driver.StartMode == "Disabled" {
+		return fmt.Errorf("сначала отдельно настройте драйвер Windows Packet Filter")
 	}
-	return m.Version, true
+	// The official 2.11.0 release checks 3.6.1 <= NDISRD < 4.0, and a
+	// closed set of x64 runtime DLLs. Do not extrapolate these constraints
+	// to other releases that may have a different published floor.
+	if target != externalFilterToVersion {
+		return nil
+	}
+	sys, err := externalFilterSystemDir()
+	if err != nil {
+		return fmt.Errorf("не удалось подтвердить системный каталог драйвера Windows Packet Filter")
+	}
+	path := filepath.Join(sys, "drivers", "ndisrd.sys")
+	image := strings.TrimSpace(driver.PathName)
+	if len(image) >= 2 && image[0] == '"' && image[len(image)-1] == '"' {
+		image = image[1 : len(image)-1]
+	}
+	if !(appSpecialNDISImage(image, path) || strings.EqualFold(image, `\??\`+path) ||
+		strings.EqualFold(image, `%SystemRoot%\System32\drivers\ndisrd.sys`)) ||
+		!nonReparse(filepath.Dir(path), true) || !nonReparse(path, false) {
+		return fmt.Errorf("не подтверждён системный файл драйвера Windows Packet Filter")
+	}
+	version, _ := componentNativeVersions(path)
+	if issue := filter211DriverIssue(version); issue != "" {
+		return fmt.Errorf("%s", issue)
+	}
+	net, found, err := browserProxyPolicyDWORD(syscall.HKEY_LOCAL_MACHINE, `SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full`, "Release")
+	if err != nil || !found || net < 461808 {
+		return fmt.Errorf("для ProxiFyre 2.11.0 нужна .NET Framework 4.7.2 или новее")
+	}
+	for _, name := range []string{"ucrtbase.dll", "msvcp140.dll", "msvcp140_atomic_wait.dll", "vcruntime140.dll", "vcruntime140_1.dll"} {
+		path := filepath.Join(sys, name)
+		if nonReparse(path, false) {
+			file, _ := componentNativeVersions(path)
+			if name == "ucrtbase.dll" || filterVersionAtLeast(file, [4]uint32{14, 44, 35211, 0}) {
+				continue
+			}
+		}
+		return fmt.Errorf("для ProxiFyre 2.11.0 нужен полный комплект Microsoft Visual C++ x64 14.44.35211 или новее")
+	}
+	return nil
 }
 
 func stageFilterComponentUpdate(u componentUpdate) (*filterComponentUpdate, error) {
@@ -148,10 +192,8 @@ func stageFilterComponentUpdateContext(ctx context.Context, u componentUpdate) (
 	if err := tx.ready(false); err != nil {
 		return nil, err
 	}
-	// The driver is managed separately. Never silently uninstall or alter it.
-	driver, present, err := inspectService(driverName)
-	if err != nil || !present || driver.StartMode == "Disabled" {
-		return nil, fmt.Errorf("сначала отдельно настройте драйвер Windows Packet Filter")
+	if err := checkManagedFilterCompatibility(u.Latest); err != nil {
+		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()

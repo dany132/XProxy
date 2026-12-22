@@ -125,7 +125,7 @@ func readComponentFilterOffer(ctx context.Context, c *http.Client) (offer compon
 	}
 	version, owned := managedFilterVersionForUpdate(service)
 	if !owned {
-		installed, eligible := readExternalFilterOverview(service)
+		installed, blocker := readExternalFilterOverview(service)
 		switch {
 		case installed == "":
 			return componentUpdate{Current: filterVersionForUpdate(), Issue: "отдельная установка не подтверждена для автоматического обновления"}, false, false
@@ -133,8 +133,8 @@ func readComponentFilterOffer(ctx context.Context, c *http.Client) (offer compon
 			return componentUpdate{Current: installed, Issue: "требуется восстановление прерванного обновления"}, false, true
 		case installed == externalFilterToVersion:
 			return componentUpdate{Current: installed}, false, true
-		case !eligible:
-			return componentUpdate{Current: installed, Issue: "условия автоматического обновления сейчас не выполнены"}, false, true
+		case blocker != nil:
+			return componentUpdate{Current: installed, Issue: blocker.Error()}, false, true
 		}
 		offer = getComponentUpdate(ctx, c, filterRepo, externalFilterFromVersion)
 		if offer.Issue == "" && !externalFilterOffer(offer) {
@@ -143,9 +143,15 @@ func readComponentFilterOffer(ctx context.Context, c *http.Client) (offer compon
 		return offer, false, true
 	}
 	if version == "" {
-		return componentUpdate{Issue: "штатная установка требует проверки или восстановления"}, true, false
+		if filterComponentUpdatePending() {
+			return componentUpdate{Issue: "завершите восстановление прерванного обновления ProxiFyre"}, true, false
+		}
+		return componentUpdate{Issue: "не удалось подтвердить файлы штатного ProxiFyre; пакет не изменён"}, true, false
 	}
 	offer, err = officialFilterZip(ctx, c, version)
+	if err == nil && offer.Found {
+		err = checkManagedFilterCompatibility(offer.Latest)
+	}
 	if err != nil {
 		offer.Issue = err.Error()
 	}
@@ -350,6 +356,9 @@ func componentFilterOverviewText(r *componentCheckResult, plan componentInstallP
 	filter := fmt.Sprintf("Установлен: %s. %s.", r.local.filter, componentOfferSummary(filterRepo, r.filter))
 	if verifiedExternalFilterOffer(r) {
 		filter = fmt.Sprintf("Отдельная установка: %s → %s. Обновляется официальным установщиком ProxiFyre.", r.filter.Current, r.filter.Latest)
+	}
+	if r.filterOwned && r.filter.Issue != "" {
+		filter = fmt.Sprintf("Установлен: %s. Автообновление недоступно: %s.", r.local.filter, r.filter.Issue)
 	}
 	if (verifiedManagedFilterOffer(r) || verifiedExternalFilterOffer(r)) && !plan.filter.Found && !plan.externalFilter.Found {
 		filter += "\r\nДля обновления ProxiFyre сначала подключите правило программы."

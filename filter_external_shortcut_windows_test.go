@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -142,4 +143,41 @@ func TestVendorDesktopShortcutRejectsDifferentArgumentsAndHardLinks(t *testing.T
 			t.Fatal("shortcut in a replaced directory was removed")
 		}
 	})
+}
+
+func TestExternalFilterCleansOnlyFreshShortcutWhenVendorReturns(t *testing.T) {
+	for _, tt := range []struct {
+		name, action              string
+		preexisting, exited, keep bool
+	}{
+		{"new after install", "/package", false, true, false},
+		{"old after install", "/package", true, true, true},
+		{"no confirmed vendor exit", "/package", false, false, true},
+		{"never clean on uninstall", "/uninstall", false, true, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			desktop, app, exe := vendorShortcutDirs(t)
+			if tt.preexisting {
+				vendorShortcutFixture(t, desktop, exe, app, "")
+			}
+			guard := captureVendorDesktopShortcutAt(desktop)
+			if !tt.preexisting {
+				vendorShortcutFixture(t, desktop, exe, app, "")
+			}
+			file := filepath.Join(desktop, vendorDesktopShortcutName)
+			old, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tx := &externalFilterComponentUpdate{}
+			if err := tx.finishBundleRun(tt.action, errors.New("fixture failure before reconnect"), tt.exited,
+				externalFilterRecord{}, func() { guard.removeNewAt(desktop, app) }); err == nil {
+				t.Fatal("shortcut handling swallowed vendor failure")
+			}
+			now, err := os.ReadFile(file)
+			if tt.keep && (err != nil || !bytes.Equal(old, now)) || !tt.keep && !os.IsNotExist(err) {
+				t.Fatalf("shortcut preservation=%v, got %v", tt.keep, err)
+			}
+		})
+	}
 }

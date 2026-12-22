@@ -106,8 +106,8 @@ func componentOfferSummary(repo string, u componentUpdate) string {
 		return "Официальный выпуск " + u.Latest + "; новее текущей версии нет"
 	case repo == xrayRepo && u.installable():
 		return "Официальный выпуск " + u.Latest + "; есть Windows x64 ZIP с SHA-256, совместимость проверяется при подготовке"
-	case repo == filterRepo:
-		return "Официальный выпуск " + u.Latest + "; применимость к установленному драйверу не проверена"
+	case repo == filterRepo && validFilterZipMetadata(u):
+		return "Доступно обновление до " + u.Latest
 	default:
 		return "Официальный выпуск " + u.Latest + "; подходящий проверяемый пакет не подтверждён"
 	}

@@ -106,6 +106,26 @@ type filterComponentUpdate struct {
 	move   func(old, new string) error
 }
 
+// Read installed package provenance instead of guessing a version from its
+// historically fixed directory name. A marker-less install can still be
+// identified by the old official payload's complete file fingerprints.
+func (u *filterComponentUpdate) installedVersion(legacy filterComponentIdentity) string {
+	if !u.absent(u.journal()) || !u.node(u.live(), true) {
+		return ""
+	}
+	m, err := u.marker(u.live())
+	if os.IsNotExist(err) {
+		if u.matchesFiles(u.live(), legacy, false) {
+			return legacy.Version
+		}
+		return ""
+	}
+	if err != nil || u.secure(u.live()) != nil || !u.matchesFiles(u.live(), m, true) {
+		return ""
+	}
+	return m.Version
+}
+
 func (u *filterComponentUpdate) live() string {
 	return filepath.Join(u.root, managedFilterDirName)
 }

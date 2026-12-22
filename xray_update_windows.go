@@ -186,16 +186,26 @@ func filterVersionForUpdate() string {
 
 // Reads a Win32 version resource without running the service executable.
 func readComponentFileVersion(p string) string {
+	_, product := componentNativeVersions(p)
+	// Product version follows release tags; do not strip a nonzero fourth part.
+	if product[0] == 0 || product[3] != 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d.%d.%d", product[0], product[1], product[2])
+}
+
+func componentNativeVersions(p string) (file, product [4]uint32) {
+	var zero [4]uint32
 	v := syscall.NewLazyDLL("version.dll")
 	name := utf(p)
 	n, _, _ := v.NewProc("GetFileVersionInfoSizeW").Call(uintptr(unsafe.Pointer(name)), 0)
-	if n == 0 || n > 2<<20 {
-		return ""
+	if n < 52 || n > 2<<20 {
+		return zero, zero
 	}
 	buf := make([]byte, n)
 	ok, _, _ := v.NewProc("GetFileVersionInfoW").Call(uintptr(unsafe.Pointer(name)), 0, n, uintptr(unsafe.Pointer(&buf[0])))
 	if ok == 0 {
-		return ""
+		return zero, zero
 	}
 	vroot := utf("\\")
 	var data uintptr
@@ -203,18 +213,14 @@ func readComponentFileVersion(p string) string {
 	ok, _, _ = v.NewProc("VerQueryValueW").Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(vroot)), uintptr(unsafe.Pointer(&data)), uintptr(unsafe.Pointer(&words)))
 	base := uintptr(unsafe.Pointer(&buf[0]))
 	if ok == 0 || words < 52 || data < base || data > base+n-52 {
-		return ""
+		return zero, zero
 	}
 	fixed := (*[13]uint32)(unsafe.Pointer(data))
 	if fixed[0] != 0xfeef04bd {
-		return ""
+		return zero, zero
 	}
-	// Product version follows release tags; do not strip a nonzero fourth part.
-	major, minor, patch, extra := fixed[4]>>16, fixed[4]&65535, fixed[5]>>16, fixed[5]&65535
-	if major == 0 || extra != 0 {
-		return ""
-	}
-	return fmt.Sprintf("%d.%d.%d", major, minor, patch)
+	return [4]uint32{fixed[2] >> 16, fixed[2] & 65535, fixed[3] >> 16, fixed[3] & 65535},
+		[4]uint32{fixed[4] >> 16, fixed[4] & 65535, fixed[5] >> 16, fixed[5] & 65535}
 }
 
 func unpackVerifiedXray(b []byte, root string) error {

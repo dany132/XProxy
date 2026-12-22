@@ -132,7 +132,18 @@ func TestComponentOfferSummaryDoesNotOverpromiseCompatibility(t *testing.T) {
 	if got := componentOfferSummary(xrayRepo, u); !strings.Contains(got, "пакет не подтверждён") {
 		t.Fatal(got)
 	}
-	if got := componentOfferSummary(filterRepo, u); !strings.Contains(got, "применимость к установленному драйверу не проверена") {
+	if got := componentOfferSummary(filterRepo, u); !strings.Contains(got, "пакет не подтверждён") {
+		t.Fatal(got)
+	}
+	filter := componentUpdate{Found: true, Current: "2.10.1", Latest: "2.11.0", Package: componentAsset{
+		Name: "ProxiFyre-v2.11.0-x64.zip", State: "uploaded", Size: 100, Digest: "sha256:" + strings.Repeat("a", 64),
+		URL: "https://github.com/" + filterRepo + "/releases/download/v2.11.0/ProxiFyre-v2.11.0-x64.zip",
+	}}
+	if got := componentOfferSummary(filterRepo, filter); got != "Доступно обновление до 2.11.0" {
+		t.Fatal(got)
+	}
+	filter.Issue = "драйвер Windows Packet Filter 3.6.0.0 слишком старый"
+	if got := componentOfferSummary(filterRepo, filter); !strings.Contains(got, filter.Issue) || strings.Contains(got, "Доступно обновление") {
 		t.Fatal(got)
 	}
 }

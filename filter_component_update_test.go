@@ -331,3 +331,37 @@ func TestManagedFilterUpdateRollbackRenameFailureKeepsRegisteredPath(t *testing.
 	}
 	verifyFilterBaseline(t, tx)
 }
+
+func TestManagedFilterVersionRequiresMatchingFilesAndNoPendingUpdate(t *testing.T) {
+	tx, _ := filterTransactionFixture(t, nil)
+	legacy := tx.plan.Previous
+	if got := tx.installedVersion(legacy); got != legacy.Version {
+		t.Fatalf("known marker-less package not identified: %q", got)
+	}
+	engine := filepath.Join(tx.live(), "ProxiFyre.exe")
+	old, err := os.ReadFile(engine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(engine, []byte("different engine"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := tx.installedVersion(legacy); got != "" {
+		t.Fatalf("legacy directory name was mistaken for a verified version: %s", got)
+	}
+	if err := os.WriteFile(engine, old, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.activate(); err != nil {
+		t.Fatal(err)
+	}
+	if got := tx.installedVersion(legacy); got != "" {
+		t.Fatalf("unfinished update was shown as already installed: %s", got)
+	}
+	if err := tx.commit(); err != nil {
+		t.Fatal(err)
+	}
+	if got := tx.installedVersion(legacy); got != tx.plan.Next.Version {
+		t.Fatalf("committed 2.11.0 at the original executable path was not identified: %q", got)
+	}
+}

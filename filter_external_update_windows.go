@@ -195,28 +195,28 @@ func extFilterWinVersion(value string) ([4]uint32, bool) {
 	return parts, n == 4 && err == nil && value == fmt.Sprintf("%d.%d.%d.%d", parts[0], parts[1], parts[2], parts[3])
 }
 
-func extFilterAtLeast(v, floor [4]uint32) bool {
-	for i := range v {
-		if v[i] != floor[i] {
-			return v[i] > floor[i]
-		}
+func externalFilterPrerequisiteIssue(f externalFilterFacts) string {
+	driverVersion, ok := extFilterWinVersion(f.DriverVersion)
+	if !ok {
+		driverVersion = [4]uint32{}
 	}
-	return true
-}
-
-func externalFilterPrereqs(f externalFilterFacts) bool {
-	driverVersion, valid := extFilterWinVersion(f.DriverVersion)
-	if !valid || driverVersion[0] != 3 || !extFilterAtLeast(driverVersion, [4]uint32{3, 6, 1, 0}) ||
-		!f.UCRT || f.Net < 533320 || len(f.VC) != 4 {
-		return false
+	if issue := filter211DriverIssue(driverVersion); issue != "" {
+		return issue
+	}
+	if f.Net < 533320 {
+		return "для автоматического обновления отдельной установки нужна .NET Framework 4.8.1"
+	}
+	const vcIssue = "не найден полный комплект Microsoft Visual C++ x64 14.44.35211 или новее"
+	if !f.UCRT || len(f.VC) != 4 {
+		return vcIssue
 	}
 	for _, dll := range f.VC {
 		v, ok := extFilterWinVersion(dll)
-		if !ok || !extFilterAtLeast(v, [4]uint32{14, 44, 35211, 0}) {
-			return false
+		if !ok || !filterVersionAtLeast(v, [4]uint32{14, 44, 35211, 0}) {
+			return vcIssue
 		}
 	}
-	return true
+	return ""
 }
 
 func (u *externalFilterComponentUpdate) msiProductState(id string) int32 {
@@ -233,8 +233,11 @@ func (u *externalFilterComponentUpdate) msiProductState(id string) int32 {
 }
 
 func (u *externalFilterComponentUpdate) classify(s externalFilterStatus) (externalFilterPackage, error) {
-	if !externalFilterPrereqs(s.facts) || s.facts.ProxiFyreGUI || s.facts.Installer {
-		return externalFilterPackage{}, fmt.Errorf("не подтверждены готовые зависимости ProxiFyre либо его окно/установщик ещё открыт")
+	if s.facts.ProxiFyreGUI || s.facts.Installer {
+		return externalFilterPackage{}, fmt.Errorf("закройте окно ProxiFyre и его установщик")
+	}
+	if issue := externalFilterPrerequisiteIssue(s.facts); issue != "" {
+		return externalFilterPackage{}, fmt.Errorf("%s", issue)
 	}
 	if len(s.facts.Entries) == 0 && !s.hasService && !s.facts.EngineProcess &&
 		u.msiProductState(externalFilterFrom.product) == -1 && u.msiProductState(externalFilterTo.product) == -1 {
@@ -287,28 +290,34 @@ func (u *externalFilterComponentUpdate) registeredInstallation(s externalFilterS
 // For an exact registered bundle use its pinned version, not a guessed value
 // from a resource string. An offer still requires the same strict installer
 // conditions that are rechecked again immediately before activation.
-func readExternalFilterOverview(svc service) (version string, eligible bool) {
+func readExternalFilterOverview(svc service) (version string, blocker error) {
 	u, err := newExternalFilterUpdate()
 	if err != nil {
-		return "", false
+		return "", err
 	}
 	s, err := u.inventory()
-	if err != nil || !strings.EqualFold(s.service.PathName, svc.PathName) {
-		return "", false
+	if err != nil {
+		return "", err
+	}
+	if !strings.EqualFold(s.service.PathName, svc.PathName) {
+		return "", fmt.Errorf("путь службы ProxiFyre изменился во время проверки")
 	}
 	p, err := u.registeredInstallation(s)
 	if err != nil {
-		return "", false
+		return "", err
 	}
 	if p != externalFilterFrom || externalFilterComponentUpdatePending() || filterComponentUpdatePending() {
-		return p.version, false
+		return p.version, nil
 	}
 	s, err = readExternalFilterDriverStatus(s)
 	if err != nil {
-		return p.version, false
+		return p.version, err
 	}
 	checked, err := u.classify(s)
-	return p.version, err == nil && checked == externalFilterFrom
+	if err == nil && checked != externalFilterFrom {
+		err = fmt.Errorf("не удалось подтвердить исходную версию ProxiFyre")
+	}
+	return p.version, err
 }
 
 func (u *externalFilterComponentUpdate) observation(stopped bool) (externalFilterPackage, externalFilterStatus, error) {
@@ -537,6 +546,16 @@ func (u *externalFilterComponentUpdate) runBundle(p externalFilterPackage, actio
 	c := hidden(context.Background(), path, action, "/quiet", "/norestart", "/log", filepath.Join(u.stage(), logName))
 	c.Dir = u.stage()
 	err = c.Run()
+	return u.finishBundleRun(action, err, c.ProcessState != nil, r, func() { u.desktopShortcut.removeNew(u.dir) })
+}
+
+func (u *externalFilterComponentUpdate) finishBundleRun(action string, err error, exited bool, r externalFilterRecord, removeNewShortcut func()) error {
+	// Vendor Burn exposes no desktop-feature switch. If it has finished
+	// installing, remove only its newly created, exactly matching shortcut
+	// at once, even if later verification/reconnection fails.
+	if action == "/package" && exited {
+		removeNewShortcut()
+	}
 	if err == nil {
 		return nil
 	}
@@ -725,9 +744,6 @@ func (u *externalFilterComponentUpdate) finalize() error {
 		return fmt.Errorf("не удалось завершить журнал ProxiFyre: %w", err)
 	}
 	u.finalized = true
-	// Shared successful update/rollback path. Failure to identify or
-	// remove a newly created shortcut is not an update failure.
-	u.desktopShortcut.removeNew(u.dir)
 	return nil
 }
 
