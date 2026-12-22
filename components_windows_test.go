@@ -182,13 +182,52 @@ func TestBootstrapACLAllowsOnlyConfirmedLegacyMigration(t *testing.T) {
 	}
 }
 
+// The hosted runner's TEMP can contain an 8.3 profile segment (for
+// example RUNNER~1). GetFinalPathNameByHandleW returns the normalized
+// long path, while the production guard intentionally refuses aliases.
+func finalBootstrapFixturePath(t *testing.T, dir string) string {
+	t.Helper()
+	const readAttributes, backupSemantics, openReparsePoint = 0x80, 0x02000000, 0x00200000
+	h, err := syscall.CreateFile(utf(dir), readAttributes, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+		nil, syscall.OPEN_EXISTING, backupSemantics|openReparsePoint, 0)
+	if err != nil {
+		t.Fatalf("open fixture %q: %v", dir, err)
+	}
+	defer syscall.CloseHandle(h)
+	path := make([]uint16, 32768)
+	n, _, callErr := kernel.NewProc("GetFinalPathNameByHandleW").Call(uintptr(h), uintptr(unsafe.Pointer(&path[0])), uintptr(len(path)), 0)
+	if n == 0 || n >= uintptr(len(path)) {
+		t.Fatalf("resolve fixture %q: length %d, Windows %v", dir, n, callErr)
+	}
+	final := strings.TrimPrefix(syscall.UTF16ToString(path[:n]), `\\?\`)
+	if !filepath.IsAbs(final) {
+		t.Fatalf("fixture %q did not resolve to an absolute DOS path: %q", dir, final)
+	}
+	return final
+}
+
 func TestBootstrapACLDirectoryHandleHasExactPath(t *testing.T) {
-	dir := t.TempDir()
+	raw := t.TempDir()
+	dir := finalBootstrapFixturePath(t, raw)
+	t.Logf("fixture path: %q -> %q", raw, dir)
 	h, err := openBootstrapRootForACL(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer syscall.CloseHandle(h)
+	if err := syscall.CloseHandle(h); err != nil {
+		t.Fatal(err)
+	}
+
+	// This noncanonical spelling resolves to the same existing directory,
+	// but must not be accepted by the exact production path guard.
+	alias := dir + `\.`
+	if final := finalBootstrapFixturePath(t, alias); !strings.EqualFold(final, dir) {
+		t.Fatalf("alias %q resolved to unexpected directory %q", alias, final)
+	}
+	if h, err := openBootstrapRootForACL(alias); err == nil {
+		_ = syscall.CloseHandle(h)
+		t.Fatalf("noncanonical alias %q passed the exact-directory guard", alias)
+	}
 }
 
 func TestBootstrapACLNativeMigrationOnlyTouchesConfirmedFixture(t *testing.T) {
@@ -199,6 +238,7 @@ func TestBootstrapACLNativeMigrationOnlyTouchesConfirmedFixture(t *testing.T) {
 	if err := filterUpdatePrivateDir(dir, true); err != nil {
 		t.Fatal(err)
 	}
+	dir = finalBootstrapFixturePath(t, dir)
 	h, err := openBootstrapRootForACL(dir)
 	if err != nil {
 		t.Fatal(err)
