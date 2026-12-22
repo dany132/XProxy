@@ -36,11 +36,20 @@ func recordSessionDiagnostic(kind diagKind, code diagCode, protocol diagTranspor
 	appDiagnostics.recordScoped(kind, code, protocol, route, diagScope{session: session, incident: incident, version: appVersion}, time.Now())
 }
 
+func recordComponentUpdateDiagnostic(component diagUpdateComponent, stage diagUpdateStage, result diagUpdateResult, incident [8]byte) {
+	appDiagnostics.recordComponentUpdate(component, stage, result, diagScope{incident: incident, version: appVersion}, time.Now())
+}
+
 func (r *coreRun) recordDiagnostic(kind diagKind, code diagCode, protocol diagTransport, route diagRoute) {
+	r.recordDiagnosticPhase(kind, code, protocol, route, diagPhaseUnknown)
+}
+
+func (r *coreRun) recordDiagnosticPhase(kind diagKind, code diagCode, protocol diagTransport, route diagRoute, phase diagPhase) {
 	if r == nil || r.diagnosticSession == ([8]byte{}) {
 		return
 	}
-	recordSessionDiagnostic(kind, code, protocol, route, r.diagnosticSession, r.diagnosticID)
+	appDiagnostics.recordScopedPhase(kind, code, protocol, route, phase,
+		diagScope{session: r.diagnosticSession, incident: r.diagnosticID, version: appVersion}, time.Now())
 }
 
 func (r *coreRun) diagnosticStarted() {
@@ -92,7 +101,8 @@ var diagClassRegistered bool
 var diagCurrent []diagEvent
 var diagSnapshotAt time.Time
 var diagSnapshotPeriod time.Duration
-var diagSnapshotComponent string
+var diagSnapshotComponent, diagSnapshotXray string
+var diagSnapshotHistory diagHistoryCoverage
 var diagComponents = []string{"", "XProxy", "Xray", "ProxiFyre", "Windows Packet Filter"}
 var diagPeriods = []time.Duration{24 * time.Hour, 7 * 24 * time.Hour, diagMaxAge}
 
@@ -106,12 +116,25 @@ func refreshDiagPreview() {
 		cmp = 0
 	}
 	diagSnapshotAt, diagSnapshotPeriod, diagSnapshotComponent = time.Now(), diagPeriods[period], diagComponents[cmp]
-	events, failed := appDiagnostics.snapshot(diagSnapshotAt, diagSnapshotPeriod, diagSnapshotComponent)
-	diagCurrent = events
+	events, coverage := appDiagnostics.snapshotWithCoverage(diagSnapshotAt, diagSnapshotPeriod, diagSnapshotComponent)
+	diagCurrent, diagSnapshotHistory = events, coverage
+	diagSnapshotXray = diagCurrentXrayVersion()
 	var out strings.Builder
 	fmt.Fprintf(&out, "Снимок обновлён %s.\r\n\r\n", diagSnapshotAt.Format("02.01 15:04:05 -07:00"))
-	if failed {
-		out.WriteString("Не удалось прочитать или сохранить часть истории. Показаны доступные записи.\r\n\r\n")
+	if coverage.readIncomplete || coverage.retentionBound || coverage.omittedStored > 0 {
+		out.WriteString("История может быть неполной. Показаны доступные записи.\r\n\r\n")
+	}
+	if len(events) != 0 && (diagSnapshotComponent == "" || diagSnapshotComponent == "Xray") {
+		var outbound diagOutboundTally
+		for _, e := range events {
+			if e.Kind == diagXrayOutbound && validDiagEvent(e) {
+				outbound.add(e)
+			}
+		}
+		var summary strings.Builder
+		diagWriteOutboundSummary(&summary, outbound.report(), 6)
+		out.WriteString(strings.ReplaceAll(summary.String(), "\n", "\r\n"))
+		out.WriteString("\r\n")
 	}
 	if len(events) == 0 {
 		out.WriteString("За этот период записей нет.")
@@ -170,6 +193,13 @@ func diagInstalledFilterVersion() string {
 	return unknownVersion
 }
 
+func diagCurrentXrayVersion() string {
+	if active != nil && active.cmd != nil && strings.EqualFold(active.cmd.Path, coreExe()) {
+		return embeddedXrayVersion
+	}
+	return coreVersionForUpdate()
+}
+
 func saveDiagnosticReport(h uintptr) {
 	f := make([]uint16, 32768)
 	proposal, _ := syscall.UTF16FromString("XProxy-diagnostics-" + time.Now().Format("2006-01-02") + ".zip")
@@ -182,9 +212,9 @@ func saveDiagnosticReport(h uintptr) {
 	if r == 0 {
 		return
 	}
-	version := coreVersionForUpdate()
-	if active != nil && active.cmd != nil && strings.EqualFold(active.cmd.Path, coreExe()) {
-		version = embeddedXrayVersion
+	version := diagSnapshotXray
+	if version == "" {
+		version = diagCurrentXrayVersion()
 	}
 	info := diagReportInfo{
 		Generated: time.Now(), XProxy: appVersion, Windows: diagWindowsVersion(), Architecture: runtime.GOARCH,
@@ -195,6 +225,7 @@ func saveDiagnosticReport(h uintptr) {
 		info.SnapshotAt = &snapshot
 		info.PeriodHours = int(diagSnapshotPeriod.Hours())
 		info.ComponentFilter = diagSnapshotComponent
+		info.history = diagSnapshotHistory
 	}
 	b, err := buildDiagZIP(info, diagCurrent)
 	if err == nil {
@@ -240,7 +271,8 @@ func diagWnd(h, m, w, l uintptr) uintptr {
 	case 2:
 		diagnosticWindow = 0
 		diagCurrent = nil
-		diagSnapshotAt, diagSnapshotPeriod, diagSnapshotComponent = time.Time{}, 0, ""
+		diagSnapshotAt, diagSnapshotPeriod, diagSnapshotComponent, diagSnapshotXray = time.Time{}, 0, "", ""
+		diagSnapshotHistory = diagHistoryCoverage{}
 		return 0
 	}
 	return call("DefWindowProcW", h, m, w, l)

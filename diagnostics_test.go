@@ -207,3 +207,217 @@ func TestDiagnosticSessionsStagesAndSnapshotTally(t *testing.T) {
 		t.Fatal("invalid free-form diagnostic identity was accepted")
 	}
 }
+
+func TestDiagnosticPhaseAndUpdateAreIndependentCoalescingDimensions(t *testing.T) {
+	now := time.Date(2026, 12, 21, 15, 20, 0, 0, time.UTC)
+	var saved []byte
+	d := diagLog{read: func() ([]byte, error) { return nil, os.ErrNotExist }, save: func(b []byte) error { saved = b; return nil }, scheduled: true}
+	scope := diagScope{version: "0.7.27", session: [8]byte{12}, incident: [8]byte{34}}
+	for _, phase := range []diagPhase{diagPhaseConnect, diagPhaseRead, diagPhaseConnect, diagPhaseUnknown} {
+		d.recordScopedPhase(diagXrayOutbound, diagUnexpectedEOF, diagTCP, diagRouteSiteProxy, phase, scope, now)
+	}
+	for _, result := range []diagUpdateResult{diagUpdateVerified, diagUpdateVerified, diagUpdateDriverBlocked} {
+		d.recordComponentUpdate(diagUpdateManagedFilter, diagUpdateCompatibility, result, scope, now)
+	}
+	d.recordComponentUpdate(diagUpdateExternalFilter, diagUpdateCompatibility, diagUpdateVerified, scope, now)
+	d.recordComponentUpdate(diagUpdateManagedFilter, diagUpdatePreflight, diagUpdateVerified, scope, now)
+	d.recordComponentUpdate(diagUpdateManagedFilter, diagUpdatePreflight, diagUpdateResult(255), scope, now)
+	d.recordScopedPhase(diagXrayExit, diagUnknown, diagNoTransport, diagRouteUnknown, diagPhaseTLS, scope, now)
+	d.flush()
+	restart := diagLog{read: func() ([]byte, error) { return saved, nil }}
+	rows, incomplete := restart.snapshot(now, time.Hour, "")
+	if incomplete || len(rows) != 7 || rows[0].Count != 2 || rows[1].Phase != diagPhaseRead || rows[2].Phase != diagPhaseUnknown ||
+		rows[3].Count != 2 || rows[4].UpdateResult != diagUpdateDriverBlocked || rows[5].UpdateComponent != diagUpdateExternalFilter ||
+		rows[6].UpdateStage != diagUpdatePreflight {
+		t.Fatalf("unexpected coalescing or checked readback: %+v", rows)
+	}
+	first, ok := reportDiag(rows[0])
+	if !ok || first.Phase != "connecting" || first.Reason != "unexpected_eof" || first.Code != "outbound_failed:unexpected_eof" {
+		t.Fatalf("phase/reason conflated: %+v", first)
+	}
+	update, ok := reportDiag(rows[4])
+	if !ok || update.UpdateComponent != "proxifyre_managed" || update.UpdateStage != "compatibility" || update.UpdateResult != "driver_blocked" ||
+		update.Source != "component_update" || update.Severity != "warning" || update.Phase != "" || update.Route != "" {
+		t.Fatalf("wrong update report: %+v", update)
+	}
+	legacy, ok := reportDiag(rows[2])
+	if !ok || legacy.Phase != "unknown" {
+		t.Fatalf("unproven phase not explicit: %+v", legacy)
+	}
+
+	for _, bad := range []diagEvent{
+		{Kind: diagXrayOutbound, Code: diagCode(255)},
+		{Kind: diagXrayOutbound, Phase: diagPhase(255)},
+		{Kind: diagXrayOutbound, UpdateResult: diagUpdateVerified},
+		{Kind: diagXrayOutbound, Route: diagRoute(255)},
+		{Kind: diagManualHTTPSFailed, Phase: diagPhaseTransfer},
+		{Kind: diagComponentUpdateLifecycle, UpdateComponent: diagUpdateComponent(255), UpdateStage: diagUpdateCheck, UpdateResult: diagUpdateStarted},
+		{Kind: diagComponentUpdateLifecycle, UpdateComponent: diagUpdateCore, UpdateStage: diagUpdateStage(255), UpdateResult: diagUpdateStarted},
+		{Kind: diagComponentUpdateLifecycle, UpdateComponent: diagUpdateCore, UpdateStage: diagUpdateCheck, UpdateResult: 0},
+		{Kind: diagComponentUpdateLifecycle, Code: diagRefused, UpdateComponent: diagUpdateCore, UpdateStage: diagUpdateCheck, UpdateResult: diagUpdateStarted},
+	} {
+		bad.First, bad.Last, bad.Count = now, now, 1
+		if validDiagEvent(bad) {
+			t.Fatalf("allowed non-schema event: %+v", bad)
+		}
+	}
+}
+
+func TestDiagnosticLegacySurvivesMalformedNeighbourRows(t *testing.T) {
+	legacy := `{"first":"2026-12-18T12:00:00Z","last":"2026-12-18T12:01:00Z","kind":1,"code":5,"transport":0,"incident":[4,3,2,1,0,0,0,0],"count":3}`
+	legacyExtra := strings.TrimSuffix(legacy, "}") + `,"extra_untrusted":"vless://private-source-credential@example.invalid"}`
+	malformed := []string{
+		strings.Replace(legacy, `"code":5`, `"code":3000`, 1),
+		strings.Replace(legacy, `"code":5`, `"code":"credential-containing-field"`, 1),
+		strings.Replace(legacy, `"code":5`, `"code":250`, 1),
+		strings.Replace(legacy, `"code":5`, `"code":5,"phase":244`, 1),
+		`null`,
+	}
+	rows := append([]string{legacy}, malformed...)
+	rows = append(rows, legacyExtra)
+	d := diagLog{read: func() ([]byte, error) { return []byte("[" + strings.Join(rows, ",") + "]"), nil }}
+	now := time.Date(2026, 12, 18, 12, 5, 0, 0, time.UTC)
+	events, coverage := d.snapshotWithCoverage(now, time.Hour, "")
+	if len(events) != 2 || coverage.omittedStored != len(malformed) || coverage.readIncomplete {
+		t.Fatalf("old rows lost: events=%+v coverage=%+v", events, coverage)
+	}
+	report, ok := reportDiag(events[1])
+	if !ok || report.Count != 3 || report.Route != "unknown" || report.Phase != "unknown" || report.Version != "unknown" || report.Session != "unknown" {
+		t.Fatalf("changed legacy metadata: %+v", report)
+	}
+	buf, err := json.Marshal(events)
+	if err != nil || bytes.Contains(buf, []byte("private-source")) {
+		t.Fatal("unreviewed legacy fields retained")
+	}
+}
+
+type diagnosticSchemaPatchReport struct {
+	Schema   int                `json:"schema"`
+	Info     diagReportInfo     `json:"info"`
+	Events   []diagReportEvent  `json:"events"`
+	Tally    diagReportTally    `json:"tally"`
+	Outbound diagReportOutbound `json:"outbound"`
+	Coverage diagReportCoverage `json:"coverage"`
+}
+
+func diagnosticSchemaPatchMember(t *testing.T, data []byte, name string) []byte {
+	t.Helper()
+	z, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := z.Open(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	b, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestDiagnosticReportBoundsMetadataPhaseAndVersionRouteSummary(t *testing.T) {
+	now := time.Date(2026, 12, 21, 15, 20, 0, 0, time.UTC)
+	e := diagEvent{First: now.Add(-time.Hour - time.Second), Last: now.Add(-time.Second), Kind: diagXrayOutbound, Code: diagTimeout,
+		Version: "0.7.27", Route: diagRouteSiteDirect, Phase: diagPhaseRead, Count: 7}
+	p := e
+	p.First, p.Version, p.Route, p.Code, p.Phase, p.Count = now.Add(-time.Minute), "0.7.26", diagRouteSiteProxy, diagUnexpectedEOF, diagPhaseUnknown, 2
+	l := p
+	l.First, l.Version, l.Route, l.Code, l.Count = now.Add(-time.Minute), "", diagRouteUnknown, diagCancelled, 1
+	m := l
+	m.Kind, m.Code, m.Count = diagManualHTTPSFailed, diagTimeout, 11
+	bad := e
+	bad.Code, bad.Version = diagCode(255), "vless://malformed-event-secret@private.example/hidden"
+	future := e
+	future.Last = now.Add(time.Hour)
+	unsafe := "https://login:metadata-secret@private.example/C:/Users/Private"
+	info := diagReportInfo{Generated: now, XProxy: unsafe, Windows: unsafe, Architecture: unsafe, BundledXray: unsafe,
+		BundledProxiFyre: unsafe, InstalledProxiFyre: unsafe, ComponentFilter: unsafe, SnapshotAt: &now, PeriodHours: 1,
+		history: diagHistoryCoverage{omittedStored: 5}}
+	data, err := buildDiagZIP(info, []diagEvent{e, p, l, m, bad, future})
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := diagnosticSchemaPatchMember(t, data, "events.json")
+	summary := diagnosticSchemaPatchMember(t, data, "summary.txt")
+	for _, word := range []string{"metadata-secret", "malformed-event-secret", "private.example", "/hidden", "C:/Users/Private", "https://", "vless://"} {
+		if bytes.Contains(events, []byte(word)) || bytes.Contains(summary, []byte(word)) {
+			t.Fatalf("untrusted data escaped: %s", word)
+		}
+	}
+	var out diagnosticSchemaPatchReport
+	if err := json.Unmarshal(events, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Schema != 1 || out.Info.XProxy != "не определена" || out.Info.ComponentFilter != "" ||
+		out.Tally.Groups != 4 || out.Tally.Occurrences != 21 || out.Outbound.Tally != (diagReportCount{3, 10}) ||
+		out.Outbound.Cancellations != (diagReportCount{1, 1}) || out.Events[2].Severity != "info" {
+		t.Fatalf("wrong report or misleading aggregate: %+v", out)
+	}
+	if !out.Coverage.HistoryMayBeIncomplete || out.Coverage.OmittedStoredRows != 5 || out.Coverage.OmittedReportRows != 2 || out.Coverage.BoundaryGroups != 1 {
+		t.Fatalf("wrong coverage: %+v", out.Coverage)
+	}
+	if out.Outbound.ByRoute[diagRouteSiteDirect].Occurrences != 7 || out.Outbound.ByRoute[diagRouteSiteProxy].Occurrences != 2 ||
+		out.Outbound.ByRoute[diagRouteUnknown].Occurrences != 1 || len(out.Outbound.ByVersionRoute) != 3 ||
+		out.Outbound.ByVersionRoute[0].Version != "0.7.27" || out.Outbound.ByVersionRoute[0].Reasons[0].Name != "timeout" ||
+		out.Outbound.ByVersionRoute[0].Phases[0].Name != "reading" || out.Outbound.ByVersionRoute[2].Version != "unknown" {
+		t.Fatalf("missing breakdown: %+v", out.Outbound)
+	}
+	for _, want := range []string{"не доля отказов", "Отмены (не ошибки): 1", "Групп, начавшихся до выбранного периода: 1", "По версии XProxy и маршруту:"} {
+		if !bytes.Contains(summary, []byte(want)) {
+			t.Fatalf("summary missing %q", want)
+		}
+	}
+}
+
+func TestDiagnosticExtendedRowsFitReaderAndBoundReport(t *testing.T) {
+	var saved []byte
+	d := diagLog{read: func() ([]byte, error) { return nil, os.ErrNotExist }, save: func(b []byte) error { saved = b; return nil }, scheduled: true}
+	now := time.Date(2026, 12, 21, 18, 20, 0, 987654321, time.FixedZone("local", 5*3600))
+	scope := diagScope{version: "999999.999999.999999-preview.999999", session: [8]byte{255, 255, 255, 255, 255, 255, 255, 255}}
+	for i := range diagMaxEvents + 1 {
+		scope.incident = [8]byte{byte(i), byte(i >> 8), 255, 255, 255, 255, 255, 255}
+		at := now.Add(time.Duration(i) * time.Millisecond)
+		if i%2 == 0 {
+			d.recordComponentUpdate(diagUpdateUnclassifiedFilter, diagUpdateVerifyPrevious, diagUpdatePackageUnproven, scope, at)
+		} else {
+			d.recordScopedPhase(diagXrayOutbound, diagUnexpectedEOF, diagUDP, diagRouteSiteDirect, diagPhaseTransfer, scope, at)
+		}
+	}
+	d.flush()
+	if len(saved) == 0 || len(saved) > diagDiskLimit {
+		t.Fatalf("reader cannot recover writer bytes: %d", len(saved))
+	}
+	restart := diagLog{read: func() ([]byte, error) { return saved, nil }}
+	rows, coverage := restart.snapshotWithCoverage(now.Add(time.Minute), time.Hour, "")
+	if len(rows) != diagMaxEvents || !coverage.retentionBound || coverage.readIncomplete || coverage.omittedStored != 0 {
+		t.Fatalf("wrong retention/readback: rows=%d, coverage=%+v", len(rows), coverage)
+	}
+	data, err := buildDiagZIP(diagReportInfo{Generated: now, history: coverage}, rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report diagnosticSchemaPatchReport
+	if err := json.Unmarshal(diagnosticSchemaPatchMember(t, data, "events.json"), &report); err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Events) != diagMaxEvents || !report.Coverage.HistoryMayBeIncomplete ||
+		report.Outbound.Tally.Groups != diagMaxEvents/2 || len(report.Outbound.ByVersionRoute) != 1 {
+		t.Fatalf("wrong aggregate: data=%d, tally=%+v, outbound=%+v", len(data), report.Tally, report.Outbound.Tally)
+	}
+}
+
+func TestDiagnosticFailedReadRemainsVisibleAfterSuccessfulSave(t *testing.T) {
+	now := time.Now()
+	saves := 0
+	d := diagLog{read: func() ([]byte, error) { return []byte("not an event array"), nil },
+		save: func([]byte) error { saves++; return nil }, scheduled: true}
+	d.record(diagXrayOutbound, diagTimeout, diagTCP, [8]byte{1}, now)
+	d.flush()
+	rows, coverage := d.snapshotWithCoverage(now, time.Hour, "")
+	if len(rows) != 1 || saves != 1 || !coverage.readIncomplete {
+		t.Fatalf("lost history warning after successful save: rows=%d, saves=%d, coverage=%+v", len(rows), saves, coverage)
+	}
+}
