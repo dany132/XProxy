@@ -3,11 +3,13 @@
 package main
 
 import (
-	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"crypto/ed25519"
 	"crypto/sha256"
 	_ "embed"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -26,25 +28,22 @@ var cleanupStageSource string
 var cleanupWrapperSource string
 
 const (
-	cleanupVersion  = "0.7.24"
-	cleanupRole     = "xproxy-legacy-cleanup"
-	cleanupExe      = "XProxyCleanup.exe"
-	cleanupBat      = "XProxy-Cleanup.bat"
-	cleanupStage    = "XProxy-Cleanup.stage.ps1"
-	cleanupAuth     = "xproxy-cleanup-authorization-windows-amd64.json"
-	cleanupReadme   = "README-cleanup.txt"
-	cleanupZipLimit = maxExeSize + (128 << 10)
+	cleanupVersion       = "0.7.25"
+	cleanupRole          = "xproxy-legacy-cleanup"
+	cleanupExe           = "XProxyCleanup.exe"
+	cleanupAuth          = "xproxy-cleanup-authorization-windows-amd64.json"
+	cleanupPayloadMagic  = "XProxyCleanupPayload/v1\n"
+	cleanupPayloadLimit  = 96 << 20
+	cleanupStageLimit    = 24 << 10 // <=64 Base64 lines of 512, in the first 48 KiB
+	cleanupLineWidth     = 512
+	cleanupBatLimit      = 140000000
+	cleanupStageBegin    = "::XPROXY-STAGE-V1-BEGIN"
+	cleanupStageEnd      = "::XPROXY-STAGE-V1-END"
+	cleanupPayloadBegin  = "::XPROXY-PAYLOAD-V1-BEGIN"
+	cleanupPayloadEnd    = "::XPROXY-PAYLOAD-V1-END"
+	cleanupSignatureLine = "::XPROXY-SIGNATURE-V1 "
+	cleanupCRLF          = "\r\n"
 )
-
-const cleanupInstructions = "XProxy 0.7.24: отдельная ручная очистка старой установки Windows x64\r\n\r\n" +
-	"Скачайте архив только из официального релиза dany132/XProxy и распакуйте целиком в обычную локальную папку.\r\n" +
-	"Запустите XProxy-Cleanup.bat. Подтверждение администратора требуется один раз, если BAT ещё не запущен с этими правами.\r\n" +
-	"Не запускайте PowerShell-файл отдельно. Мастер проверяет подписанный пакет и запускает копию только из защищённой папки.\r\n" +
-	"Обычный XProxy не скачивает и не запускает этот архив при обновлении.\r\n" +
-	"Внимание: BAT удаляет подтверждённые настройки и профили XProxy текущей учётной записи, включая серверы и сохранённые пароли. Сначала сделайте экспорт и штатно закройте XProxy.\r\n" +
-	"Удаляются подтверждённые файлы и службы XProxy, а также отдельно подтверждённые установки ProxiFyre и общего драйвера NDISRD. Это может прервать связь и работу других программ.\r\n" +
-	"Неподтверждённые компоненты, другие продукты и библиотеки Visual C++/.NET сохраняются. Очиститель сам не запускает перезагрузку.\r\n" +
-	"Отчёт cleanup-report.txt находится в показанной защищённой папке и доступен администраторам.\r\n"
 
 type cleanupRoleAuthorization struct {
 	Format  int    `json:"format"`
@@ -61,7 +60,7 @@ type cleanupMember struct {
 	data []byte
 }
 
-func cleanupZipName() string        { return "XProxy-Cleanup-" + cleanupVersion + "-x64.zip" }
+func cleanupBatName() string        { return "XProxy-Cleanup-" + cleanupVersion + "-x64.bat" }
 func cleanupSHA(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
 
 func cleanupSig(private ed25519.PrivateKey, message []byte) []byte {
@@ -71,26 +70,23 @@ func verifyCleanupSig(pub ed25519.PublicKey, raw, message []byte) bool {
 	sig, err := hex.DecodeString(strings.TrimSpace(string(raw)))
 	return err == nil && len(pub) == ed25519.PublicKeySize && ed25519.Verify(pub, message, sig)
 }
-func cleanupZipSignaturePayload(data []byte) []byte {
-	return []byte(fmt.Sprintf("XProxy manual cleanup ZIP v1\n%s\n%s\n%d\n%s\n", publisherRepo, cleanupVersion, len(data), cleanupSHA(data)))
-}
-func cleanupChecksum(data []byte) []byte {
-	return []byte(cleanupSHA(data) + "  " + cleanupZipName() + "\n")
+func cleanupBatSignaturePayload(prefix []byte) []byte {
+	return []byte(fmt.Sprintf("XProxy manual cleanup BAT v1\n%s\n%s\n%s\n%d\n%s\n", publisherRepo, cleanupVersion, cleanupBatName(), len(prefix), cleanupSHA(prefix)))
 }
 
-// The normal updater manifest is not extended. Derive the cleanup role and
-// every extra asset from the exact seven already verified ordinary artifacts.
+// The ordinary updater manifest and seven signed release artifacts are not
+// modified or extended. The optional BAT binds their exact portable bytes.
 func cleanupRequirements(plan releasePlan) (cleanupRoleAuthorization, []cleanupMember, error) {
 	var zero cleanupRoleAuthorization
 	if plan.tag != "v"+cleanupVersion || plan.preview || len(plan.files) != 7 {
-		return zero, nil, errors.New("manual cleanup requires the exact ordinary stable XProxy 0.7.24 release")
+		return zero, nil, errors.New("manual cleanup requires the exact ordinary stable XProxy " + cleanupVersion + " release")
 	}
 	files := make(map[string][]byte, 7)
 	for _, f := range plan.files {
 		files[f.name] = f.data
 	}
 	exe := files[assetName(cleanupVersion)]
-	if len(exe) == 0 || len(exe) > maxExeSize ||
+	if len(exe) == 0 || len(exe) > cleanupPayloadLimit ||
 		!bytes.Contains(exe, []byte("--xproxy-legacy-cleanup")) || !bytes.Contains(exe, []byte(cleanupAuth)) {
 		return zero, nil, errors.New("the signed XProxy release does not provide the authorized cleanup entry point")
 	}
@@ -105,76 +101,220 @@ func cleanupRequirements(plan releasePlan) (cleanupRoleAuthorization, []cleanupM
 	return role, inputs, nil
 }
 
-func cleanupMembers(inputs []cleanupMember, roleRaw, roleSig []byte) ([]cleanupMember, error) {
-	if len(inputs) != 3 || inputs[0].name != assetName(cleanupVersion) || inputs[1].name != manifestName || inputs[2].name != signatureName {
-		return nil, errors.New("incorrect ordinary release input set")
+func cleanupFiles(inputs []cleanupMember, raw, proof []byte) []cleanupMember {
+	return append(append([]cleanupMember(nil), inputs...), cleanupMember{cleanupAuth, raw}, cleanupMember{cleanupAuth + ".sig", proof})
+}
+
+func cleanupPackPayload(files []cleanupMember) ([]byte, error) {
+	if len(files) != 5 {
+		return nil, errors.New("cleanup requires exactly five fixed files")
 	}
-	files := append(append([]cleanupMember(nil), inputs...), cleanupMember{cleanupAuth, roleRaw}, cleanupMember{cleanupAuth + ".sig", roleSig})
+	var b bytes.Buffer
+	w := gzip.NewWriter(&b)
+	if _, err := io.WriteString(w, cleanupPayloadMagic); err != nil {
+		return nil, err
+	}
+	var total int64
+	for _, f := range files {
+		total += int64(len(f.data))
+		if len(f.data) == 0 || total > cleanupPayloadLimit {
+			return nil, errors.New("cleanup payload exceeds the fixed file budget")
+		}
+		if err := binary.Write(w, binary.LittleEndian, uint32(len(f.data))); err != nil {
+			return nil, err
+		}
+		if _, err := w.Write(f.data); err != nil {
+			return nil, err
+		}
+	}
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+	if b.Len() > cleanupPayloadLimit {
+		return nil, errors.New("compressed cleanup payload exceeds the fixed budget")
+	}
+	return b.Bytes(), nil
+}
+
+func cleanupReadPayload(compressed []byte, inputs []cleanupMember) ([]cleanupMember, error) {
+	if len(inputs) != 3 || len(compressed) == 0 || len(compressed) > cleanupPayloadLimit {
+		return nil, errors.New("invalid cleanup payload length or release inputs")
+	}
+	reader := bytes.NewReader(compressed) // io.ByteReader, needed for exact one-member EOF
+	g, err := gzip.NewReader(reader)
+	if err != nil {
+		return nil, err
+	}
+	defer g.Close()
+	g.Multistream(false)
+	magic := make([]byte, len(cleanupPayloadMagic))
+	if _, err := io.ReadFull(g, magic); err != nil || string(magic) != cleanupPayloadMagic {
+		return nil, errors.New("invalid cleanup payload magic")
+	}
+	expected := []string{inputs[0].name, manifestName, signatureName, cleanupAuth, cleanupAuth + ".sig"}
+	limits := []int{len(inputs[0].data), len(inputs[1].data), len(inputs[2].data), 1024, 256}
+	files := make([]cleanupMember, 0, 5)
+	for i, name := range expected {
+		var n uint32
+		if err := binary.Read(g, binary.LittleEndian, &n); err != nil || n < 1 || uint64(n) > uint64(limits[i]) {
+			return nil, errors.New("invalid cleanup payload member length")
+		}
+		buf := make([]byte, int(n))
+		if _, err := io.ReadFull(g, buf); err != nil {
+			return nil, err
+		}
+		if i < 3 && !bytes.Equal(buf, inputs[i].data) {
+			return nil, errors.New("embedded portable, manifest, or proof differs from regular release")
+		}
+		files = append(files, cleanupMember{name, buf})
+	}
+	var extra [1]byte
+	if n, err := io.ReadFull(g, extra[:]); n != 0 || !errors.Is(err, io.EOF) || reader.Len() != 0 {
+		return nil, errors.New("cleanup payload has extra decompressed or gzip data")
+	}
+	return files, nil
+}
+
+func cleanupRenderStage(files []cleanupMember, compressed []byte) ([]byte, error) {
+	if len(files) != 5 {
+		return nil, errors.New("incorrect input identities for cleanup stage")
+	}
 	var list strings.Builder
 	for i, f := range files {
 		target := f.name
 		if i == 0 {
 			target = cleanupExe
 		}
-		// All source/target names here are exact constants, never user values.
-		fmt.Fprintf(&list, "        @{ Source='%s'; Target='%s'; Length=%d; Hash='%s' }\n", f.name, target, len(f.data), cleanupSHA(f.data))
+		// Target names are fixed constants or derived from the exact versioned
+		// portable manifest, never command-line values or file-system paths.
+		fmt.Fprintf(&list, "        @{ Target='%s'; Length=%d; Hash='%s' }\n", target, len(f.data), cleanupSHA(f.data))
 	}
-	const filesMarker = "@@XPROXY_FILES@@"
-	const hashMarker = "@@XPROXY_STAGE_SHA256@@"
-	if strings.Count(cleanupStageSource, filesMarker) != 1 || strings.Count(cleanupWrapperSource, hashMarker) != 1 {
-		return nil, errors.New("invalid cleanup wrapper source template")
+	markers := []struct{ token, value string }{
+		{"@@XPROXY_FILES@@", strings.TrimSuffix(list.String(), "\n")},
+		{"@@XPROXY_PAYLOAD_SIZE@@", fmt.Sprint(len(compressed))},
+		{"@@XPROXY_PAYLOAD_SHA256@@", cleanupSHA(compressed)},
 	}
-	stage := []byte(strings.Replace(cleanupStageSource, filesMarker, strings.TrimSuffix(list.String(), "\n"), 1))
-	// CMD stays within its argument length limit; only the trusted stage bytes
-	// are compressed into the one-time elevated PowerShell invocation.
-	bat := strings.Replace(cleanupWrapperSource, hashMarker, cleanupSHA(stage), 1)
-	bat = strings.ReplaceAll(strings.ReplaceAll(bat, "\r\n", "\n"), "\n", "\r\n")
-	for _, line := range strings.Split(bat, "\r\n") {
-		if len(line) > 7000 {
-			return nil, errors.New("cleanup wrapper exceeds CMD line budget")
+	stage := strings.ReplaceAll(cleanupStageSource, "\r\n", "\n")
+	for _, m := range markers {
+		if strings.Count(stage, m.token) != 1 {
+			return nil, errors.New("invalid cleanup stage source template")
 		}
+		stage = strings.Replace(stage, m.token, m.value, 1)
 	}
-	return append(files, cleanupMember{cleanupBat, []byte(bat)}, cleanupMember{cleanupStage, stage}, cleanupMember{cleanupReadme, []byte(cleanupInstructions)}), nil
+	if len(stage) == 0 || len(stage) > cleanupStageLimit {
+		return nil, errors.New("cleanup stage exceeds bounded bootstrap frame")
+	}
+	return []byte(stage), nil
 }
 
-func buildCleanupBundle(plan releasePlan, key ed25519.PrivateKey) (archive, proof, digest []byte, err error) {
+func cleanupWriteFrame(b *bytes.Buffer, begin, end string, data []byte) {
+	b.WriteString(begin + cleanupCRLF)
+	s := base64.StdEncoding.EncodeToString(data)
+	for len(s) > 0 {
+		n := min(cleanupLineWidth, len(s))
+		b.WriteString("rem " + s[:n] + cleanupCRLF)
+		s = s[n:]
+	}
+	b.WriteString(end + cleanupCRLF)
+}
+
+func cleanupRenderPrefix(files []cleanupMember, compressed []byte) ([]byte, error) {
+	stage, err := cleanupRenderStage(files, compressed)
+	if err != nil {
+		return nil, err
+	}
+	const marker = "@@XPROXY_STAGE_SHA256@@"
+	if strings.Count(cleanupWrapperSource, marker) != 1 {
+		return nil, errors.New("invalid cleanup power shell bootstrap source")
+	}
+	wrapper := strings.Replace(cleanupWrapperSource, marker, cleanupSHA(stage), 1)
+	wrapper = strings.ReplaceAll(strings.ReplaceAll(wrapper, "\r\n", "\n"), "\n", cleanupCRLF)
+	if !strings.HasSuffix(wrapper, "exit /b %errorlevel%"+cleanupCRLF) {
+		return nil, errors.New("cleanup bootstrap must exit unconditionally before its data frames")
+	}
+	for _, line := range strings.Split(wrapper, cleanupCRLF) {
+		if len(line) > 7000 {
+			return nil, errors.New("cleanup bootstrap exceeds CMD line budget")
+		}
+	}
+	var b bytes.Buffer
+	b.WriteString(wrapper)
+	cleanupWriteFrame(&b, cleanupStageBegin, cleanupStageEnd, stage)
+	if b.Len() > 49152 {
+		return nil, errors.New("cleanup stage frame is outside bounded bootstrap read")
+	}
+	cleanupWriteFrame(&b, cleanupPayloadBegin, cleanupPayloadEnd, compressed)
+	if b.Len() > cleanupBatLimit-(len(cleanupSignatureLine)+ed25519.SignatureSize*2+len(cleanupCRLF)) {
+		return nil, errors.New("cleanup BAT exceeds maximum size")
+	}
+	return b.Bytes(), nil
+}
+
+func cleanupDecodeFrame(prefix []byte, begin, end string, maxSize int) ([]byte, error) {
+	head := []byte(cleanupCRLF + begin + cleanupCRLF)
+	tail := []byte(cleanupCRLF + end + cleanupCRLF)
+	i := bytes.Index(prefix, head)
+	if i < 0 || bytes.Count(prefix, head) != 1 || bytes.Count(prefix, tail) != 1 {
+		return nil, errors.New("missing or duplicate cleanup data frame")
+	}
+	rest := prefix[i+len(head):]
+	j := bytes.Index(rest, tail)
+	if j <= 0 {
+		return nil, errors.New("invalid cleanup frame order")
+	}
+	lines := bytes.Split(rest[:j], []byte(cleanupCRLF))
+	limit := base64.StdEncoding.EncodedLen(maxSize)
+	var value bytes.Buffer
+	for i, line := range lines {
+		if !bytes.HasPrefix(line, []byte("rem ")) || len(line) <= 4 || len(line) > 4+cleanupLineWidth ||
+			(i+1 < len(lines) && (len(line) != 4+cleanupLineWidth || bytes.ContainsRune(line, '='))) ||
+			value.Len()+len(line)-4 > limit {
+			return nil, errors.New("invalid canonical BAT data line")
+		}
+		value.Write(line[4:])
+	}
+	out, err := base64.StdEncoding.Strict().DecodeString(value.String())
+	if err != nil || len(out) == 0 || len(out) > maxSize || base64.StdEncoding.EncodeToString(out) != value.String() {
+		return nil, errors.New("invalid cleanup frame Base64")
+	}
+	return out, nil
+}
+
+func buildCleanupBAT(plan releasePlan, key ed25519.PrivateKey) ([]byte, error) {
 	role, inputs, err := cleanupRequirements(plan)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
 	raw, err := json.Marshal(role)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
-	members, err := cleanupMembers(inputs, raw, cleanupSig(key, raw))
+	files := cleanupFiles(inputs, raw, cleanupSig(key, raw))
+	compressed, err := cleanupPackPayload(files)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
-	var b bytes.Buffer
-	w := zip.NewWriter(&b)
-	for _, f := range members {
-		p, err := w.Create(f.name)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		if _, err := p.Write(f.data); err != nil {
-			return nil, nil, nil, err
-		}
+	prefix, err := cleanupRenderPrefix(files, compressed)
+	if err != nil {
+		return nil, err
 	}
-	if err := w.Close(); err != nil {
-		return nil, nil, nil, err
-	}
-	archive = b.Bytes()
-	if len(archive) > cleanupZipLimit {
-		return nil, nil, nil, errors.New("cleanup ZIP is too large")
-	}
-	return archive, cleanupSig(key, cleanupZipSignaturePayload(archive)), cleanupChecksum(archive), nil
+	return append(prefix, []byte(cleanupSignatureLine+hex.EncodeToString(ed25519.Sign(key, cleanupBatSignaturePayload(prefix)))+cleanupCRLF)...), nil
 }
 
-func verifyCleanupBundle(plan releasePlan, archive, sig, digest []byte, pub ed25519.PublicKey) error {
-	if len(archive) > cleanupZipLimit || !verifyCleanupSig(pub, sig, cleanupZipSignaturePayload(archive)) ||
-		!bytes.Equal(digest, cleanupChecksum(archive)) {
-		return errors.New("cleanup ZIP checksum or detached signature is invalid")
+func verifyCleanupBAT(plan releasePlan, bat []byte, pub ed25519.PublicKey) error {
+	trailerLen := len(cleanupSignatureLine) + ed25519.SignatureSize*2 + len(cleanupCRLF)
+	if len(bat) <= trailerLen || len(bat) > cleanupBatLimit {
+		return errors.New("invalid manual cleanup BAT length")
+	}
+	prefix, trailer := bat[:len(bat)-trailerLen], bat[len(bat)-trailerLen:]
+	if !bytes.HasPrefix(trailer, []byte(cleanupSignatureLine)) || !bytes.HasSuffix(trailer, []byte(cleanupCRLF)) {
+		return errors.New("the cleanup BAT has no canonical final signature line")
+	}
+	rawProof := trailer[len(cleanupSignatureLine) : len(trailer)-len(cleanupCRLF)]
+	sig, err := hex.DecodeString(string(rawProof))
+	if err != nil || hex.EncodeToString(sig) != string(rawProof) ||
+		!verifyCleanupSig(pub, rawProof, cleanupBatSignaturePayload(prefix)) {
+		return errors.New("manual cleanup BAT signature does not verify")
 	}
 	role, inputs, err := cleanupRequirements(plan)
 	if err != nil {
@@ -184,71 +324,40 @@ func verifyCleanupBundle(plan releasePlan, archive, sig, digest []byte, pub ed25
 	if err != nil {
 		return err
 	}
-	z, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
-	if err != nil || len(z.File) != 8 {
-		return errors.New("unexpected cleanup ZIP layout")
-	}
-	limit := map[string]uint64{
-		inputs[0].name: uint64(len(inputs[0].data)), manifestName: 8192, signatureName: 256,
-		cleanupAuth: 1024, cleanupAuth + ".sig": 256, cleanupBat: 8192, cleanupStage: 32768, cleanupReadme: 8192,
-	}
-	got := make(map[string][]byte, 8)
-	for _, entry := range z.File {
-		max, ok := limit[entry.Name]
-		if !ok || entry.UncompressedSize64 > max || !entry.Mode().IsRegular() {
-			return errors.New("unexpected cleanup entry name, size, or type")
-		}
-		if _, dup := got[entry.Name]; dup {
-			return errors.New("duplicate cleanup ZIP entry")
-		}
-		r, err := entry.Open()
-		if err != nil {
-			return err
-		}
-		data, e := io.ReadAll(io.LimitReader(r, int64(max)+1))
-		e = errors.Join(e, r.Close())
-		if e != nil {
-			return e
-		}
-		if uint64(len(data)) != entry.UncompressedSize64 {
-			return errors.New("unexpected expanded cleanup file size")
-		}
-		got[entry.Name] = data
-	}
-	if !bytes.Equal(got[cleanupAuth], roleRaw) || !verifyCleanupSig(pub, got[cleanupAuth+".sig"], roleRaw) {
-		return errors.New("cleanup role signature or signed portable binding is invalid")
-	}
-	wanted, err := cleanupMembers(inputs, roleRaw, got[cleanupAuth+".sig"])
+	compressed, err := cleanupDecodeFrame(prefix, cleanupPayloadBegin, cleanupPayloadEnd, cleanupPayloadLimit)
 	if err != nil {
 		return err
 	}
-	for _, f := range wanted {
-		if !bytes.Equal(got[f.name], f.data) {
-			return fmt.Errorf("cleanup entry differs from its verified release input: %s", f.name)
-		}
+	files, err := cleanupReadPayload(compressed, inputs)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(files[3].data, roleRaw) || !verifyCleanupSig(pub, files[4].data, roleRaw) {
+		return errors.New("cleanup role signature or signed portable binding is invalid")
+	}
+	// Independent construction from trusted source and verified fixed records:
+	// reject any altered runnable text, reordered/duplicate frames, tail
+	// bytes, marker lookalike or noncanonical line endings even if signed.
+	wanted, err := cleanupRenderPrefix(files, compressed)
+	if err != nil || !bytes.Equal(wanted, prefix) {
+		return errors.New("signed cleanup BAT is not the canonical runnable wrapper and data frames")
 	}
 	return nil
 }
 
-func cleanupExtraReleaseFiles(plan releasePlan, zipPath string, pub ed25519.PublicKey) ([]releaseFile, error) {
-	d, name := filepath.Dir(zipPath), filepath.Base(zipPath)
-	if name != cleanupZipName() {
-		return nil, errors.New("unexpected manual cleanup archive name")
+func cleanupExtraReleaseFiles(plan releasePlan, batPath string, pub ed25519.PublicKey) ([]releaseFile, error) {
+	d, name := filepath.Dir(batPath), filepath.Base(batPath)
+	if name != cleanupBatName() {
+		return nil, errors.New("unexpected manual cleanup BAT name")
 	}
-	archive, e1 := releaseReadFile(d, name, cleanupZipLimit)
-	signature, e2 := releaseReadFile(d, name+".sig", 256)
-	digest, e3 := releaseReadFile(d, name+".sha256", 256)
-	if err := errors.Join(e1, e2, e3); err != nil {
+	bat, err := releaseReadFile(d, name, cleanupBatLimit)
+	if err != nil {
 		return nil, err
 	}
-	if err := verifyCleanupBundle(plan, archive, signature, digest, pub); err != nil {
+	if err := verifyCleanupBAT(plan, bat, pub); err != nil {
 		return nil, err
 	}
-	out := make([]releaseFile, 0, 3)
-	for _, a := range []cleanupMember{{name, archive}, {name + ".sig", signature}, {name + ".sha256", digest}} {
-		out = append(out, releaseFile{a.name, a.data, "sha256:" + cleanupSHA(a.data)})
-	}
-	return out, nil
+	return []releaseFile{{name, bat, "sha256:" + cleanupSHA(bat)}}, nil
 }
 
 func runCleanupPackage(args []string, out io.Writer) error {
@@ -289,22 +398,20 @@ func runCleanupPackage(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	archive, proof, digest, err := buildCleanupBundle(plan, priv)
+	bat, err := buildCleanupBAT(plan, priv)
 	if err != nil {
 		return err
 	}
-	if err := verifyCleanupBundle(plan, archive, proof, digest, pub); err != nil {
+	if err := verifyCleanupBAT(plan, bat, pub); err != nil {
 		return err
 	}
 	if err := os.Mkdir(output, 0700); err != nil {
 		return err
 	}
-	base := cleanupZipName()
-	for _, a := range []cleanupMember{{base, archive}, {base + ".sig", proof}, {base + ".sha256", digest}} {
-		if err := writeNew(filepath.Join(output, a.name), a.data); err != nil {
-			return err
-		}
+	path := filepath.Join(output, cleanupBatName())
+	if err := writeNew(path, bat); err != nil {
+		return err
 	}
-	fmt.Fprintf(out, "Verified manual cleanup archive: %s\nSHA-256: %s\n", filepath.Join(output, base), cleanupSHA(archive))
+	fmt.Fprintf(out, "Verified standalone manual cleanup BAT: %s\nSHA-256: %s\n", path, cleanupSHA(bat))
 	return nil
 }

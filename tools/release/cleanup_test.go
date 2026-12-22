@@ -1,14 +1,13 @@
 package main
 
 import (
-	"archive/zip"
 	"bytes"
 	"compress/gzip"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
-	"errors"
-	"io"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,169 +39,229 @@ func cleanupFixture(t *testing.T) (releasePlan, ed25519.PublicKey, ed25519.Priva
 	return p, pub, key
 }
 
-func cleanupFixtureZip(t *testing.T, data []byte) []cleanupMember {
+func cleanupFixturePrefix(t *testing.T, bat []byte) []byte {
 	t.Helper()
-	z, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		t.Fatal(err)
+	i := bytes.LastIndex(bat, []byte(cleanupSignatureLine))
+	if i < 0 {
+		t.Fatal("missing BAT signature marker")
 	}
-	var files []cleanupMember
-	for _, f := range z.File {
-		r, err := f.Open()
-		if err != nil {
-			t.Fatal(err)
-		}
-		b, e := io.ReadAll(r)
-		if e = errors.Join(e, r.Close()); e != nil {
-			t.Fatal(e)
-		}
-		files = append(files, cleanupMember{f.Name, b})
-	}
-	return files
+	return bytes.Clone(bat[:i])
 }
 
-func cleanupZipFixture(t *testing.T, m []cleanupMember) []byte {
-	t.Helper()
-	var b bytes.Buffer
-	w := zip.NewWriter(&b)
-	for _, f := range m {
-		p, err := w.Create(f.name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := p.Write(f.data); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return b.Bytes()
+func cleanupTestSignPrefix(key ed25519.PrivateKey, prefix []byte) []byte {
+	return append(bytes.Clone(prefix), []byte(cleanupSignatureLine+hex.EncodeToString(ed25519.Sign(key, cleanupBatSignaturePayload(prefix)))+cleanupCRLF)...)
 }
 
-func TestCleanupPackagePreservesUpdaterAndPinsAllInputs(t *testing.T) {
+func TestCleanupBATPreservesUpdaterAndPinsAllInputs(t *testing.T) {
 	plan, pub, key := cleanupFixture(t)
-	archive, proof, sum, err := buildCleanupBundle(plan, key)
+	bat, err := buildCleanupBAT(plan, key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e := verifyCleanupBundle(plan, archive, proof, sum, pub); e != nil {
+	if e := verifyCleanupBAT(plan, bat, pub); e != nil {
 		t.Fatal(e)
 	}
 	if len(plan.files) != 7 {
 		t.Fatal("cleanup package changed the ordinary seven artifacts")
 	}
-	items := cleanupFixtureZip(t, archive)
-	m := map[string][]byte{}
-	for _, f := range items {
-		m[f.name] = f.data
+	x, err := buildCleanupBAT(plan, key)
+	if err != nil || !bytes.Equal(bat, x) {
+		t.Fatalf("BAT package is not deterministic: %v", err)
 	}
-	if len(m) != 8 || !bytes.Equal(m[assetName(cleanupVersion)], plan.files[0].data) ||
-		!bytes.Equal(m[manifestName], plan.files[1].data) || !bytes.Equal(m[signatureName], plan.files[2].data) {
-		t.Fatal("ZIP does not contain exact standard portable files")
+	prefix := cleanupFixturePrefix(t, bat)
+	payload, err := cleanupDecodeFrame(prefix, cleanupPayloadBegin, cleanupPayloadEnd, cleanupPayloadLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage, err := cleanupDecodeFrame(prefix, cleanupStageBegin, cleanupStageEnd, cleanupStageLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, inputs, err := cleanupRequirements(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := cleanupReadPayload(payload, inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 5 || !bytes.Equal(files[0].data, plan.files[0].data) ||
+		!bytes.Equal(files[1].data, plan.files[1].data) || !bytes.Equal(files[2].data, plan.files[2].data) {
+		t.Fatal("BAT does not contain exact standard portable files")
 	}
 	var role cleanupRoleAuthorization
-	if e := json.Unmarshal(m[cleanupAuth], &role); e != nil || role.Format != 1 || role.Repo != publisherRepo ||
+	if e := json.Unmarshal(files[3].data, &role); e != nil || role.Format != 1 || role.Repo != publisherRepo ||
 		role.Version != cleanupVersion || role.Role != cleanupRole || role.Exe != cleanupExe ||
-		role.SHA256 != cleanupSHA(m[assetName(cleanupVersion)]) || !verifyCleanupSig(pub, m[cleanupAuth+".sig"], m[cleanupAuth]) {
-		t.Fatal("cleanup role not bound to exact standard portable bytes")
+		role.SHA256 != cleanupSHA(files[0].data) || !verifyCleanupSig(pub, files[4].data, files[3].data) {
+		t.Fatal("cleanup signed role not bound to exact standard portable bytes")
 	}
-	stage, bat := string(m[cleanupStage]), string(m[cleanupBat])
-	for _, f := range []string{assetName(cleanupVersion), manifestName, signatureName, cleanupAuth, cleanupAuth + ".sig"} {
-		if !strings.Contains(stage, cleanupSHA(m[f])) {
-			t.Fatalf("stage does not pin %s", f)
+	for _, f := range files {
+		if !bytes.Contains(stage, []byte(cleanupSHA(f.data))) {
+			t.Fatalf("stage does not pin %s", f.name)
 		}
 	}
-	if strings.Contains(stage, "@@XPROXY_") || strings.Contains(bat, "@@XPROXY_") ||
-		!strings.Contains(bat, cleanupSHA(m[cleanupStage])) || !strings.Contains(bat, "-EncodedCommand") ||
-		strings.Contains(bat, " -File ") || strings.Contains(stage, "https://") || strings.Contains(bat, "https://") {
-		t.Fatal("wrapper must authenticate the stage and use no mutable elevated -File or download")
+	s := string(stage)
+	start := bytes.Index(prefix, []byte(cleanupCRLF+cleanupStageBegin+cleanupCRLF))
+	if start < 0 {
+		t.Fatal("missing standalone stage frame boundary")
 	}
-	if !strings.Contains(stage, "[IO.FileMode]::CreateNew") || !strings.Contains(stage, "'--xproxy-legacy-cleanup'") ||
-		!strings.Contains(stage, "GetFileInformationByHandle") || !strings.Contains(stage, "UseShellExecute = $false") || strings.Contains(stage, "Start-Process") {
+	w := string(prefix[:start+len(cleanupCRLF)])
+	if strings.Contains(s, "@@XPROXY_") || strings.Contains(w, "@@XPROXY_") ||
+		!strings.Contains(w, cleanupSHA(stage)) || !strings.Contains(s, cleanupSHA(payload)) ||
+		!strings.Contains(w, "-EncodedCommand") || !strings.Contains(w, "setlocal DisableDelayedExpansion") ||
+		!strings.Contains(w, "set \"XPROXY_CLEANUP_BATCH=%~f0\"") ||
+		!strings.HasSuffix(w, "exit /b %errorlevel%"+cleanupCRLF) ||
+		strings.Contains(w, " -File ") || strings.Contains(s, "https://") || strings.Contains(w, "https://") {
+		t.Fatal("loader must pin the stage, exit before its data and never use a mutable elevated -File or download")
+	}
+	if !strings.Contains(s, "[IO.FileMode]::CreateNew") || !strings.Contains(s, "'--xproxy-legacy-cleanup'") ||
+		!strings.Contains(s, "GetFileInformationByHandle") || !strings.Contains(s, "UseShellExecute = $false") ||
+		strings.Contains(s, "Start-Process") {
 		t.Fatal("missing protected file/handoff gates")
 	}
-	// Bound the UTF-16LE/Base64/gzip handoff independently against Win32's
-	// command-line size, including a reasonably long extracted source path.
+	// Bound actual generated UTF-16LE/Base64/gzip custom handoff well below
+	// Win32 command-line limits, including a long copied BAT path.
 	var compressed bytes.Buffer
 	g := gzip.NewWriter(&compressed)
-	if _, err := g.Write(m[cleanupStage]); err != nil {
+	if _, err := g.Write(stage); err != nil {
 		t.Fatal(err)
 	}
 	if err := g.Close(); err != nil {
 		t.Fatal(err)
 	}
-	const loaderAndLongSourceSize = 4200 // decoded PowerShell ASCII characters
-	compressedBase64 := ((compressed.Len() + 2) / 3) * 4
-	required := ((2*(compressedBase64+loaderAndLongSourceSize) + 2) / 3) * 4
-	if required > 28000 {
-		t.Fatalf("could exceed elevated handoff command-line budget: %d", required)
+	// Evaluate the exact fixed PowerShell string-concatenation template.
+	// Both dynamic values are plain ASCII Base64, so its UTF-16LE size is
+	// exactly twice the resulting string length.
+	const maxSourceCodeUnits = 520
+	const maxSystemExeCodeUnits = 520
+	const flags = "-NoLogo -NoProfile -NonInteractive -EncodedCommand "
+	_, right, ok := strings.Cut(w, "$cmd=")
+	expr, _, end := strings.Cut(right, ";$enc=")
+	if !ok || !end || len(expr) < 2 || expr[0] != 0x27 || expr[len(expr)-1] != 0x27 ||
+		strings.Count(expr, "'+$a+'") != 1 || strings.Count(expr, "'+$d+'") != 1 ||
+		!strings.Contains(w, "$xcBatchPath.Length -gt 520") || !strings.Contains(w, "$ps.Length -gt 520") ||
+		!strings.Contains(w, flags) || !strings.Contains(w, "$enc.Length -gt 28000") {
+		t.Fatal("cannot prove size for the actual UAC loader and both path limits")
+	}
+	expr = strings.Replace(expr, "'+$a+'", strings.Repeat("A", base64Length(2*maxSourceCodeUnits)), 1)
+	expr = strings.Replace(expr, "'+$d+'", strings.Repeat("A", base64Length(compressed.Len())), 1)
+	exactLoader := strings.ReplaceAll(expr[1:len(expr)-1], "''", "'")
+	required := base64Length(2 * len(exactLoader))
+	fullCommand := required + len(flags) + maxSystemExeCodeUnits + 4 // quotes, separator, final NUL
+	t.Logf("bounded UAC command: encoded loader=%d, full argv<=%d UTF-16 units, maximum 32767", required, fullCommand)
+	if required > 28000 || fullCommand >= 32767 {
+		t.Fatalf("could exceed elevated handoff command-line budget: encoded=%d full=%d", required, fullCommand)
 	}
 }
 
-func TestCleanupZipAndRoleRejectChangedFixtures(t *testing.T) {
+func base64Length(n int) int { return ((n + 2) / 3) * 4 }
+
+func TestCleanupBATRejectsChangedAndAmbiguousFixtures(t *testing.T) {
 	plan, pub, key := cleanupFixture(t)
-	archive, proof, sum, err := buildCleanupBundle(plan, key)
+	bat, err := buildCleanupBAT(plan, key)
 	if err != nil {
 		t.Fatal(err)
 	}
+	prefix := cleanupFixturePrefix(t, bat)
+	t.Run("changed embedded payload", func(t *testing.T) {
+		copy := bytes.Clone(bat)
+		n := bytes.Index(copy, []byte(cleanupPayloadBegin+cleanupCRLF+"rem ")) + len(cleanupPayloadBegin+cleanupCRLF+"rem ")
+		if n <= len(cleanupPayloadBegin) {
+			t.Fatal("missing fixture payload data")
+		}
+		if copy[n] == 'A' {
+			copy[n] = 'B'
+		} else {
+			copy[n] = 'A'
+		}
+		if verifyCleanupBAT(plan, copy, pub) == nil {
+			t.Fatal("altered BAT signature accepted")
+		}
+		if verifyCleanupBAT(plan, cleanupTestSignPrefix(key, cleanupFixturePrefix(t, copy)), pub) == nil {
+			t.Fatal("altered signed payload accepted")
+		}
+	})
 	for _, c := range []struct {
 		name string
-		edit func([]cleanupMember) []cleanupMember
+		edit func([]byte) []byte
 	}{
-		{"duplicates", func(x []cleanupMember) []cleanupMember { x[1] = x[0]; return x }},
-		{"traversal name", func(x []cleanupMember) []cleanupMember { x[6].name = "../" + x[6].name; return x }},
-		{"repack changed script", func(x []cleanupMember) []cleanupMember {
-			for i := range x {
-				if x[i].name == cleanupStage {
-					x[i].data = append(x[i].data, []byte("\n# fixture only\n")...)
-				}
-			}
-			return x
+		{"extra command text", func(p []byte) []byte { return append(p, []byte("rem purely inert test text\r\n")...) }},
+		{"duplicate frame start", func(p []byte) []byte {
+			return bytes.ReplaceAll(p, []byte(cleanupPayloadBegin+cleanupCRLF), []byte(cleanupPayloadBegin+cleanupCRLF+cleanupPayloadBegin+cleanupCRLF))
 		}},
-		{"wrong role", func(x []cleanupMember) []cleanupMember {
-			for i := range x {
-				if x[i].name == cleanupAuth {
-					x[i].data = bytes.ReplaceAll(x[i].data, []byte(cleanupRole), []byte("unrelated-role"))
-				}
-			}
-			return x
+		{"changed bootstrap", func(p []byte) []byte {
+			return bytes.Replace(p, []byte("@echo off\r\n"), []byte("@echo off\r\nrem changed template for test\r\n"), 1)
 		}},
+		{"LF normalization", func(p []byte) []byte { return bytes.ReplaceAll(p, []byte(cleanupCRLF), []byte("\n")) }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			test := cleanupZipFixture(t, c.edit(cleanupFixtureZip(t, archive)))
-			if verifyCleanupBundle(plan, test, cleanupSig(key, cleanupZipSignaturePayload(test)), cleanupChecksum(test), pub) == nil {
-				t.Fatal("wrong authenticated fixture was accepted")
+			if verifyCleanupBAT(plan, cleanupTestSignPrefix(key, c.edit(bytes.Clone(prefix))), pub) == nil {
+				t.Fatal("signed but noncanonical BAT accepted")
 			}
 		})
 	}
-	if verifyCleanupBundle(plan, archive, proof, append(sum, 'x'), pub) == nil {
-		t.Fatal("changed checksum was accepted")
+	if verifyCleanupBAT(plan, append(bytes.Clone(bat), '\n'), pub) == nil {
+		t.Fatal("extra signature tail accepted")
 	}
 	other, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if verifyCleanupBundle(plan, archive, proof, sum, other) == nil {
+	if verifyCleanupBAT(plan, bat, other) == nil {
 		t.Fatal("wrong public key was accepted")
 	}
 }
 
-func TestCleanupPackageExtraReleaseAssetListAndNoteBinding(t *testing.T) {
+func TestCleanupPayloadRejectsRoleSwapAndTrailingGzip(t *testing.T) {
 	plan, pub, key := cleanupFixture(t)
-	archive, proof, sum, err := buildCleanupBundle(plan, key)
+	bat, err := buildCleanupBAT(plan, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compressed, err := cleanupDecodeFrame(cleanupFixturePrefix(t, bat), cleanupPayloadBegin, cleanupPayloadEnd, cleanupPayloadLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, inputs, err := cleanupRequirements(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := cleanupReadPayload(compressed, inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, e := cleanupReadPayload(append(bytes.Clone(compressed), 0), inputs); e == nil {
+		t.Fatal("trailing gzip data accepted")
+	}
+	files[3].data = bytes.Replace(files[3].data, []byte(cleanupRole), []byte("unrelated-role"), 1)
+	files[4].data = cleanupSig(key, files[3].data)
+	z, err := cleanupPackPayload(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix, err := cleanupRenderPrefix(files, z)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verifyCleanupBAT(plan, cleanupTestSignPrefix(key, prefix), pub) == nil {
+		t.Fatal("wrong role accepted despite valid signature")
+	}
+}
+
+func TestCleanupOneReleaseAssetAndNoteBinding(t *testing.T) {
+	plan, pub, key := cleanupFixture(t)
+	bat, err := buildCleanupBAT(plan, key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	path := filepath.Join(dir, cleanupZipName())
-	for p, b := range map[string][]byte{path: archive, path + ".sig": proof, path + ".sha256": sum} {
-		if err := os.WriteFile(p, b, 0600); err != nil {
-			t.Fatal(err)
-		}
+	path := filepath.Join(dir, cleanupBatName())
+	if err := os.WriteFile(path, bat, 0600); err != nil {
+		t.Fatal(err)
 	}
 	x, err := cleanupExtraReleaseFiles(plan, path, pub)
-	if err != nil || len(x) != 3 || len(plan.files) != 7 {
+	if err != nil || len(x) != 1 || len(plan.files) != 7 || x[0].name != "XProxy-Cleanup-0.7.25-x64.bat" ||
+		x[0].digest != fmt.Sprintf("sha256:%s", cleanupSHA(bat)) {
 		t.Fatalf("wrong optional asset set: count=%d error=%v", len(x), err)
 	}
 	notes := filepath.Join(dir, "notes.txt")
@@ -218,7 +277,7 @@ func TestCleanupPackageExtraReleaseAssetListAndNoteBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(p1.files) != 10 || p0.body == p1.body {
-		t.Fatal("publication identity does not bind optional cleanup files")
+	if len(p1.files) != 8 || p0.body == p1.body {
+		t.Fatal("publication identity does not bind the optional one-file BAT")
 	}
 }

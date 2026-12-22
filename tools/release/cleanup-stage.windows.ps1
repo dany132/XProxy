@@ -2,12 +2,15 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
 try {
-    if (-not [Environment]::Is64BitProcess -or -not $xcSourceHome) { throw 'Use the BAT from the official extracted x64 cleanup archive.' }
+    if (-not [Environment]::Is64BitProcess -or -not $xcBatchPath) { throw 'Use the official signed XProxy cleanup BAT for Windows x64.' }
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     if (-not ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         throw 'Cleanup requires an already elevated Windows token.'
     }
-    $source = [IO.Path]::GetFullPath([string]$xcSourceHome).TrimEnd('\')
+    $batPath = [IO.Path]::GetFullPath([string]$xcBatchPath)
+    if ($batPath -notmatch '^[A-Za-z]:\\' -or $batPath.Length -gt 520 -or $batPath.Substring(2).Contains(':') -or
+        [IO.Path]::GetExtension($batPath) -ine '.bat') { throw 'Use an ordinary local Windows BAT file.' }
+    $source = [IO.Path]::GetDirectoryName($batPath)
     $programFiles = [IO.Path]::GetFullPath([Environment]::GetFolderPath('ProgramFiles'))
     $dirSDDL = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
     $fileSDDL = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)'
@@ -18,7 +21,7 @@ try {
     $fileACL.SetSecurityDescriptorSddlForm($fileSDDL, $accessOwner)
 
     function Assert-OrdinaryDirectoryTree([string]$path) {
-        if ($path -notmatch '^[A-Za-z]:\\') { throw 'Extract the archive to a regular local Windows folder.' }
+        if ($path -notmatch '^[A-Za-z]:\\') { throw 'Open the official BAT from a regular local Windows folder.' }
         $volume = [IO.Path]::GetPathRoot($path)
         if ([IO.DriveInfo]::new($volume).DriveType -ne [IO.DriveType]::Fixed) { throw 'A local fixed drive is required.' }
         $p = [IO.DirectoryInfo]::new($path)
@@ -92,38 +95,83 @@ try {
     $m.SetImplementationFlags($m.GetMethodImplementationFlags() -bor [Reflection.MethodImplAttributes]::PreserveSig)
     $native = $type.CreateType()
 
-    function Read-RegularFile([string]$path, [long]$length, [string]$hash) {
+    function Get-CleanupSHA([byte[]]$bytes) {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { return [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','').ToLowerInvariant() }
+        finally { $sha.Dispose() }
+    }
+
+    function Read-OrdinaryFile([string]$path, [long]$min, [long]$max) {
         # FILE_FLAG_OPEN_REPARSE_POINT: never follow a file-level redirect. Use
-        # only this protected/opened handle for the length, bytes and SHA check.
+        # only this open handle for the type, link count, length and bytes.
         $raw = $native::CreateFile($path,[uint32]2147483648,1,[IntPtr]::Zero,3,0x200000,[IntPtr]::Zero)
         $safe = [Microsoft.Win32.SafeHandles.SafeFileHandle]::new($raw,$true)
         try {
-            if ($safe.IsInvalid) { throw 'A required cleanup archive file could not be opened.' }
+            if ($safe.IsInvalid) { throw 'A required cleanup file could not be opened.' }
             $info = [Runtime.InteropServices.Marshal]::AllocHGlobal(52)
             try {
                 if (-not $native::GetFileInformationByHandle($safe.DangerousGetHandle(),$info) -or
                     ([Runtime.InteropServices.Marshal]::ReadInt32($info,0) -band 0x410) -ne 0 -or
                     [Runtime.InteropServices.Marshal]::ReadInt32($info,40) -ne 1) {
-                    throw 'A cleanup archive file is redirected, hard-linked, or not a regular file.'
+                    throw 'A cleanup file is redirected, hard-linked, or not a regular file.'
                 }
             } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($info) }
             $f = [IO.FileStream]::new($safe,[IO.FileAccess]::Read)
             try {
-                if ($length -lt 1 -or $length -gt 100663296 -or $f.Length -ne $length) { throw 'A cleanup archive file has unexpected length.' }
-                $b = [byte[]]::new([int]$length)
+                if ($min -lt 1 -or $max -gt 140000000 -or $f.Length -lt $min -or $f.Length -gt $max) { throw 'A cleanup file has unexpected length.' }
+                $b = [byte[]]::new([int]$f.Length)
                 $i = 0
                 while ($i -lt $b.Length) {
                     $n = $f.Read($b,$i,$b.Length-$i)
-                    if ($n -le 0) { throw 'A cleanup archive file ended unexpectedly.' }
+                    if ($n -le 0) { throw 'A cleanup file ended unexpectedly.' }
                     $i += $n
                 }
-                $sha = [Security.Cryptography.SHA256]::Create()
-                try { $actual = [BitConverter]::ToString($sha.ComputeHash($b)).Replace('-','').ToLowerInvariant() }
-                finally { $sha.Dispose() }
-                if ($actual -cne $hash) { throw 'A cleanup archive file does not match the authorized package.' }
+                if ($f.ReadByte() -ne -1) { throw 'A cleanup file gained unexpected data.' }
                 return ,$b
             } finally { $f.Dispose() }
         } finally { $safe.Dispose() }
+    }
+
+    function Assert-Bytes([byte[]]$bytes,[long]$length,[string]$hash) {
+        if ($bytes.Length -ne $length -or (Get-CleanupSHA $bytes) -cne $hash) {
+            throw 'An embedded cleanup file does not match the authorized package.'
+        }
+    }
+
+    function Read-EmbeddedPayload([string]$path) {
+        # The elevated loader already contains this fixed script. Only inert
+        # ASCII data is reopened from the BAT, never commands or PowerShell.
+        $zipLength = [int]@@XPROXY_PAYLOAD_SIZE@@
+        if ($zipLength -lt 1 -or $zipLength -gt 100663296) { throw 'Invalid embedded payload size.' }
+        $encodedLength = [int](4 * [Math]::Ceiling($zipLength/3.0))
+        $limit = $encodedLength + [int](6*[Math]::Ceiling($encodedLength/512.0)) + 65536
+        $data = Read-OrdinaryFile $path $encodedLength $limit
+        $text = [Text.Encoding]::ASCII.GetString($data)
+        $crlf = "`r`n"
+        $open = $crlf+'::XPROXY-PAYLOAD-V1-BEGIN'+$crlf
+        $close = $crlf+'::XPROXY-PAYLOAD-V1-END'+$crlf
+        $i = $text.IndexOf($open,[StringComparison]::Ordinal)
+        if ($i -lt 0 -or $text.IndexOf($open,$i+$open.Length,[StringComparison]::Ordinal) -ge 0) { throw 'Missing or duplicate embedded cleanup payload.' }
+        $i += $open.Length
+        $j = $text.IndexOf($close,$i,[StringComparison]::Ordinal)
+        if ($j -le $i -or $text.Substring($j+$close.Length) -cnotmatch '^::XPROXY-SIGNATURE-V1 [0-9a-f]{128}\r\n\z') {
+            throw 'Embedded cleanup payload framing is invalid.'
+        }
+        $builder = [Text.StringBuilder]::new($encodedLength)
+        foreach ($line in $text.Substring($i,$j-$i).Split([string[]]@($crlf),[StringSplitOptions]::None)) {
+            $remaining = $encodedLength - $builder.Length
+            if ($remaining -le 0 -or $line.Length -ne 4+[Math]::Min(512,$remaining) -or
+                $line -cnotmatch '^rem [A-Za-z0-9+/]+={0,2}$' -or ($remaining -gt 512 -and $line.Contains('='))) {
+                throw 'Embedded cleanup payload framing is invalid.'
+            }
+            [void]$builder.Append($line.Substring(4))
+        }
+        if ($builder.Length -ne $encodedLength) { throw 'Embedded cleanup payload framing is invalid.' }
+        $compressed = [Convert]::FromBase64String($builder.ToString())
+        if ($compressed.Length -ne $zipLength -or (Get-CleanupSHA $compressed) -cne '@@XPROXY_PAYLOAD_SHA256@@') {
+            throw 'Embedded cleanup payload does not match the release.'
+        }
+        return ,$compressed
     }
 
     $files = @(
@@ -133,8 +181,25 @@ try {
     Assert-OrdinaryDirectoryTree $programFiles
     Assert-WindowsProgramFilesACL $programFiles
     $payload = @{}
-    # Authenticate every immutable package input before creating any directory.
-    foreach ($f in $files) { $payload[$f.Target] = Read-RegularFile ([IO.Path]::Combine($source,$f.Source)) $f.Length $f.Hash }
+    # Authenticate the compressed frame before inflation and all five members
+    # before creating any directory. There are no archive paths to extract.
+    $compressed = Read-EmbeddedPayload $batPath
+    $payloadStream = [IO.MemoryStream]::new($compressed,$false)
+    $gzip = [IO.Compression.GZipStream]::new($payloadStream,[IO.Compression.CompressionMode]::Decompress)
+    $reader = [IO.BinaryReader]::new($gzip)
+    try {
+        $magic = 'XProxyCleanupPayload/v1'+[char]10
+        if ([Text.Encoding]::ASCII.GetString($reader.ReadBytes($magic.Length)) -cne $magic -or $files.Count -ne 5) { throw 'Invalid embedded cleanup payload format.' }
+        foreach ($f in $files) {
+            if ($f.Length -lt 1 -or $f.Length -gt 100663296 -or $reader.ReadUInt32() -ne $f.Length) {
+                throw 'Embedded cleanup member length is invalid.'
+            }
+            $b = $reader.ReadBytes([int]$f.Length)
+            Assert-Bytes $b $f.Length $f.Hash
+            $payload[$f.Target] = $b
+        }
+        if ($gzip.ReadByte() -ne -1) { throw 'Unexpected extra embedded cleanup data.' }
+    } finally { $reader.Dispose(); $gzip.Dispose(); $payloadStream.Dispose() }
     $root = [IO.Path]::Combine($programFiles,'XProxyCleanup')
     if (-not [IO.Directory]::Exists($root)) { [void][IO.Directory]::CreateDirectory($root,$dirACL) }
     Assert-OrdinaryDirectoryTree $root
@@ -154,7 +219,7 @@ try {
             $stream.Flush($true)
         } finally { $stream.Dispose() }
         Assert-ExactACL $p $false $fileSDDL
-        [void](Read-RegularFile $p $f.Length $f.Hash)
+        Assert-Bytes (Read-OrdinaryFile $p $f.Length $f.Length) $f.Length $f.Hash
     }
     $helper = [IO.Path]::Combine($stage,'XProxyCleanup.exe')
     [Console]::WriteLine('XProxy protected cleanup stage: '+$stage)
