@@ -256,6 +256,8 @@ func TestSiteRulesModalLayout(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	t.Setenv("ProgramFiles", t.TempDir())
+	// Isolate the browser recovery journal and the saved editor dimensions.
+	t.Setenv("LOCALAPPDATA", t.TempDir())
 	old := state
 	state = State{}
 	defer func() { state = old }()

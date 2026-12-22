@@ -121,10 +121,14 @@ func TestRouteProbeControllerDebouncesAndCancels(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("manual stop failed to cancel")
 	}
-	waitResult()
+	// Cancellation and result collection can both complete during step.
+	if c.flight != nil {
+		waitResult()
+	}
 	c.step(now, routeProbeKey{}, true, probe)
-	if c.flight != nil || c.status(now, routeProbeKey{}) != routeStatusUnverified {
-		t.Fatal("old result promoted disconnected session")
+	if c.flight != nil || c.status(now, routeProbeKey{}) != routeStatusUnverified ||
+		!c.verified.IsZero() || !c.next.IsZero() || c.failures != 0 {
+		t.Fatal("old result changed disconnected session")
 	}
 }
 
