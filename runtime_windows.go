@@ -787,10 +787,10 @@ func startCoreBinary(s State, ids []string, incident [8]byte, binary string) (*c
 	r.cmd.Dir = filepath.Dir(binary)
 	r.cmd.Env = append(os.Environ(), "XRAY_LOCATION_ASSET="+r.cmd.Dir)
 	if len(activity) != 0 || s.Sites.Enabled {
-		r.activity = newActivityWriter(activity)
+		r.activity = newActivityWriterWithConfig(activity, x)
 		if incident != ([8]byte{}) {
-			r.activity.diagnostic = func(code diagCode, protocol diagTransport, route diagRoute) {
-				r.recordDiagnostic(diagXrayOutbound, code, protocol, route)
+			r.activity.outboundDiagnostic = func(code diagCode, protocol diagTransport, route diagRoute, phase diagPhase) {
+				r.recordDiagnosticPhase(diagXrayOutbound, code, protocol, route, phase)
 			}
 		}
 		r.cmd.Stdout, r.cmd.Stderr = r.activity, r.activity
