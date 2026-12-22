@@ -29,7 +29,7 @@ func appLegacyStartupTestProductionTrust(t *testing.T) appUpdateTrust {
 func TestAppLegacyCleanupStartupCopyHistoricalReceipts(t *testing.T) {
 	trust := appLegacyStartupTestProductionTrust(t)
 	proofs := appLegacyCleanupHistoricalStartupProofs()
-	want := []string{"0.7.14", "0.7.15", "0.7.16", "0.7.17", "0.7.18", "0.7.19", "0.7.20", "0.7.21", "0.7.22", "0.7.23", "0.7.24", "0.7.25", "0.7.26", "0.7.27", "0.7.28", "0.7.29", "0.7.30"}
+	want := []string{"0.7.14", "0.7.15", "0.7.16", "0.7.17", "0.7.18", "0.7.19", "0.7.20", "0.7.21", "0.7.22", "0.7.23", "0.7.24", "0.7.25", "0.7.26", "0.7.27", "0.7.28", "0.7.29", "0.7.30", "0.7.31"}
 	if len(proofs) != len(want) {
 		t.Fatalf("unexpected fixed set of release receipts: %d", len(proofs))
 	}
@@ -47,6 +47,9 @@ func TestAppLegacyCleanupStartupCopyHistoricalReceipts(t *testing.T) {
 			}
 			if m.Version == "0.7.30" && (m.Size != 10483200 || m.SHA256 != "ca8ed6b00eb764ef6d35404ed47de8788ce187d5928c935421a74ca57ceefba7") {
 				t.Fatalf("published release 0.7.30 identity is not exact: %#v", m)
+			}
+			if m.Version == "0.7.31" && (m.Size != 9776640 || m.SHA256 != "bbba9875d555d340832edcaf4b019892530baf2a38ffda874ea16a31ee0073b3") {
+				t.Fatalf("published release 0.7.31 identity is not exact: %#v", m)
 			}
 			tampered := bytes.Replace(p.manifest, []byte(m.Version), []byte("9.9.99"), 1)
 			if _, err := verifyAppRelease(trust, tampered, p.signature); err == nil {

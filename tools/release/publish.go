@@ -377,7 +377,13 @@ func releasePrimaryDownloads(plan releasePlan) []releaseDownload {
 	if releaseSetupOnly(v) {
 		main = releaseDownload{setupAssetName(v), "Установщик XProxy", "скачайте и запустите в Windows; не запускайте BAT при обычном обновлении"}
 	}
-	return []releaseDownload{main, {releaseBATAssetName(plan), "Полная очистка (.bat)", "отдельный ручной запуск; удаляет настройки и профили XProxy"}}
+	downloads := []releaseDownload{main, {releaseBATAssetName(plan), "Полная очистка (.bat)", "отдельный ручной запуск; удаляет настройки и профили XProxy"}}
+	// Keep the labels of existing releases byte-for-byte unchanged.
+	if releaseAtLeast(v, 32) {
+		downloads[0].label = "Setup XProxy"
+		downloads[1].label = "Clean XProxy BAT"
+	}
+	return downloads
 }
 
 func releaseAssetLabel(plan releasePlan, name string) string {

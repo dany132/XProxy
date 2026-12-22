@@ -617,3 +617,33 @@ func TestSetupOnlyPublisherExposesOnlyInstallerAndManualBAT(t *testing.T) {
 		t.Fatalf("unexpected setup-only links/labels: %+v", downloads)
 	}
 }
+
+func TestSetupOnlyPublisherEnglishPrimaryLinksFrom032(t *testing.T) {
+	old := releasePrimaryDownloads(mockPlanForTag("v0.7.31"))
+	if len(old) != 2 || old[0].label != "\u0423\u0441\u0442\u0430\u043d\u043e\u0432\u0449\u0438\u043a XProxy" ||
+		old[1].label != "\u041f\u043e\u043b\u043d\u0430\u044f \u043e\u0447\u0438\u0441\u0442\u043a\u0430 (.bat)" {
+		t.Fatalf("published 0.7.31 labels changed: %+v", old)
+	}
+	for _, version := range []string{"0.7.32", "0.8.0"} {
+		t.Run(version, func(t *testing.T) {
+			p := mockPlanForTag("v" + version)
+			setup, bat := setupAssetName(version), releaseBATAssetName(p)
+			p.files = []releaseFile{{name: setup}, {name: setup + ".sig"}, {name: manifestName}, {name: signatureName}, {name: bat}}
+			d := releasePrimaryDownloads(p)
+			if len(d) != 2 || d[0].name != setup || d[0].label != "Setup XProxy" || d[1].name != bat || d[1].label != "Clean XProxy BAT" ||
+				releaseAssetLabel(p, setup) != d[0].label || releaseAssetLabel(p, bat) != d[1].label ||
+				releaseAssetLabel(p, setup+".sig") != "" || releaseAssetLabel(p, assetName(version)) != "" {
+				t.Fatalf("wrong setup-only download labels: %+v", d)
+			}
+			body := releaseDownloadText(p, "Fixture notes.")
+			for _, link := range d {
+				if !strings.Contains(body, "["+link.label+"]("+releaseAssetDownloadURL(p, link.name)+")") {
+					t.Fatalf("missing primary download: %+v", link)
+				}
+			}
+			if strings.Contains(body, "/"+assetName(version)) {
+				t.Fatal("an internal package is included in public links")
+			}
+		})
+	}
+}

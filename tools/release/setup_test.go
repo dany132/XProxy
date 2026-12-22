@@ -110,7 +110,7 @@ func TestPortableOnlyOfflineReleaseBuild(t *testing.T) {
 }
 
 func TestSetupOnlyOfflineReleaseBuild(t *testing.T) {
-	testOfflineReleaseBuild(t, "0.7.31", true)
+	testOfflineReleaseBuild(t, cleanupVersion, true)
 }
 
 func TestSetupOfflineReleaseBuild(t *testing.T) {
@@ -201,7 +201,7 @@ func testOfflineReleaseBuild(t *testing.T, version string, wantSetup bool) {
 		}
 		if strings.Contains(plan.body, "/"+assetName(version)) ||
 			!strings.Contains(plan.body, "/"+setupAssetName(version)) ||
-			releaseAssetLabel(plan, setupAssetName(version)) != "Установщик XProxy" {
+			releaseAssetLabel(plan, setupAssetName(version)) != "Setup XProxy" {
 			t.Fatal("setup-only release body advertises wrong primary download")
 		}
 		for _, name := range []string{setupAssetName(version), setupAssetName(version) + ".sig"} {
