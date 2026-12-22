@@ -36,6 +36,7 @@ const publisherPath = "/repos/" + publisherRepo
 const publisherMaxJSON = 8 << 20
 
 var githubCommit = regexp.MustCompile("^[0-9a-f]{40}$")
+var githubDraftDownloadTag = regexp.MustCompile("^untagged-[0-9a-f]{20}$")
 var githubPAT = regexp.MustCompile("^github_pat_[A-Za-z0-9_]{40,244}$")
 var sourceFileName = regexp.MustCompile(`^(?:(?:tools/release|internal/setupbundle)/)?[.A-Za-z0-9_][A-Za-z0-9_.-]*$`)
 var notesUnsafe = regexp.MustCompile("(?i)github_pat_|gh[opusr]_[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|xproxy-release-publisher:v1")
@@ -383,12 +384,25 @@ func releaseAssetDownloadURL(plan releasePlan, name string) string {
 	return "https://github.com/" + publisherRepo + "/releases/download/" + url.PathEscape(plan.tag) + "/" + url.PathEscape(name)
 }
 
-func verifyReleaseAsset(plan releasePlan, want releaseFile, got githubAsset) bool {
+func releaseDraftDownloadURL(name, value string) bool {
+	// GitHub assigns a private draft alias while the public tag does not
+	// exist. It will replace this path on publication. No foreign host,
+	// asset name, query string or arbitrary ref is accepted here.
+	path, ok := strings.CutPrefix(value, "https://github.com/"+publisherRepo+"/releases/download/")
+	if !ok {
+		return false
+	}
+	alias, file, ok := strings.Cut(path, "/")
+	return ok && githubDraftDownloadTag.MatchString(alias) && file == url.PathEscape(name)
+}
+
+func verifyReleaseAsset(plan releasePlan, want releaseFile, got githubAsset, draft bool) bool {
 	if got.Name != want.name || got.State != "uploaded" || got.Digest != want.digest || got.Size != int64(len(want.data)) {
 		return false
 	}
 	if label := releaseAssetLabel(plan, want.name); label != "" {
-		return got.Label == label && got.BrowserDownloadURL == releaseAssetDownloadURL(plan, want.name)
+		return got.Label == label && (got.BrowserDownloadURL == releaseAssetDownloadURL(plan, want.name) ||
+			draft && releaseDraftDownloadURL(want.name, got.BrowserDownloadURL))
 	}
 	return true
 }
@@ -608,7 +622,7 @@ func matchRelease(plan releasePlan, release githubRelease, draft bool) (map[stri
 	present := make(map[string]bool)
 	for _, asset := range release.Assets {
 		want, ok := local[asset.Name]
-		if !ok || present[asset.Name] || !verifyReleaseAsset(plan, want, asset) {
+		if !ok || present[asset.Name] || !verifyReleaseAsset(plan, want, asset, draft) {
 			return nil, errors.New("release has an unexpected, partial or mismatching asset; no replacement")
 		}
 		present[asset.Name] = true
@@ -679,7 +693,7 @@ func (p publisherHTTP) publish(ctx context.Context, plan releasePlan) error {
 		if err := p.request(ctx, http.MethodPost, publisherUpload, path+"/assets", q, bytes.NewReader(want.data), "application/octet-stream", &asset); err != nil {
 			return fmt.Errorf("upload %s to release draft (rerun to reconcile): %w", want.name, err)
 		}
-		if !verifyReleaseAsset(plan, want, asset) {
+		if !verifyReleaseAsset(plan, want, asset, true) {
 			return fmt.Errorf("GitHub asset verification failed for %s; draft remains unpublished", want.name)
 		}
 	}

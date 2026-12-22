@@ -257,6 +257,7 @@ type publisherMock struct {
 	assetStarter            bool
 	mismatchDigest          bool
 	badDownloadPresentation string
+	useUntaggedDraftURL     bool
 	writes                  int
 	patches                 int
 }
@@ -324,6 +325,9 @@ func (f *publisherMock) roundTrip(req *http.Request) (*http.Response, error) {
 		}
 		a := githubAsset{Name: want.name, State: "uploaded", Digest: want.digest, Size: int64(len(b)), Label: label,
 			BrowserDownloadURL: releaseAssetDownloadURL(p, want.name)}
+		if f.useUntaggedDraftURL {
+			a.BrowserDownloadURL = fixtureReleaseUntaggedURL(want.name)
+		}
 		if label != "" {
 			switch f.badDownloadPresentation {
 			case "label":
@@ -361,6 +365,12 @@ func (f *publisherMock) roundTrip(req *http.Request) (*http.Response, error) {
 		}
 		f.patches++
 		f.release.Draft = false
+		if f.useUntaggedDraftURL {
+			for i := range f.release.Assets {
+				a := &f.release.Assets[i]
+				a.BrowserDownloadURL = releaseAssetDownloadURL(p, a.Name)
+			}
+		}
 		return publisherResponse(200, f.release), nil
 	default:
 		f.t.Fatalf("unexpected API operation %s %s", req.Method, req.URL.Path)
@@ -504,5 +514,73 @@ func TestPublisherChecksLabelsAndURLsBeforeAndAfterPublish(t *testing.T) {
 	writes := mock.writes
 	if err := c.publish(context.Background(), p); err == nil || mock.writes != writes {
 		t.Fatal("publisher replaced or accepted a changed published asset")
+	}
+}
+
+func TestPublisherResumeDraftUntaggedURLAndVerifyPublicURL(t *testing.T) {
+	p := publisherUserDownloadsFixture()
+	mock := publisherMock{t: t, plan: p, useUntaggedDraftURL: true}
+	mock.release = &githubRelease{ID: 31, Tag: p.tag, Target: p.commit, Draft: true, Prerelease: p.preview, Name: p.title, Body: p.body}
+	for _, existing := range p.files[:3] {
+		mock.release.Assets = append(mock.release.Assets, githubAsset{
+			Name: existing.name, State: "uploaded", Digest: existing.digest, Size: int64(len(existing.data)),
+			Label: releaseAssetLabel(p, existing.name), BrowserDownloadURL: fixtureReleaseUntaggedURL(existing.name),
+		})
+	}
+	c := publisherHTTP{publisherClient(publisherRoundTrip(mock.roundTrip)), "synthetic"}
+	if err := c.publish(context.Background(), p); err != nil || mock.writes != 4 || mock.patches != 1 {
+		t.Fatalf("resume unexpectedly rewrote existing assets or failed: writes=%d patches=%d err=%v", mock.writes, mock.patches, err)
+	}
+	for i := range mock.release.Assets {
+		a := &mock.release.Assets[i]
+		if a.Label == "" {
+			continue
+		}
+		a.BrowserDownloadURL = fixtureReleaseUntaggedURL(a.Name)
+		if err := c.publish(context.Background(), p); err == nil || mock.writes != 4 {
+			t.Fatal("published untagged alias should be rejected without additional writes")
+		}
+		return
+	}
+	t.Fatal("no user download asset to test")
+}
+
+func fixtureReleaseUntaggedURL(name string) string {
+	return "https://github.com/dany132/XProxy/releases/download/untagged-d3b27ba27917af82b359/" + name
+}
+
+func TestPublisherDraftURLRejectsForeignOrMalformedValues(t *testing.T) {
+	p := publisherUserDownloadsFixture()
+	want := p.files[2]
+	good := githubAsset{Name: want.name, Label: releaseAssetLabel(p, want.name), State: "uploaded", Digest: want.digest, Size: int64(len(want.data))}
+	alias := fixtureReleaseUntaggedURL(want.name)
+	good.BrowserDownloadURL = alias
+	if good.Label == "" || !verifyReleaseAsset(p, want, good, true) || verifyReleaseAsset(p, want, good, false) {
+		t.Fatal("private untagged alias accepted outside draft or rejected inside draft")
+	}
+	for _, u := range []string{
+		alias + "?x=y", alias + "#x", alias + "/other", strings.Replace(alias, "untagged-d3b27ba27917af82b359", "untagged-deadbeef", 1),
+		strings.Replace(alias, "github.com", "github.com.evil.example", 1), strings.Replace(alias, "github.com", "user@github.com", 1),
+		strings.Replace(alias, "/dany132/XProxy/", "/other/XProxy/", 1), strings.Replace(alias, want.name, "different.exe", 1),
+		strings.Replace(alias, "untagged-d3b27ba27917af82b359", "v0.7.24", 1),
+	} {
+		got := good
+		got.BrowserDownloadURL = u
+		if verifyReleaseAsset(p, want, got, true) {
+			t.Errorf("accepted mismatching draft URL %q", u)
+		}
+	}
+	for _, corrupt := range []func(*githubAsset){
+		func(a *githubAsset) { a.Digest = "sha256:wrong" },
+		func(a *githubAsset) { a.Size++ },
+		func(a *githubAsset) { a.State = "starter" },
+		func(a *githubAsset) { a.Label = "wrong" },
+		func(a *githubAsset) { a.Name = "wrong.exe" },
+	} {
+		got := good
+		corrupt(&got)
+		if verifyReleaseAsset(p, want, got, true) {
+			t.Errorf("accepted changed draft asset metadata %+v", got)
+		}
 	}
 }
