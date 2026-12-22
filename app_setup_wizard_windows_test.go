@@ -65,12 +65,12 @@ func TestAppSetupWizardCancellationAndErrorHaveNoCommit(t *testing.T) {
 
 func TestAppSetupWizardScaleAlwaysFitsWorkArea(t *testing.T) {
 	for _, f := range []struct{ width, height, dpi, want int }{
-		{648, 446, 96, 1000},
-		{1024, 768, 144, 1500},
-		{1460, 900, 192, 2000},
-		{1024, 768, 192, 1580},
-		{720, 459, 192, 1029},
-		{560, 390, 144, 864},
+		{804, 492, 96, 1000},
+		{1280, 768, 144, 1500},
+		{1640, 1000, 192, 2000},
+		{1024, 768, 192, 1273},
+		{720, 459, 192, 895},
+		{560, 390, 144, 696},
 	} {
 		got := appSetupWizardFit(f.width, f.height, f.dpi)
 		if got != f.want || appSetupWizardClientW*got/1000 > f.width || appSetupWizardClientH*got/1000 > f.height {

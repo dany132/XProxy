@@ -37,8 +37,8 @@ const (
 	appSetupWizardTimer   = 1
 	appSetupWizardStyle   = 0x02CA0000 // WS_CLIPCHILDREN | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
 	appSetupWizardExStyle = 0x00010001 // WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME
-	appSetupWizardClientW = 648
-	appSetupWizardClientH = 446
+	appSetupWizardClientW = 804
+	appSetupWizardClientH = 492
 )
 
 type appSetupWizardPage uint8
@@ -112,7 +112,7 @@ func (n *appSetupWizardNavigation) complete(err error) {
 }
 
 func appSetupWizardFit(w, h, dpi int) int {
-	return max(1, min(max(96, dpi)*1000/96, w*1000/appSetupWizardClientW, h*1000/appSetupWizardClientH))
+	return appSetupWizardFitFor(w, h, dpi, appSetupWizardClientW)
 }
 
 func appSetupWizardStageTitle(stage appSetupWizardStage) string {
@@ -151,7 +151,11 @@ type appSetupWizard struct {
 	closed, ready           bool
 	defaultID               int
 	lastScale               int
-	fonts                   [3]uintptr
+	fonts                   [6]uintptr
+	designLayout            appSetupWizardGeometry
+	designPalette           appSetupWizardPalette
+	designBrushes           map[uintptr]uintptr
+	designButtons           map[int]bool
 	marquee, nativeProgress bool
 	activityFrame           int
 }
@@ -241,6 +245,7 @@ func newAppSetupWizard(info appSetupWizardInfo, install appSetupWizardInstall) (
 		return nil, errors.New("Не удалось открыть окно мастера установки")
 	}
 	appSetupWizardInstances.Store(w.hwnd, w)
+	w.designPalette = appSetupWizardGetPalette()
 	if initial := mainWindowDPI(w.hwnd); initial != dpi {
 		hint := windowRect{left: int32(x), top: int32(y), right: int32(x + width), bottom: int32(y + height)}
 		x, y, width, height = appSetupWizardBounds(initial, &hint)
@@ -290,9 +295,8 @@ func appSetupWizardBounds(dpi int, hint *windowRect) (x, y, width, height int) {
 		call("AdjustWindowRectEx", uintptr(unsafe.Pointer(&frame)), appSetupWizardStyle, 0, appSetupWizardExStyle)
 	}
 	frameW, frameH := int(frame.right-frame.left), int(frame.bottom-frame.top)
-	scale := appSetupWizardFit(workW-frameW-16, workH-frameH-16, dpi)
-	width = appSetupWizardClientW*scale/1000 + frameW
-	height = appSetupWizardClientH*scale/1000 + frameH
+	clientW, clientH := appSetupWizardClientSize(workW-frameW-16, workH-frameH-16, dpi)
+	width, height = clientW+frameW, clientH+frameH
 	if hint != nil {
 		x = max(int(mi.work.left), min(int(hint.left), int(mi.work.right)-width))
 		y = max(int(mi.work.top), min(int(hint.top), int(mi.work.bottom)-height))
@@ -356,7 +360,15 @@ func (w *appSetupWizard) createControls() error {
 		{appSetupWizardStageText, "STATIC", "", child, 0},
 		{appSetupWizardProgress, "msctls_progress32", "", child | 8, 0},       // PBS_MARQUEE
 		{appSetupWizardDetails, "EDIT", "", child | tab | 0x00200844, border}, // ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL
-		{appSetupWizardLine, "STATIC", "", child | 0x10, 0},                   // SS_ETCHEDHORZ
+		{appSetupWizardBrandName, "STATIC", "XProxy", child | 0x80, 0},
+		{appSetupWizardBrandMeta, "STATIC", "Windows x64", child | 0x80, 0},
+		{appSetupWizardRailTitle, "STATIC", "МАСТЕР УСТАНОВКИ", child | 0x80, 0},
+		{appSetupWizardRailStart, "STATIC", "Начало", child | 0x80, 0},
+		{appSetupWizardRailOptions, "STATIC", "Параметры", child | 0x80, 0},
+		{appSetupWizardRailReview, "STATIC", "Подтверждение", child | 0x80, 0},
+		{appSetupWizardRailInstall, "STATIC", "Установка", child | 0x80, 0},
+		{appSetupWizardRailFinish, "STATIC", "Завершение", child | 0x80, 0},
+		{appSetupWizardRailVersion, "STATIC", "Версия " + w.info.Version, child | 0x80, 0},
 		{appSetupWizardBack, "BUTTON", "Назад", child | tab, 0},
 		{appSetupWizardNext, "BUTTON", "Далее", child | tab, 0},
 		{appSetupWizardCommit, "BUTTON", "Установить", child | tab, 0},
@@ -387,6 +399,7 @@ func (w *appSetupWizard) createControls() error {
 			return errors.New("Не удалось создать элементы окна мастера установки")
 		}
 		w.controls[i.id] = h
+		w.styleNativeButton(i.id, h)
 	}
 	if w.options.StartMenuShortcut {
 		call("SendMessageW", w.controls[appSetupWizardShortcut], 0x00F1, 1, 0) // BM_SETCHECK
@@ -399,6 +412,7 @@ func (w *appSetupWizard) dispose() {
 		call("DestroyWindow", w.hwnd)
 	}
 	appSetupWizardInstances.Delete(w.hwnd)
+	w.freeDesignBrushes()
 	for _, f := range w.fonts {
 		if f != 0 {
 			gdi.NewProc("DeleteObject").Call(f)
@@ -411,49 +425,24 @@ func (w *appSetupWizard) layout() {
 		return
 	}
 	var r windowRect
-	if call("GetClientRect", w.hwnd, uintptr(unsafe.Pointer(&r))) == 0 {
+	if call("GetClientRect", w.hwnd, uintptr(unsafe.Pointer(&r))) == 0 || r.right <= 0 || r.bottom <= 0 {
 		return
 	}
-	width, height := int(r.right), int(r.bottom)
-	scale := appSetupWizardFit(width, height, mainWindowDPI(w.hwnd))
-	s := func(n int) int { return n * scale / 1000 }
-	dx := (width - s(appSetupWizardClientW)) / 2
-	dy := (height - s(appSetupWizardClientH)) / 2
-	move := func(id, x, y, cw, ch int) {
+	w.applyDesign(appSetupWizardLayoutFor(int(r.right), int(r.bottom), mainWindowDPI(w.hwnd),
+		w.nav.page, w.finished.result.Warning != ""))
+}
+
+func (w *appSetupWizard) applyDesign(g appSetupWizardGeometry) {
+	w.designLayout = g
+	for id, box := range g.boxes {
 		if h := w.controls[id]; h != 0 {
-			call("MoveWindow", h, uintptr(dx+s(x)), uintptr(dy+s(y)), uintptr(max(1, s(cw))), uintptr(max(1, s(ch))), 1)
+			call("MoveWindow", h, uintptr(box.left), uintptr(box.top), uintptr(max(1, box.right-box.left)), uintptr(max(1, box.bottom-box.top)), 0)
 		}
 	}
-	move(appSetupWizardStep, 32, 24, 584, 20)
-	move(appSetupWizardHeading, 32, 53, 584, 43)
-	move(appSetupWizardBody, 32, 110, 584, 105)
-	move(appSetupWizardPathLabel, 32, 223, 584, 20)
-	move(appSetupWizardPath, 32, 248, 584, 30)
-	move(appSetupWizardShortcut, 32, 299, 584, 29)
-	move(appSetupWizardStageText, 32, 222, 584, 30)
-	move(appSetupWizardProgress, 32, 263, 584, 21)
-	move(appSetupWizardDetails, 32, 242, 584, 132)
-	if w.nav.page == appSetupWizardFailed {
-		move(appSetupWizardDetails, 32, 214, 584, 159)
-	} else if w.nav.page == appSetupWizardDone && w.finished.result.Warning != "" {
-		move(appSetupWizardBody, 32, 110, 584, 73)
-		move(appSetupWizardPathLabel, 32, 189, 584, 19)
-		move(appSetupWizardPath, 32, 211, 584, 28)
-		move(appSetupWizardDetails, 32, 251, 584, 121)
-	}
-	move(appSetupWizardLine, 0, 385, 648, 2)
-	move(appSetupWizardCancel, 501, 400, 115, 32)
-	move(appSetupWizardNext, 375, 400, 115, 32)
-	move(appSetupWizardBack, 250, 400, 115, 32)
-	// Review's commit target never occupies the just-clicked Next rectangle.
-	// A mouse double click crossing into Review therefore remains harmless.
-	move(appSetupWizardCommit, 250, 400, 115, 32)
-	if w.nav.page == appSetupWizardReview {
-		move(appSetupWizardBack, 125, 400, 115, 32)
-	}
-	move(appSetupWizardFolder, 32, 400, 152, 32)
-	move(appSetupWizardFinish, 501, 400, 115, 32)
-	w.applyFonts(scale)
+	w.designShowBrand()
+	w.applyFonts(g.scale)
+	// Redraw the full structure and its native controls as a single pass.
+	call("RedrawWindow", w.hwnd, 0, 0, 0x0081) // RDW_INVALIDATE | RDW_ALLCHILDREN
 }
 
 func (w *appSetupWizard) applyFonts(scale int) {
@@ -462,9 +451,9 @@ func (w *appSetupWizard) applyFonts(scale int) {
 	}
 	w.lastScale = scale
 	old := w.fonts
-	for i, px := range []int{16, 29, 14} {
+	for i, px := range []int{16, 30, 13, 26, 14, 12} {
 		weight := uintptr(400)
-		if i == 1 {
+		if i == 1 || i == 2 || i == 3 {
 			weight = 600
 		}
 		f, _, _ := gdi.NewProc("CreateFontW").Call(uintptr(-max(1, px*scale/1000)), 0, 0, 0, weight,
@@ -476,10 +465,17 @@ func (w *appSetupWizard) applyFonts(scale int) {
 			continue
 		}
 		index := 0
-		if id == appSetupWizardHeading {
+		switch id {
+		case appSetupWizardHeading:
 			index = 1
-		} else if id == appSetupWizardStep {
+		case appSetupWizardStep, appSetupWizardPathLabel, appSetupWizardRailTitle:
 			index = 2
+		case appSetupWizardBrandName:
+			index = 3
+		case appSetupWizardRailStart, appSetupWizardRailOptions, appSetupWizardRailReview, appSetupWizardRailInstall, appSetupWizardRailFinish:
+			index = 4
+		case appSetupWizardBrandMeta, appSetupWizardRailVersion:
+			index = 5
 		}
 		font := w.fonts[index]
 		if font == 0 {
@@ -551,12 +547,12 @@ func (w *appSetupWizard) render() {
 	switch p {
 	case appSetupWizardWelcome:
 		step, title = "Шаг 1 из 5 · Начало", "Установка XProxy"
-		body = "Мастер установит XProxy " + w.info.Version + " как обычное приложение Windows.\r\n\r\nВаши настройки и профили сохранятся. Ярлык на рабочем столе не создаётся."
+		body = "XProxy " + w.info.Version + " установится как обычное приложение Windows.\r\n\r\nНастройки и профили сохранятся. Ярлык на рабочем столе не создаётся."
 	case appSetupWizardLocation:
 		step, title = "Шаг 2 из 5 · Параметры", "Папка и ярлыки"
-		body = "XProxy устанавливается в защищённую системную папку Windows. Для переносного использования есть отдельный EXE, который не требует установки."
+		body = "Windows установит XProxy в защищённую системную папку. Путь можно скопировать из поля ниже."
 		if !w.info.StartMenuAvailable {
-			body += "\r\n\r\nВ этой системе мастер не может безопасно создать ярлык в меню «Пуск»."
+			body += "\r\nВ этой системе мастер не может безопасно создать ярлык в меню «Пуск»."
 		}
 		path = w.info.Destination
 	case appSetupWizardReview:
@@ -608,7 +604,7 @@ func (w *appSetupWizard) render() {
 	if p == appSetupWizardFailed {
 		w.label(appSetupWizardFinish, "Закрыть")
 	}
-	for _, id := range []int{appSetupWizardStep, appSetupWizardHeading, appSetupWizardBody, appSetupWizardLine} {
+	for _, id := range []int{appSetupWizardStep, appSetupWizardHeading, appSetupWizardBody} {
 		w.show(id, true)
 	}
 	w.show(appSetupWizardPathLabel, path != "")
@@ -716,9 +712,7 @@ func (w *appSetupWizard) pump() {
 
 func (w *appSetupWizard) drawActivity(d *drawItem) {
 	r := d.rect
-	track := call("GetSysColorBrush", 15) // COLOR_BTNFACE
-	call("FillRect", d.dc, uintptr(unsafe.Pointer(&r)), track)
-	call("FrameRect", d.dc, uintptr(unsafe.Pointer(&r)), call("GetSysColorBrush", 16)) // COLOR_BTNSHADOW
+	w.designRound(d.dc, r, max(2, int(r.bottom-r.top)), w.designPalette.fieldBorder)
 	left, right := r.left+2, r.right-2
 	if right <= left || r.bottom-r.top < 4 {
 		return
@@ -728,7 +722,7 @@ func (w *appSetupWizard) drawActivity(d *drawItem) {
 	offset := int32(w.activityFrame)*(width+bar)/32 - bar
 	active := windowRect{left: max(left, left+offset), right: min(right, left+offset+bar), top: r.top + 2, bottom: r.bottom - 2}
 	if active.left < active.right {
-		call("FillRect", d.dc, uintptr(unsafe.Pointer(&active)), call("GetSysColorBrush", 13)) // COLOR_HIGHLIGHT
+		w.designRound(d.dc, active, max(2, int(active.bottom-active.top)), w.designPalette.brand)
 	}
 }
 
@@ -747,15 +741,44 @@ func appSetupWizardWindowProc(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
 	case 0x0010: // WM_CLOSE / keyboard / caption / automation
 		w.perform(appSetupWizardCancel)
 		return 0
-	case 0x002B: // WM_DRAWITEM, indeterminate fallback when ComCtl32 v6 is absent
-		if lp != 0 && int(wp) == appSetupWizardProgress && !w.nativeProgress {
-			w.drawActivity((*drawItem)(unsafe.Pointer(lp)))
-			return 1
+	case 0x002B: // WM_DRAWITEM: native BUTTON paint / indeterminate progress fallback.
+		if lp != 0 {
+			d := (*drawItem)(unsafe.Pointer(lp))
+			if w.designDrawButton(d, int(wp)) {
+				return 1
+			}
+			if int(wp) == appSetupWizardProgress && !w.nativeProgress {
+				w.drawActivity(d)
+				return 1
+			}
 		}
-	case 0x0138: // WM_CTLCOLORSTATIC (also used by read-only edit controls)
-		gdi.NewProc("SetBkColor").Call(wp, call("GetSysColor", 5))   // COLOR_WINDOW
-		gdi.NewProc("SetTextColor").Call(wp, call("GetSysColor", 8)) // COLOR_WINDOWTEXT
-		return call("GetSysColorBrush", 5)
+	case 0x000F: // WM_PAINT
+		var ps struct {
+			dc              uintptr
+			erase           int32
+			rect            windowRect
+			restore, update int32
+			reserved        [32]byte
+		}
+		dc := call("BeginPaint", hwnd, uintptr(unsafe.Pointer(&ps)))
+		if dc != 0 {
+			w.designDraw(dc)
+		}
+		call("EndPaint", hwnd, uintptr(unsafe.Pointer(&ps)))
+		return 0
+	case 0x0014: // WM_ERASEBKGND: WM_PAINT covers the entire region.
+		return 1
+	case 0x0318: // WM_PRINTCLIENT: native offscreen capture of this surface.
+		if wp != 0 {
+			w.designDraw(wp)
+		}
+		return 0
+	case 0x0015, 0x001A, 0x031A: // system colors, high contrast, theme
+		w.refreshDesign()
+	case 0x0138: // Static labels and native read-only EDIT
+		return w.designTextColor(wp, lp, false)
+	case 0x0135: // Native BUTTON/checkbox keeps its actual keyboard semantics.
+		return w.designTextColor(wp, lp, true)
 	case 0x0112: // WM_SYSCOMMAND
 		if wp&0xFFF0 == 0xF060 && w.nav.page == appSetupWizardInstalling {
 			return 0
