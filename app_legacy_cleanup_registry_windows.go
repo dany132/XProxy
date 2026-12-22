@@ -293,7 +293,7 @@ func appLegacyCleanupReadRegistration(base string, installed bool) (appLegacyCle
 
 func appLegacyCleanupKnownStockRegistryVersion(version string) bool {
 	switch version {
-	case "0.7.21", "0.7.22", "0.7.23", "0.7.24", "0.7.25", "0.7.26", "0.7.27", "0.7.28", "0.7.29", "0.7.30", "0.7.31", "0.7.32":
+	case "0.7.21", "0.7.22", "0.7.23", "0.7.24", "0.7.25", "0.7.26", "0.7.27", "0.7.28", "0.7.29", "0.7.30", "0.7.31", "0.7.32", "0.7.33":
 		return true
 	default:
 		return false

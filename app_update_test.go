@@ -767,6 +767,24 @@ type appUpdateFailWriter struct{}
 
 func (appUpdateFailWriter) Write([]byte) (int, error) { return 0, errors.New("fixture write failure") }
 
+func TestXProxySetupUpdateSkipsPreviousReleaseProof(t *testing.T) {
+	latest := &appRelease{appReleaseManifest: appReleaseManifest{Version: "0.7.33"}}
+	for _, current := range []string{"0.7.31", "0.7.32"} {
+		t.Run(current, func(t *testing.T) {
+			called := false
+			release, proof, releaseErr, proofErr := checkAppUpdateAndPortableProof(context.Background(), time.Second, time.Second,
+				appUpdateTrust{}, current, nil, nil, func(context.Context) (*appRelease, error) { return latest, nil },
+				func(context.Context) (*appUpdatePortableProof, error) {
+					called = true
+					return nil, errors.New("old release removed from GitHub")
+				})
+			if called || release != latest || proof != nil || releaseErr != nil || proofErr != nil {
+				t.Fatalf("Setup update incorrectly depended on old release metadata: calls=%t release=%v proof=%v errors=%v,%v", called, release != nil, proof != nil, releaseErr, proofErr)
+			}
+		})
+	}
+}
+
 func TestXProxyPortableProofGetsSeparateBudgetAfterReleaseCheck(t *testing.T) {
 	body := bytes.Repeat([]byte{7}, 2048)
 	trust, _, m, raw, sig := appUpdateTestSigned(t, body)

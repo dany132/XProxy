@@ -108,7 +108,7 @@ func appLegacyCleanupOpenRunningGUI(base, stage, sid string, allowTerminate bool
 	current := appLegacyCleanupCurrentStartupProof(base, stage)
 	for _, proof := range append([]appSetupProof{current}, appLegacyCleanupHistoricalStartupProofs()...) {
 		got, err := verifyAppRelease(trust, proof.manifest, proof.signature)
-		if err != nil || got.Version != appVersion && got.Version != "0.7.30" && got.Version != "0.7.29" {
+		if err != nil || got.Version != appVersion && got.Version != "0.7.32" && got.Version != "0.7.30" && got.Version != "0.7.29" {
 			continue
 		}
 		if appLegacyCleanupStartupFileMatches(fh, info, got) {
