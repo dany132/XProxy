@@ -272,42 +272,77 @@ func TestStartupValidationReportsOnlyAllowlistedReason(t *testing.T) {
 	}
 }
 
-func TestStartupConfirmTaskChecksSyntheticDefinition(t *testing.T) {
-	// No COM, administrator privileges, task changes or Windows configuration
-	// are needed to run the real PowerShell validator against this object.
+func TestStartupConfirmTaskChecksSchedulerXML(t *testing.T) {
+	// No COM, administrator privileges or system configuration changes.
 	const fixture = `
 $stage = 'validate'
 $expectedSid = 'S-1-5-21-120-340-560-1001'
+$identity = [pscustomobject] @{ Name = 'SYNTHETIC\CurrentUser' }
 $exe = 'C:\fixture\XProxy.exe'
-function TaskItems($entry) {
-    $items = [pscustomobject] @{ Count = 1; Value = $entry }
-    $items | Add-Member -MemberType ScriptMethod -Name Item -Value { param($index) $this.Value }
-    return $items
+$taskName = 'XProxy Logon ' + $expectedSid
+$fixtureXml = @'
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>S-1-5-21-120-340-560-1001</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>S-1-5-21-120-340-560-1001</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings><Enabled>true</Enabled></Settings>
+  <Actions Context="Author"><Exec><Command>C:\fixture\XProxy.exe</Command><Arguments>--startup</Arguments></Exec></Actions>
+</Task>
+'@
+$task = [pscustomobject] @{
+    Name = $taskName
+    Path = '\' + $taskName
+    Xml = $fixtureXml
+    Definition = [pscustomobject] @{ Principal = [pscustomobject] @{ LogonType = 3 } }
 }
-$a = [pscustomobject] @{ Type = 0; Path = $exe; Arguments = '--startup' }
-$t = [pscustomobject] @{ Type = 9; UserId = $expectedSid }
-$p = [pscustomobject] @{ LogonType = 3; RunLevel = 1; UserId = $expectedSid }
-$d = [pscustomobject] @{ Actions = (TaskItems $a); Principal = $p; Triggers = (TaskItems $t) }
-$task = [pscustomobject] @{ Definition = $d }
+`
+	const useVersion1 = `
+$task.Xml = $task.Xml.Replace('version="1.2"', 'version="1.1"').Replace('<LogonType>InteractiveToken</LogonType>', '').Replace(' Context="Author"', '')
+`
+	const useTokenName = `
+$task.Xml = $task.Xml.Replace($expectedSid, 'synthetic\currentuser')
+`
+	const useTranslatedSID = `
+$sid = [Security.Principal.SecurityIdentifier]::new('S-1-5-19')
+$name = $sid.Translate([Security.Principal.NTAccount]).Value
+$task.Xml = $task.Xml.Replace($expectedSid, [Security.SecurityElement]::Escape($name))
+$expectedSid = $sid.Value
+$taskName = 'XProxy Logon ' + $expectedSid
+$task.Path = '\' + $taskName
+$task.Name = $taskName
 `
 	for _, tt := range []struct {
 		name, mutation, reason string
 	}{
-		{"matching", "", ""},
+		{"own XML 1.2", "", ""},
+		{"own XML 1.1 with COM-proven logon type", useVersion1, ""},
+		{"own XML 1.4", `$task.Xml = $task.Xml.Replace('version="1.2"', 'version="1.4"')`, ""},
+		{"matching token account name without reverse lookup", useTokenName, ""},
+		{"translated SID", useTranslatedSID, ""},
 		{"missing", "$task = $null", ""},
-		{"second action", "$d.Actions.Count = 2", "action"},
-		{"wrong path", "$a.Path = 'private-path'", "action-path"},
-		{"wrong arguments", "$a.Arguments = '--STARTUP'", "arguments"},
-		{"wrong logon mode", "$p.LogonType = 2", "principal"},
-		{"invalid principal SID", "$p.UserId = 'S-1-invalid-private'", "principal-user"},
-		{"wrong trigger type", "$t.Type = 1", "trigger"},
-		{"wrong trigger SID", "$t.UserId = 'S-1-5-21-120-340-560-1002'", "trigger-user"},
+		{"wrong name", "$task.Name = 'other'", "definition"},
+		{"wrong folder", "$task.Path = 'other'", "definition"},
+		{"namespace lookalike", `$task.Xml = $task.Xml.Replace('<Exec>', '<Exec xmlns="urn:other">')`, "definition"},
+		{"DTD", `$task.Xml = $task.Xml.Replace('<Task version', '<!DOCTYPE Task [<!ENTITY fake "private">]><Task version')`, "definition"},
+		{"second action", `$task.Xml = $task.Xml.Replace('</Actions>', '<Exec><Command>other</Command></Exec></Actions>')`, "action"},
+		{"duplicate command", `$task.Xml = $task.Xml.Replace('</Command>', '</Command><Command>private</Command>')`, "action-path"},
+		{"wrong path", `$task.Xml = $task.Xml.Replace($exe, 'private-path')`, "action-path"},
+		{"working directory", `$task.Xml = $task.Xml.Replace('</Exec>', '<WorkingDirectory>C:\private</WorkingDirectory></Exec>')`, "action"},
+		{"wrong arguments", `$task.Xml = $task.Xml.Replace('--startup', '--STARTUP')`, "arguments"},
+		{"wrong execution context", `$task.Xml = $task.Xml.Replace('Context="Author"', 'Context="other"')`, "principal"},
+		{"wrong logon mode", `$task.Xml = $task.Xml.Replace('InteractiveToken', 'Password')`, "principal"},
+		{"unknown legacy logon mode", useVersion1 + "$task.Definition.Principal.LogonType = 0", "principal"},
+		{"wrong run level", `$task.Xml = $task.Xml.Replace('HighestAvailable', 'LeastPrivilege')`, "principal"},
+		{"invalid principal SID", `$task.Xml = $task.Xml.Replace('<Principal id="Author"><UserId>' + $expectedSid, '<Principal id="Author"><UserId>S-1-invalid-private')`, "principal-user"},
+		{"wrong trigger type", `$task.Xml = $task.Xml.Replace('LogonTrigger', 'BootTrigger')`, "trigger"},
+		{"disabled trigger", `$task.Xml = $task.Xml.Replace('<LogonTrigger><Enabled>true', '<LogonTrigger><Enabled>false')`, "trigger"},
+		{"wrong trigger SID", `$task.Xml = $task.Xml.Replace('</Enabled><UserId>' + $expectedSid, '</Enabled><UserId>S-1-5-21-120-340-560-1002')`, "trigger-user"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			b, err := ps(startupPowerShellEnvelope(startupPSConfirmTask + fixture + tt.mutation + "\nConfirmTask $task\n'OK'\n"))
 			if tt.reason == "" {
 				if err != nil || strings.TrimSpace(string(b)) != "OK" {
-					t.Fatalf("valid synthetic definition rejected: %q, %v", b, err)
+					t.Fatalf("valid scheduler XML rejected: %q, %v", b, startupPowerShellError(err))
 				}
 				return
 			}

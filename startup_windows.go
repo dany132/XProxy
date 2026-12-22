@@ -123,33 +123,109 @@ ConfirmTask $task
 
 // Keep the exact task checks and report only the name of the first failed check.
 const startupPSConfirmTask = `
-function AccountSid([string] $account) {
+function ConfirmTaskAccount([string] $account) {
+    if (!$account) { return $false }
     if ($account -match '^S-1-') {
-        return ([Security.Principal.SecurityIdentifier]::new($account)).Value
+        return (([Security.Principal.SecurityIdentifier]::new($account)).Value -ceq $expectedSid)
     }
-    return ([Security.Principal.NTAccount]::new($account)).Translate([Security.Principal.SecurityIdentifier]).Value
+    # The prelude has already bound WindowsIdentity.GetCurrent().User to this
+    # SID. Reusing the exact name from that token avoids a reverse lookup on
+    # offline domain / Microsoft account machines. Never guess a short name.
+    $tokenName = ''
+    try { $tokenName = [string] $identity.Name } catch {}
+    if ($tokenName -and [string]::Equals($account, $tokenName, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    return (([Security.Principal.NTAccount]::new($account)).Translate([Security.Principal.SecurityIdentifier]).Value -ceq $expectedSid)
 }
-
+function TaskElement($parent, [string] $name, [bool] $optional = $false) {
+    $items = $parent.SelectNodes("t:$name", $taskNS)
+    if ($items.Count -eq 1) { return ,$items.Item(0) }
+    if ($optional -and $items.Count -eq 0) { return }
+    throw 'Unexpected scheduled task XML shape.'
+}
+function TaskText($parent, [string] $name, [bool] $optional = $false) {
+    $node = TaskElement $parent $name $optional
+    if (!$node) { return }
+    if ($node.SelectSingleNode('*')) { throw 'Unexpected structured task property.' }
+    return $node.InnerText
+}
 function ConfirmTask($candidate) {
+    $script:startupReason = 'unknown'
+    if (!$candidate) { return }
+
     $script:startupReason = 'definition'
-    if ($candidate) {
-        $d = $candidate.Definition
-        $script:startupReason = 'action'
-        if ($d.Actions.Count -ne 1 -or $d.Actions.Item(1).Type -ne 0) { throw 'Unexpected action.' }
-        $a = $d.Actions.Item(1)
-        $script:startupReason = 'action-path'
-        if ($a.Path -ne $exe) { throw 'Unexpected executable.' }
-        $script:startupReason = 'arguments'
-        if ($a.Arguments -cne '--startup') { throw 'Unexpected arguments.' }
-        $script:startupReason = 'principal'
-        if ($d.Principal.LogonType -ne 3 -or $d.Principal.RunLevel -ne 1) { throw 'Unexpected principal mode.' }
-        $script:startupReason = 'principal-user'
-        if ((AccountSid $d.Principal.UserId) -cne $expectedSid) { throw 'Unexpected principal account.' }
-        $script:startupReason = 'trigger'
-        if ($d.Triggers.Count -ne 1 -or $d.Triggers.Item(1).Type -ne 9) { throw 'Unexpected trigger.' }
-        $script:startupReason = 'trigger-user'
-        if ((AccountSid $d.Triggers.Item(1).UserId) -cne $expectedSid) { throw 'Unexpected trigger account.' }
+    if (![string]::Equals([string] $candidate.Name, $taskName, [StringComparison]::OrdinalIgnoreCase) -or
+        ![string]::Equals([string] $candidate.Path, ('\' + $taskName), [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Unexpected scheduled task name or location.'
     }
+    # COM's nested, parameterized Actions/Triggers.Item properties are not
+    # adapted consistently by Windows PowerShell. Use the scheduler's XML.
+    $settings = [System.Xml.XmlReaderSettings]::new()
+    $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+    $settings.XmlResolver = $null
+    $settings.MaxCharactersInDocument = 262144
+    $source = [System.IO.StringReader]::new([string] $candidate.Xml)
+    try {
+        $reader = [System.Xml.XmlReader]::Create($source, $settings)
+        try {
+            $doc = [System.Xml.XmlDocument]::new()
+            $doc.XmlResolver = $null
+            $doc.PreserveWhitespace = $true
+            $doc.Load($reader)
+        } finally { $reader.Dispose() }
+    } finally { $source.Dispose() }
+
+    $rootNode = $doc.DocumentElement
+    $schema = 'http://schemas.microsoft.com/windows/2004/02/mit/task'
+    if ($rootNode.LocalName -cne 'Task' -or $rootNode.NamespaceURI -cne $schema) { throw 'Unexpected scheduled task XML.' }
+    foreach ($node in $doc.SelectNodes('//*')) {
+        if ($node.NamespaceURI -cne $schema) { throw 'Unexpected task XML namespace.' }
+    }
+    $taskNS = [System.Xml.XmlNamespaceManager]::new($doc.NameTable)
+    $taskNS.AddNamespace('t', $schema)
+
+    $script:startupReason = 'action'
+    $actions = TaskElement $rootNode 'Actions'
+    $action = TaskElement $actions 'Exec'
+    if ($actions.SelectNodes('*').Count -ne 1 -or
+        $action.SelectSingleNode('*[not(self::t:Command or self::t:Arguments or self::t:WorkingDirectory)]', $taskNS) -or
+        (TaskText $action 'WorkingDirectory' $true)) {
+        throw 'Unexpected scheduled task action.'
+    }
+    $script:startupReason = 'action-path'
+    if (![string]::Equals((TaskText $action 'Command'), $exe, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Unexpected executable.'
+    }
+    $script:startupReason = 'arguments'
+    if ((TaskText $action 'Arguments') -cne '--startup') { throw 'Unexpected arguments.' }
+
+    $script:startupReason = 'principal'
+    $principals = TaskElement $rootNode 'Principals'
+    $principal = TaskElement $principals 'Principal'
+    $context = $actions.GetAttribute('Context')
+    if ($principals.SelectNodes('*').Count -ne 1 -or
+        ($context -and $context -cne $principal.GetAttribute('id')) -or
+        $principal.SelectSingleNode('*[not(self::t:UserId or self::t:LogonType or self::t:RunLevel or self::t:DisplayName)]', $taskNS)) {
+        throw 'Unexpected scheduled task principal.'
+    }
+    $logon = TaskElement $principal 'LogonType' $true
+    if (($logon -and (TaskText $principal 'LogonType') -cne 'InteractiveToken') -or
+        (!$logon -and $candidate.Definition.Principal.LogonType -ne 3) -or
+        (TaskText $principal 'RunLevel') -cne 'HighestAvailable') {
+        throw 'Unexpected principal mode.'
+    }
+    $script:startupReason = 'principal-user'
+    if (!(ConfirmTaskAccount (TaskText $principal 'UserId'))) { throw 'Unexpected principal account.' }
+
+    $script:startupReason = 'trigger'
+    $triggers = TaskElement $rootNode 'Triggers'
+    $trigger = TaskElement $triggers 'LogonTrigger'
+    if ($triggers.SelectNodes('*').Count -ne 1 -or
+        $trigger.SelectSingleNode('*[not(self::t:UserId or self::t:Enabled)]', $taskNS) -or
+        ((TaskElement $trigger 'Enabled' $true) -and (TaskText $trigger 'Enabled') -cnotin @('true','1'))) {
+        throw 'Unexpected logon trigger.'
+    }
+    $script:startupReason = 'trigger-user'
+    if (!(ConfirmTaskAccount (TaskText $trigger 'UserId'))) { throw 'Unexpected trigger account.' }
     $script:startupReason = 'unknown'
 }
 `
@@ -172,11 +248,17 @@ func runStartupTask(sid string, op startupOperation) (bool, error) {
 	case startupEnable:
 		mutation = `
 $stage = 'register'
-$action = New-ScheduledTaskAction -Execute $exe -Argument '--startup'
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
-$principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Highest
-$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-Register-ScheduledTask -TaskPath '\' -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Starts XProxy at Windows sign-in.' -Force | Out-Null
+if ($task) {
+    # Already validated above. Do not re-register it or replace its definition.
+    $task.Enabled = $true
+} else {
+    $action = New-ScheduledTaskAction -Execute $exe -Argument '--startup'
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
+    $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    # No -Force: if one appeared since ReadExactTask, do not overwrite it.
+    Register-ScheduledTask -TaskPath '\' -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Starts XProxy at Windows sign-in.' | Out-Null
+}
 $stage = 'verify'
 $task = ReadExactTask
 ConfirmTask $task
