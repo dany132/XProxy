@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,12 +20,15 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"xproxy/internal/setupbundle"
 )
 
 const (
 	appUpdateInstalledDir  = "XProxyApp"
 	appUpdateInstalledName = "XProxy.exe"
 	appUpdateStagedName    = "payload.exe"
+	appUpdateSetupPartial  = "setup.download"
 	appUpdatePreviousName  = "XProxy.previous.exe"
 	appUpdateMode          = "--xproxy-apply-release"
 	appUpdateReadyMode     = "--xproxy-update-restarted"
@@ -279,7 +283,7 @@ func appUpdateRemoveStage(dir string) {
 		// In particular, leave all files alone while the stage EXE is mapped.
 		return
 	}
-	for _, name := range []string{"next.exe", "earlier.exe", appUpdateManifestAsset, appUpdateSignatureAsset} {
+	for _, name := range []string{"next.exe", "earlier.exe", appUpdateSetupPartial, appUpdateManifestAsset, appUpdateSignatureAsset} {
 		_ = os.Remove(filepath.Join(dir, name))
 	}
 	_ = os.Remove(dir)
@@ -324,6 +328,9 @@ func createAppUpdateStage(ctx context.Context, trust appUpdateTrust, r appReleas
 		return "", "", err
 	}
 	mode := appUpdateModeForExecutable(ownExe, base)
+	if appUpdateRequiresSetup(r.Version) && mode != appUpdateReplaceMode {
+		return "", mode, errAppUpdateSetupRequired
+	}
 	download := func(path string, m appReleaseManifest) error {
 		if m != r.appReleaseManifest {
 			return errors.New("предложение обновления не совпадает с подписанным выпуском")
@@ -367,6 +374,9 @@ func createAppUpdateStage(ctx context.Context, trust appUpdateTrust, r appReleas
 }
 
 func downloadAppUpdatePayload(ctx context.Context, path string, trust appUpdateTrust, r appRelease, progress func(int64), verifying func()) error {
+	if appUpdateRequiresSetup(r.Version) {
+		return stageAppUpdateFromSetup(ctx, appUpdateBinaryClient(), path, trust, r, progress, verifying)
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	if err != nil {
 		return err
@@ -384,7 +394,71 @@ func downloadAppUpdatePayload(ctx context.Context, path string, trust appUpdateT
 	return closeErr
 }
 
+// Download the signed Setup as data, and stage only its verified XProxy PE
+// for the existing installed-update transaction. Never run the Setup stub.
+func stageAppUpdateFromSetup(ctx context.Context, client *http.Client, path string, trust appUpdateTrust, r appRelease,
+	progress func(int64), verifying func()) error {
+	if !appUpdateRequiresSetup(r.Version) || r.tag != "v"+r.Version ||
+		r.setupSize < setupbundle.MinBundle || r.setupSize > setupbundle.MaxBundle || filepath.Base(path) != appUpdateStagedName {
+		return errors.New("не подтверждены размер и адрес установщика XProxy")
+	}
+	partial := filepath.Join(filepath.Dir(path), appUpdateSetupPartial)
+	bundle, err := os.OpenFile(partial, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = bundle.Close()
+		_ = os.Remove(partial)
+	}()
+	if err := appUpdateSizedBinaryRequest(ctx, client, appDownloadURL(trust, r.tag, appUpdateSetupAssetName(r.Version)),
+		bundle, r.setupSize, setupbundle.MaxBundle, appUpdateBinaryIdle, progress); err != nil {
+		return err
+	}
+	if verifying != nil {
+		verifying()
+	}
+	payload, err := verifiedAppUpdateSetupPayload(bundle, trust, r)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	ok := false
+	defer func() {
+		_ = f.Close()
+		if !ok {
+			_ = os.Remove(path)
+		}
+	}()
+	if _, err := io.CopyN(f, payload, r.Size); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := validateAppUpdateFile(f, r.appReleaseManifest); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	ok = true
+	return nil
+}
+
 func receiveAppUpdatePayload(ctx context.Context, f *os.File, trust appUpdateTrust, r appRelease, progress func(int64), verifying func()) error {
+	if appUpdateRequiresSetup(r.Version) {
+		return errAppUpdateSetupRequired
+	}
 	err := appUpdateBinaryRequest(ctx, appUpdateBinaryClient(), appDownloadURL(trust, r.tag, r.Asset), f, r.Size, appUpdateBinaryIdle, progress)
 	if err == nil && verifying != nil {
 		verifying()

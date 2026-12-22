@@ -21,17 +21,24 @@ const wmComponentInstallPhase = 0x8069
 var componentInstallOverviewStatus string
 
 func componentInstallAllowed() bool {
-	return !locked && !busy && !exitRequested && !componentCheckPending &&
+	return !appLegacyCleanupExitRequested && !locked && !busy && !exitRequested && !componentCheckPending &&
 		appUpdateDownloadCancel == nil && appUpdateStopping == nil && !pendingUpdateStartupCopy.pending() &&
 		!browserProxyShuttingDown.Load() && !anyFilterComponentUpdatePending() &&
 		(active != nil && active.alive() && !active.updateResumeFailed || active == nil && !hasJournal())
 }
 
 func anyFilterComponentUpdatePending() bool {
+	if !runtimeWorkspaceReadable() {
+		return false
+	}
 	return filterComponentUpdatePending() || externalFilterComponentUpdatePending()
 }
 
 func recoverPendingFilterComponentUpdates() error {
+	ready, err := checkRuntimeWorkspace(false)
+	if err != nil || !ready {
+		return err
+	}
 	managed, external := filterComponentUpdatePending(), externalFilterComponentUpdatePending()
 	if !managed && !external {
 		return nil
@@ -120,6 +127,9 @@ func cancelComponentInstallFromOverview() {
 }
 
 func runComponentInstall(ctx context.Context, current *coreRun, saved State, gate *componentPreparationGate, target uintptr, plan componentInstallPlan) taskResult {
+	if err := requireRuntimeWorkspace(); err != nil {
+		return taskResult{err: err}
+	}
 	observe := newComponentLifecycleObserver(recordComponentUpdateDiagnostic)
 	ctx = withComponentLifecycle(ctx, observe)
 	observe.emit(diagUpdateTransaction, diagUpdatePreflight, diagUpdateStarted)

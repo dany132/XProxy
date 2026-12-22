@@ -9,12 +9,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
 
 func cleanupFixture(t *testing.T) (releasePlan, ed25519.PublicKey, ed25519.PrivateKey) {
+	t.Helper()
+	return cleanupFixtureForVersion(t, cleanupVersion)
+}
+
+func cleanupFixtureForVersion(t *testing.T, version string) (releasePlan, ed25519.PublicKey, ed25519.PrivateKey) {
 	t.Helper()
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -22,16 +29,22 @@ func cleanupFixture(t *testing.T) (releasePlan, ed25519.PublicKey, ed25519.Priva
 	}
 	t.Cleanup(func() { clear(key) })
 	exe := []byte(strings.Repeat("synthetic signed portable: --xproxy-legacy-cleanup "+cleanupAuth+"\n", 32))
-	m := manifest{publisherRepo, cleanupVersion, "windows", "amd64", assetName(cleanupVersion), cleanupSHA(exe), int64(len(exe))}
+	m := manifest{publisherRepo, version, "windows", "amd64", assetName(version), cleanupSHA(exe), int64(len(exe))}
 	raw, err := json.Marshal(m)
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := releasePlan{tag: "v" + cleanupVersion, commit: strings.Repeat("b", 40)}
-	for _, f := range []cleanupMember{
-		{m.Asset, exe}, {manifestName, raw}, {signatureName, cleanupSig(key, raw)},
-		{"LICENSE", []byte("license")}, {"THIRD_PARTY.md", []byte("license notes")},
-	} {
+	p := releasePlan{tag: "v" + version, commit: strings.Repeat("b", 40)}
+	files := []cleanupMember{{manifestName, raw}, {signatureName, cleanupSig(key, raw)},
+		{"LICENSE", []byte("license")}, {"THIRD_PARTY.md", []byte("license notes")}}
+	if releaseSetupOnly(version) {
+		p.localCleanupEXE = exe
+		setup := setupAssetName(version)
+		files = append(files, cleanupMember{setup, []byte("synthetic signed Setup")}, cleanupMember{setup + ".sig", []byte("synthetic Setup signature")})
+	} else {
+		files = append(files, cleanupMember{m.Asset, exe})
+	}
+	for _, f := range files {
 		p.files = append(p.files, releaseFile{f.name, f.data, "sha256:" + cleanupSHA(f.data)})
 	}
 	return p, pub, key
@@ -59,8 +72,12 @@ func TestCleanupBATPreservesUpdaterAndPinsAllInputs(t *testing.T) {
 	if e := verifyCleanupBAT(plan, bat, pub); e != nil {
 		t.Fatal(e)
 	}
-	if len(plan.files) != 5 {
-		t.Fatal("cleanup package changed the ordinary five artifacts")
+	wantOrdinary := 5
+	if releaseSetupOnly(cleanupVersion) {
+		wantOrdinary++
+	}
+	if len(plan.files) != wantOrdinary {
+		t.Fatal("cleanup package changed the ordinary public artifacts")
 	}
 	x, err := buildCleanupBAT(plan, key)
 	if err != nil || !bytes.Equal(bat, x) {
@@ -83,8 +100,8 @@ func TestCleanupBATPreservesUpdaterAndPinsAllInputs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != 5 || !bytes.Equal(files[0].data, plan.files[0].data) ||
-		!bytes.Equal(files[1].data, plan.files[1].data) || !bytes.Equal(files[2].data, plan.files[2].data) {
+	if len(files) != 5 || !bytes.Equal(files[0].data, inputs[0].data) ||
+		!bytes.Equal(files[1].data, inputs[1].data) || !bytes.Equal(files[2].data, inputs[2].data) {
 		t.Fatal("BAT does not contain exact standard portable files")
 	}
 	var role cleanupRoleAuthorization
@@ -259,7 +276,11 @@ func TestCleanupOneReleaseAssetAndNoteBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	x, err := cleanupExtraReleaseFiles(plan, path, pub)
-	if err != nil || len(x) != 1 || len(plan.files) != 5 || x[0].name != cleanupBatName() ||
+	wantOrdinary := 5
+	if releaseSetupOnly(cleanupVersion) {
+		wantOrdinary++
+	}
+	if err != nil || len(x) != 1 || len(plan.files) != wantOrdinary || x[0].name != cleanupBatName() ||
 		x[0].digest != fmt.Sprintf("sha256:%s", cleanupSHA(bat)) {
 		t.Fatalf("wrong optional asset set: count=%d error=%v", len(x), err)
 	}
@@ -276,19 +297,48 @@ func TestCleanupOneReleaseAssetAndNoteBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(p1.files) != 6 || p0.body == p1.body {
+	if len(p1.files) != len(p0.files)+1 || p0.body == p1.body {
 		t.Fatal("publication identity does not bind the optional one-file BAT")
 	}
 }
 
-func TestCleanupBATRequiresExactlyFivePortableReleaseFiles(t *testing.T) {
+func TestCleanupBATRequiresExactReleaseFiles(t *testing.T) {
 	plan, _, key := cleanupFixture(t)
-	for _, name := range []string{setupAssetName(cleanupVersion), manifestName} {
+	extra := setupAssetName(cleanupVersion)
+	if releaseSetupOnly(cleanupVersion) {
+		extra = assetName(cleanupVersion)
+	}
+	for _, name := range []string{extra, manifestName} {
 		modified := plan
 		modified.files = append([]releaseFile(nil), plan.files...)
 		modified.files[len(modified.files)-1].name = name
 		if _, err := buildCleanupBAT(modified, key); err == nil {
 			t.Fatalf("unexpected or duplicate asset accepted in place of a license: %s", name)
+		}
+	}
+}
+
+func TestSetupOnlyCleanupRequiresPrivateApplicationAndExactPublicAssets(t *testing.T) {
+	const version = "0.7.31"
+	plan, _, _ := cleanupFixtureForVersion(t, version)
+	_, inputs, err := cleanupRequirementsForVersion(plan, version)
+	if err != nil || len(inputs) != 3 || inputs[0].name != assetName(version) ||
+		!bytes.Equal(inputs[0].data, plan.localCleanupEXE) {
+		t.Fatalf("standalone BAT could not bind exact private payload: %v", err)
+	}
+	for _, corrupt := range []func(*releasePlan){
+		func(p *releasePlan) { p.localCleanupEXE = nil },
+		func(p *releasePlan) { p.localCleanupEXE = append(bytes.Clone(p.localCleanupEXE), '!') },
+		func(p *releasePlan) {
+			p.files = append(p.files, releaseFile{name: assetName(version), data: p.localCleanupEXE})
+		},
+		func(p *releasePlan) { p.files[len(p.files)-1].name = manifestName },
+	} {
+		p := plan
+		p.files = append([]releaseFile(nil), p.files...)
+		corrupt(&p)
+		if _, _, err := cleanupRequirementsForVersion(p, version); err == nil {
+			t.Fatal("accepted altered setup-only BAT inputs")
 		}
 	}
 }
@@ -315,7 +365,8 @@ func TestCleanupBATReportsTrustedOutcomeWithoutPausingPipes(t *testing.T) {
 		}
 	}
 	for _, required := range []string{
-		"Assert-ExactACL $report $false 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)'",
+		"Assert-ExactACL $report $false $reportSDDL",
+		"$reportSDDL = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)'",
 		"Read-OrdinaryFile $report 1 65536",
 		"if ($exitCode -eq 0 -and -not (Test-CleanupSuccessProfile $details)) {",
 		`'\AПрофили XProxy: (удалены|не найдены)\.\r?\n'`,
@@ -326,5 +377,166 @@ func TestCleanupBATReportsTrustedOutcomeWithoutPausingPipes(t *testing.T) {
 		if !strings.Contains(string(stage), required) {
 			t.Fatalf("missing protected result branch: %q", required)
 		}
+	}
+}
+
+func TestCleanupBATSelfStageRunsOnlyAfterVerifiedHelperExit(t *testing.T) {
+	plan, _, key := cleanupFixture(t)
+	bat, err := buildCleanupBAT(plan, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := cleanupFixturePrefix(t, bat)
+	stage, err := cleanupDecodeFrame(prefix, cleanupStageBegin, cleanupStageEnd, cleanupStageLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(stage)
+	last := -1
+	for _, required := range []string{
+		"$run.WaitForExit(); $exitCode = $run.ExitCode",
+		"$reportHash = Get-CleanupSHA $reportBytes",
+		"$exitCode = Finish-CleanupStage $exitCode $details $report {",
+		"Remove-VerifiedCleanupStage $programFiles $root $stage $files $reportHash",
+		"    Wait-CleanupConsole\n    exit $exitCode",
+	} {
+		i := strings.LastIndex(s, required)
+		if i <= last {
+			t.Fatalf("helper exit, bounded verified report, self-cleanup and pause must be ordered: %q", required)
+		}
+		last = i
+	}
+	for _, required := range []string{
+		"if ($printed -ge 6) { break }",
+		"[IO.Directory]::EnumerateFileSystemEntries($stage)",
+		"if ($expected.Count -ne 0) { throw 'Cleanup stage changed.' }",
+		"Assert-Bytes (Read-OrdinaryFile $p $f.Length $f.Length) $f.Length $f.Hash",
+		"(Get-CleanupSHA (Read-OrdinaryFile $report 1 65536)) -cne $reportHash",
+		"[IO.Directory]::Delete($stage,$false)",
+		"[IO.Directory]::Delete($root,$false)",
+	} {
+		if !strings.Contains(s, required) {
+			t.Fatalf("missing scoped cleanup check: %q", required)
+		}
+	}
+	found := bytes.Index(prefix, []byte(cleanupCRLF+cleanupStageBegin+cleanupCRLF))
+	if found < 0 || !strings.Contains(string(prefix[:found]), "if($rc -ne 0){[Console]::WriteLine('Administrator report location (if retained):") {
+		t.Fatal("successful elevated cleanup must not print a report location that was removed")
+	}
+}
+
+// Run the exact orchestration and scoped deletion functions against temporary
+// fixtures. Override only OS trust/read probes and console I/O. Never launch
+// the BAT, any helper EXE, or any elevated command from this test.
+func TestCleanupStageSelfCleanupPowerShellFixtures(t *testing.T) {
+	engine := "pwsh"
+	if runtime.GOOS == "windows" {
+		engine = "powershell.exe"
+	}
+	ps, err := exec.LookPath(engine)
+	if err != nil {
+		t.Skip("PowerShell unavailable; run this fixture on Windows CI")
+	}
+	_, body, ok := strings.Cut(cleanupStageSource, "# BEGIN CLEANUP SELF STAGE\n")
+	if !ok {
+		t.Fatal("missing cleanup fixture start")
+	}
+	body, _, ok = strings.Cut(body, "# END CLEANUP SELF STAGE\n")
+	if !ok {
+		t.Fatal("missing cleanup fixture end")
+	}
+	i := strings.Index(cleanupStageSource, "function Test-CleanupSuccessProfile")
+	j := strings.Index(cleanupStageSource, "function Write-CleanupResult")
+	if i < 0 || j <= i {
+		t.Fatal("missing real success parser")
+	}
+	script := `
+param([string]$temp)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2
+` + cleanupStageSource[i:j] + body + `
+function Assert-OrdinaryDirectoryTree([string]$path) {
+    if (-not [IO.Directory]::Exists($path)) { throw 'missing fixture directory' }
+}
+function Assert-WindowsProgramFilesACL([string]$path) { }
+function Assert-ExactACL([string]$path,[bool]$dir,[string]$sddl) { }
+function Get-CleanupSHA([byte[]]$data) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash($data)).Replace('-','').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+}
+function Read-OrdinaryFile([string]$path,[long]$min,[long]$max) {
+    $b = [IO.File]::ReadAllBytes($path)
+    if ($b.Length -lt $min -or $b.Length -gt $max) { throw 'invalid fixture size' }
+    return ,$b
+}
+function Assert-Bytes([byte[]]$data,[long]$length,[string]$hash) {
+    if ($data.Length -ne $length -or (Get-CleanupSHA $data) -cne $hash) { throw 'different fixture bytes' }
+}
+function Write-CleanupResult([int]$status,[string]$detail) { $script:summaryPrinted = $true }
+function Write-CleanupLine([string]$line) { }
+function Assert-Fixture([bool]$good,[string]$message) { if (-not $good) { throw $message } }
+
+foreach ($case in @('ok','shared-root','worker-failed','fake-success','duplicate-profile','reboot-pending','unexpected','changed-member','changed-report')) {
+    $tempProgramFiles = [IO.Path]::Combine($temp,$case)
+    $root = [IO.Path]::Combine($tempProgramFiles,'XProxyCleanup')
+    $stage = [IO.Path]::Combine($root,'stage-00000000000000000000000000000001')
+    [void][IO.Directory]::CreateDirectory($stage)
+    $report = [IO.Path]::Combine($stage,'cleanup-report.txt')
+    $payload = [Text.Encoding]::UTF8.GetBytes('inert test file')
+    $hash = Get-CleanupSHA $payload
+    $files = @(foreach ($name in @('XProxyCleanup.exe','xproxy-update-windows-amd64.json','xproxy-update-windows-amd64.json.sig',
+        'xproxy-cleanup-authorization-windows-amd64.json','xproxy-cleanup-authorization-windows-amd64.json.sig')) {
+        [IO.File]::WriteAllBytes([IO.Path]::Combine($stage,$name),$payload)
+        @{Target=$name;Length=$payload.Length;Hash=$hash}
+    })
+    $details = "Профили XProxy: удалены.$([char]10)"
+    if ($case -eq 'fake-success') { $details = "Профили XProxy: сохранены.$([char]10)" }
+    if ($case -eq 'duplicate-profile') { $details += $details }
+    if ($case -eq 'reboot-pending') { $details += 'Для завершения поставщик запросил перезагрузку. Сам очиститель не запускает перезагрузку.' + [char]10 }
+    [IO.File]::WriteAllText($report,$details)
+    $reportHash = Get-CleanupSHA ([IO.File]::ReadAllBytes($report))
+    if ($case -eq 'unexpected') { [IO.File]::WriteAllText([IO.Path]::Combine($stage,'unknown.txt'),'unrelated') }
+    if ($case -eq 'changed-member') { [IO.File]::WriteAllText([IO.Path]::Combine($stage,'XProxyCleanup.exe'),'modified') }
+    if ($case -eq 'changed-report') { [IO.File]::AppendAllText($report,'modified') }
+    if ($case -eq 'shared-root') {
+        $other = [IO.Path]::Combine($root,'stage-00000000000000000000000000000002')
+        [void][IO.Directory]::CreateDirectory($other)
+        [IO.File]::WriteAllText([IO.Path]::Combine($other,'cleanup-report.txt'),'prior report')
+    }
+    $script:summaryPrinted = $false
+    $script:attempts = 0
+    $rc = 0
+    if ($case -eq 'worker-failed') { $rc = 2 }
+    $rc = Finish-CleanupStage $rc $details $report {
+        Assert-Fixture $script:summaryPrinted 'attempted before immutable summary'
+        $script:attempts++
+        Remove-VerifiedCleanupStage $tempProgramFiles $root $stage $files $reportHash 'd' 'f' 'r'
+    }
+    if ($case -eq 'ok' -or $case -eq 'shared-root') {
+        Assert-Fixture ($rc -eq 0 -and $script:attempts -eq 1 -and -not [IO.Directory]::Exists($stage)) ('success '+$case)
+        Assert-Fixture ([IO.Directory]::Exists($root) -eq ($case -eq 'shared-root')) ('shared root retention '+$case)
+        if ($case -eq 'shared-root') {
+            Assert-Fixture ([IO.File]::ReadAllText([IO.Path]::Combine($other,'cleanup-report.txt')) -ceq 'prior report') 'prior report modified'
+        }
+    } else {
+        $wantAttempts = 0
+        if ($case -in @('unexpected','changed-member','changed-report')) { $wantAttempts = 1 }
+        Assert-Fixture ($rc -ne 0 -and $script:attempts -eq $wantAttempts -and [IO.Directory]::Exists($stage)) ('refusal '+$case)
+        Assert-Fixture ([IO.File]::Exists($report)) ('report removed after failure '+$case)
+        foreach ($f in $files) {
+            Assert-Fixture ([IO.File]::Exists([IO.Path]::Combine($stage,$f.Target))) ('artifact removed after failed preflight '+$case)
+        }
+    }
+}
+`
+	fixture := t.TempDir()
+	path := filepath.Join(fixture, "fixture.ps1")
+	if err := os.WriteFile(path, append([]byte{0xef, 0xbb, 0xbf}, []byte(script)...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(ps, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", path, fixture).CombinedOutput()
+	if err != nil {
+		t.Fatalf("PowerShell synthetic cleanup fixtures: %v\n%s", err, out)
 	}
 }

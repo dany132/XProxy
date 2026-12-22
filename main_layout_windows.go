@@ -184,6 +184,9 @@ func flushMainPlacement(h uintptr) {
 		return
 	}
 	call("KillTimer", h, placementTimerID)
+	if settingsCheckpointBlocked {
+		return
+	}
 	path := placementPath()
 	if path == "" || !mainPlacement.valid() || mainPlacement == lastSavedPlacement {
 		return

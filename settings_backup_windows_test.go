@@ -318,6 +318,90 @@ func TestSettingsNativePinnedFixtureBackup(t *testing.T) {
 	}
 }
 
+func TestSettingsCheckpointFailureOffersOnlyVerifiedProfileExport(t *testing.T) {
+	root := settingsFixture(t)
+	known := finalBootstrapFixturePath(t, filepath.Dir(root))
+	root = filepath.Join(known, "XProxy")
+	sid, err := localSettingsSID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, err := pinProfileRoot(known, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := confirmedProfileIdentity
+	confirmedProfileIdentity = profileIdentitySession{sid: sid, root: root}
+	defer func() { confirmedProfileIdentity = old; release() }()
+	initial, prevPrefs := settingsFixtureState(t, "verified"), (preferences{true, false, true})
+	if err := saveState(initial); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePreferences(prevPrefs); err != nil {
+		t.Fatal(err)
+	}
+	if err := initializeSettingsGuard(); err != nil {
+		t.Fatal(err)
+	}
+	profileBefore := settingsFile(t, root, settingsProfileLeaf)
+	prefsBefore := settingsFile(t, root, settingsPreferencesLeaf)
+	broken := []byte("fixture: corrupt backup metadata")
+	if err := os.WriteFile(filepath.Join(root, settingsVersionLeaf), broken, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := checkpointSettingsOnLaunchMode(false); got != nil || !errors.Is(err, errSettingsBackup) {
+		t.Fatal("strict update checkpoint accepted corrupt metadata", err)
+	}
+	ro, err := checkpointSettingsOnLaunchMode(true)
+	if !errors.Is(err, errSettingsBackup) || ro == nil || ro.prefs != prevPrefs ||
+		globalServer(ro.profile) != initial.SelectedProfileID || len(ro.profile.Profiles) != 1 {
+		t.Fatal("ordinary launch did not retain the verified primary settings for inspection", err)
+	}
+	if err := saveState(settingsFixtureState(t, "changed")); !errors.Is(err, errSettingsUnexpectedChange) {
+		t.Fatal("read-only startup allowed profile mutation", err)
+	}
+	if err := savePreferences(preferences{}); !errors.Is(err, errSettingsUnexpectedChange) {
+		t.Fatal("read-only startup allowed preference mutation", err)
+	}
+	dst := filepath.Join(t.TempDir(), "verified.xproxy")
+	if err := exportSettingsFile(dst, ro.profile); err != nil {
+		t.Fatal("explicit export from the verified snapshot failed", err)
+	}
+	roundtrip, err := openBackup(settingsFile(t, filepath.Dir(dst), filepath.Base(dst)))
+	if err != nil || globalServer(roundtrip) != initial.SelectedProfileID {
+		t.Fatal("explicit export lost the transferred profile", err)
+	}
+	if !bytes.Equal(profileBefore, settingsFile(t, root, settingsProfileLeaf)) ||
+		!bytes.Equal(prefsBefore, settingsFile(t, root, settingsPreferencesLeaf)) ||
+		!bytes.Equal(broken, settingsFile(t, root, settingsVersionLeaf)) {
+		t.Fatal("read-only startup changed a primary or the failed backup metadata")
+	}
+	if err := initializeSettingsGuard(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, settingsProfileLeaf), []byte("fixture: changed primary"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if ro, err := checkpointSettingsOnLaunchMode(true); ro != nil || err == nil {
+		t.Fatal("read-only startup displayed exported state after the primary changed")
+	}
+}
+
+func TestSettingsCheckpointReadOnlyMenuOffersNoMutation(t *testing.T) {
+	oldBlocked, oldBusy := settingsCheckpointBlocked, busy
+	defer func() { settingsCheckpointBlocked, busy = oldBlocked, oldBusy }()
+	settingsCheckpointBlocked, busy = true, false
+	items := settingsMenuItems()
+	if len(items) != 3 || items[0].id != idExport || items[0].flags&3 != 0 ||
+		items[1].id != idHelp || items[2].id != idTrayExit {
+		t.Fatal("read-only settings menu omitted export or offered mutations")
+	}
+	busy = true
+	if settingsMenuItems()[0].flags&3 == 0 {
+		t.Fatal("read-only export allowed a duplicate in-flight request")
+	}
+}
+
 func TestSettingsCheckpointRejectsUnconfirmedIncomingBytes(t *testing.T) {
 	root := settingsFixture(t)
 	first := settingsFixtureState(t, "before")

@@ -55,7 +55,10 @@ type releaseFile struct {
 type releasePlan struct {
 	tag, commit, body, title string
 	preview                  bool
-	files                    []releaseFile
+	files                    []releaseFile // exact public upload inventory
+	// Only the separate signed BAT builder/verifier consumes this field.
+	// The upload and notes routines use files exclusively.
+	localCleanupEXE []byte
 }
 
 type gitTreeEntry struct {
@@ -265,13 +268,13 @@ func signedReleasePlan(source, dist, commit, notes string, pub ed25519.PublicKey
 		return plan, errors.New("staged source declares a different XProxy version")
 	}
 	names := map[string]bool{manifestName: true, signatureName: true, m.Asset: true, "LICENSE": true, "THIRD_PARTY.md": true}
-	// Validate historical Setup releases without requiring or allowing
-	// any Setup asset in a portable-only distribution. Source for earlier
-	// installs, removal and transactional recovery stays in the tree.
-	hasSetup := false
+	// The old Setup policy is based on historical staged source presence;
+	// every Setup-only release requires the signed complete Setup bundle.
+	setupOnly := releaseSetupOnly(m.Version)
+	hasSetup := setupOnly
 	if !releasePortableOnly(m.Version) {
 		_, setupSrcErr := os.Lstat(filepath.Join(s, "tools", "release", "setup.go"))
-		if setupSrcErr != nil && !errors.Is(setupSrcErr, os.ErrNotExist) {
+		if setupSrcErr != nil && (setupOnly || !errors.Is(setupSrcErr, os.ErrNotExist)) {
 			return plan, setupSrcErr
 		}
 		hasSetup = setupSrcErr == nil
@@ -326,7 +329,11 @@ func signedReleasePlan(source, dist, commit, notes string, pub ed25519.PublicKey
 		}
 		appendFile(name, b)
 	}
-	appendFile(m.Asset, exe)
+	if setupOnly {
+		plan.localCleanupEXE = exe
+	} else {
+		appendFile(m.Asset, exe)
+	}
 	appendFile(manifestName, raw)
 	appendFile(signatureName, proof)
 	if hasSetup {
@@ -353,7 +360,8 @@ type releaseDownload struct {
 
 func showReleaseDownloads(plan releasePlan) bool {
 	// Preserve the exact descriptions and metadata of already published releases.
-	return !plan.preview && releasePortableOnly(strings.TrimPrefix(plan.tag, "v"))
+	v := strings.TrimPrefix(plan.tag, "v")
+	return !plan.preview && (releasePortableOnly(v) || releaseSetupOnly(v))
 }
 
 func releaseBATAssetName(plan releasePlan) string {
@@ -365,10 +373,11 @@ func releasePrimaryDownloads(plan releasePlan) []releaseDownload {
 		return nil
 	}
 	v := strings.TrimPrefix(plan.tag, "v")
-	return []releaseDownload{
-		{assetName(v), "Портативная версия", "один EXE, запускается из любой обычной папки, в том числе с рабочего стола"},
-		{releaseBATAssetName(plan), "Полная очистка (.bat)", "отдельный ручной запуск; удаляет настройки и профили XProxy"},
+	main := releaseDownload{assetName(v), "Портативная версия", "один EXE, запускается из любой обычной папки, в том числе с рабочего стола"}
+	if releaseSetupOnly(v) {
+		main = releaseDownload{setupAssetName(v), "Установщик XProxy", "скачайте и запустите в Windows; не запускайте BAT при обычном обновлении"}
 	}
+	return []releaseDownload{main, {releaseBATAssetName(plan), "Полная очистка (.bat)", "отдельный ручной запуск; удаляет настройки и профили XProxy"}}
 }
 
 func releaseAssetLabel(plan releasePlan, name string) string {

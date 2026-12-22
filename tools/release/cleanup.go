@@ -28,7 +28,7 @@ var cleanupStageSource string
 var cleanupWrapperSource string
 
 const (
-	cleanupVersion       = "0.7.30"
+	cleanupVersion       = "0.7.31"
 	cleanupRole          = "xproxy-legacy-cleanup"
 	cleanupExe           = "XProxyCleanup.exe"
 	cleanupAuth          = "xproxy-cleanup-authorization-windows-amd64.json"
@@ -74,13 +74,31 @@ func cleanupBatSignaturePayload(prefix []byte) []byte {
 	return []byte(fmt.Sprintf("XProxy manual cleanup BAT v1\n%s\n%s\n%s\n%d\n%s\n", publisherRepo, cleanupVersion, cleanupBatName(), len(prefix), cleanupSHA(prefix)))
 }
 
-// The ordinary updater manifest is unchanged. The BAT binds the exact
-// portable payload from the five-asset stable distribution.
+// The ordinary updater manifest is unchanged. For Setup-only releases,
+// the exact inner executable is kept offline, and signedReleasePlan has
+// already validated both Setup and its embedded release proof.
 func cleanupRequirements(plan releasePlan) (cleanupRoleAuthorization, []cleanupMember, error) {
+	return cleanupRequirementsForVersion(plan, cleanupVersion)
+}
+
+func cleanupRequirementsForVersion(plan releasePlan, version string) (cleanupRoleAuthorization, []cleanupMember, error) {
 	var zero cleanupRoleAuthorization
-	expected := map[string]bool{assetName(cleanupVersion): true, manifestName: true, signatureName: true, "LICENSE": true, "THIRD_PARTY.md": true}
-	if plan.tag != "v"+cleanupVersion || plan.preview || len(plan.files) != len(expected) {
-		return zero, nil, errors.New("manual cleanup requires the exact stable portable-only XProxy " + cleanupVersion + " release")
+	expected := map[string]bool{manifestName: true, signatureName: true, "LICENSE": true, "THIRD_PARTY.md": true}
+	exe := plan.localCleanupEXE
+	if releaseSetupOnly(version) {
+		setup := setupAssetName(version)
+		expected[setup], expected[setup+".sig"] = true, true
+		if len(exe) == 0 {
+			return zero, nil, errors.New("manual cleanup requires the exact signed local inner XProxy executable")
+		}
+	} else {
+		if len(exe) != 0 {
+			return zero, nil, errors.New("manual cleanup received an unexpected local-only executable")
+		}
+		expected[assetName(version)] = true
+	}
+	if plan.tag != "v"+version || plan.preview || len(plan.files) != len(expected) {
+		return zero, nil, errors.New("manual cleanup requires the exact stable XProxy " + version + " release")
 	}
 	files := make(map[string][]byte, len(expected))
 	for _, f := range plan.files {
@@ -90,18 +108,20 @@ func cleanupRequirements(plan releasePlan) (cleanupRoleAuthorization, []cleanupM
 		delete(expected, f.name)
 		files[f.name] = f.data
 	}
-	exe := files[assetName(cleanupVersion)]
+	if !releaseSetupOnly(version) {
+		exe = files[assetName(version)]
+	}
 	if len(exe) == 0 || len(exe) > cleanupPayloadLimit ||
 		!bytes.Contains(exe, []byte("--xproxy-legacy-cleanup")) || !bytes.Contains(exe, []byte(cleanupAuth)) {
 		return zero, nil, errors.New("the signed XProxy release does not provide the authorized cleanup entry point")
 	}
 	var m manifest
 	if err := json.Unmarshal(files[manifestName], &m); err != nil ||
-		m.Repo != publisherRepo || m.Version != cleanupVersion || m.Asset != assetName(cleanupVersion) ||
+		m.Repo != publisherRepo || m.Version != version || m.Asset != assetName(version) ||
 		m.OS != "windows" || m.Arch != "amd64" || m.Size != int64(len(exe)) || m.SHA256 != cleanupSHA(exe) {
 		return zero, nil, errors.New("cleanup role and ordinary signed manifest do not match")
 	}
-	role := cleanupRoleAuthorization{1, publisherRepo, cleanupVersion, cleanupRole, cleanupExe, m.SHA256, m.Size}
+	role := cleanupRoleAuthorization{1, publisherRepo, version, cleanupRole, cleanupExe, m.SHA256, m.Size}
 	inputs := []cleanupMember{{m.Asset, exe}, {manifestName, files[manifestName]}, {signatureName, files[signatureName]}}
 	return role, inputs, nil
 }
@@ -199,7 +219,16 @@ func cleanupRenderStage(files []cleanupMember, compressed []byte) ([]byte, error
 		{"@@XPROXY_PAYLOAD_SIZE@@", fmt.Sprint(len(compressed))},
 		{"@@XPROXY_PAYLOAD_SHA256@@", cleanupSHA(compressed)},
 	}
-	stage := strings.ReplaceAll(cleanupStageSource, "\r\n", "\n")
+	// Developer comments explicitly marked #~ are not needed in the signed
+	// stage. Omit only those lines to keep the encoded UAC command small;
+	// preserve executable lines, quoting, and all other whitespace exactly.
+	var compact strings.Builder
+	for _, line := range strings.SplitAfter(strings.ReplaceAll(cleanupStageSource, "\r\n", "\n"), "\n") {
+		if !strings.HasPrefix(strings.TrimLeft(line, " \t"), "#~") {
+			compact.WriteString(line)
+		}
+	}
+	stage := compact.String()
 	for _, m := range markers {
 		if strings.Count(stage, m.token) != 1 {
 			return nil, errors.New("invalid cleanup stage source template")

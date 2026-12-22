@@ -771,6 +771,10 @@ func otherProxyRunning() string {
 }
 
 func checkComponentsInJournal() {
+	if _, err := checkRuntimeWorkspace(false); err != nil {
+		journalLine("Проверка компонентов · "+err.Error(), true)
+		return
+	}
 	if active != nil && active.alive() && active.sitePort != 0 && len(state.Rules) == 0 {
 		log("Проверка компонентов · Xray работает. Режим сайтов не использует сетевой фильтр.")
 		return

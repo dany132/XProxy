@@ -4,8 +4,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"errors"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +17,55 @@ import (
 	"testing"
 	"time"
 )
+
+func TestAppUpdateInstalledStageExtractsOnlyVerifiedSetupPayload(t *testing.T) {
+	payload := appUpdateSetupFixturePE(t, 51)
+	trust, r, setup, _ := appUpdateSetupFixture(t, payload)
+	for _, mode := range []string{"success", "tampered setup", "cancel before extraction", "short setup"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			staged := filepath.Join(dir, appUpdateStagedName)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var last int64
+			verificationCalls := 0
+			client := &http.Client{Transport: appUpdateTestTransport(func(req *http.Request) (*http.Response, error) {
+				if req.URL.String() != appDownloadURL(trust, r.tag, appUpdateSetupAssetName(r.Version)) {
+					t.Fatal("attempt to download raw or a different setup asset")
+				}
+				body := bytes.Clone(setup)
+				if mode == "tampered setup" {
+					body[0] ^= 1
+				} else if mode == "short setup" {
+					body = body[:len(body)-1]
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body)), Header: make(http.Header)}, nil
+			})}
+			err := stageAppUpdateFromSetup(ctx, client, staged, trust, r, func(n int64) { last = n }, func() {
+				verificationCalls++
+				if mode == "cancel before extraction" {
+					cancel()
+				}
+			})
+			if _, e := os.Lstat(filepath.Join(dir, appUpdateSetupPartial)); !os.IsNotExist(e) {
+				t.Fatal("outer executable escaped its protected temporary file", e)
+			}
+			if mode != "success" {
+				if _, e := os.Stat(staged); err == nil || !os.IsNotExist(e) {
+					t.Fatal("unapproved Setup produced a staged payload", err, e)
+				}
+				return
+			}
+			got, readErr := os.ReadFile(staged)
+			if err != nil || readErr != nil || !bytes.Equal(got, payload) || last != int64(len(setup)) || verificationCalls != 1 {
+				t.Fatal("staged image or progress does not match the verified Setup", err, readErr)
+			}
+		})
+	}
+	if err := receiveAppUpdatePayload(context.Background(), nil, trust, r, nil, nil); !errors.Is(err, errAppUpdateSetupRequired) {
+		t.Fatal("Setup-only release entered the historical portable download path", err)
+	}
+}
 
 func TestAppUpdateAtomicReplacementAndRollback(t *testing.T) {
 	dir := t.TempDir()

@@ -487,11 +487,6 @@ func appLegacyCleanupApply(base, stage string, planOnly bool) (text string, err 
 	if err != nil {
 		return "", errors.New("Откройте очистку в той же учётной записи Windows, из которой запущен рабочий стол")
 	}
-	close, err := appSetupIdleGuard(base)
-	if err != nil {
-		return "", err
-	}
-	defer close()
 	paths, err := appLegacyCleanupCorePaths()
 	if err != nil {
 		return "", err
@@ -499,6 +494,17 @@ func appLegacyCleanupApply(base, stage string, planOnly bool) (text string, err 
 	if paths.sid != sid {
 		return "", errStartupIdentityMismatch
 	}
+	var close func()
+	var verifiedProcess appLegacyCleanupVerifiedProcess
+	if planOnly {
+		close, err = appSetupIdleGuard(base)
+	} else {
+		close, verifiedProcess, err = appLegacyCleanupAcquireIdle(base, stage, paths)
+	}
+	if err != nil {
+		return "", err
+	}
+	defer close()
 	profile := appLegacyProfileOps{
 		guard:         func() error { return appLegacyProfileGuard(paths) },
 		disarmStartup: func() error { return appLegacyProfileDisarmStartup(sid) },
@@ -533,8 +539,27 @@ func appLegacyCleanupApply(base, stage string, planOnly bool) (text string, err 
 	}
 	outcome, text, err = appLegacyCleanupRunProfileThenMachine(
 		func() (appLegacyProfileOutcome, error) { return appLegacyProfileExecute(profile) },
-		func() (string, error) { return appLegacyCleanupApplyMachine(base, stage, sid) },
+		func() (string, error) {
+			machineText, machineErr := appLegacyCleanupApplyMachine(base, stage, sid)
+			if e := appLegacyCleanupAllJournalsIdle(paths); e != nil {
+				return machineText, errors.Join(machineErr, e)
+			}
+			var hints []appLegacyPortableRunningHint
+			if verifiedProcess.Path != "" && !strings.EqualFold(verifiedProcess.Path, filepath.Join(base, appUpdateInstalledName)) && !isStartupScheduledCopy(base, verifiedProcess.Path) {
+				hints = []appLegacyPortableRunningHint{{Path: verifiedProcess.Path, Size: verifiedProcess.Size, SHA256: verifiedProcess.SHA256}}
+			}
+			portable, portableErr := appLegacyCleanupRemoveUserPortableCopies(base, stage, sid, hints)
+			machineText += fmt.Sprintf("\nПодтверждённые переносные EXE текущей учётной записи удалены: %d.\n", portable.Removed)
+			if portable.Preserved != 0 || portable.UnverifiedScope || portableErr != nil {
+				machineText += fmt.Sprintf("Переносные EXE сохранены или их область не подтверждена: %d.\n", portable.Preserved)
+				portableErr = errors.Join(errLegacyCleanupComponentsRemaining, portableErr)
+			}
+			return machineText, errors.Join(machineErr, portableErr)
+		},
 	)
+	if verifiedProcess.Path != "" {
+		text = "Работающий XProxy был отключён и завершён перед очисткой.\n" + text
+	}
 	return text, err
 }
 

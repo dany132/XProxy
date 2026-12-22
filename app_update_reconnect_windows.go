@@ -126,6 +126,9 @@ func appUpdateRecoveryGuard(connected, journal, componentPending bool) error {
 }
 
 func captureAppUpdateOrigin(version string) (appUpdateOrigin, error) {
+	if _, err := checkRuntimeWorkspace(false); err != nil {
+		return appUpdateOrigin{}, err
+	}
 	if busy || locked || exitRequested || pendingUpdateStartupCopy.pending() || browserProxyShuttingDown.Load() || !appIsNewer(version, appVersion) {
 		return appUpdateOrigin{}, errors.New("XProxy сейчас выполняет другую операцию или недоступен для обновления")
 	}

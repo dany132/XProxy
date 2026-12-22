@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"xproxy/internal/setupbundle"
@@ -282,6 +283,9 @@ func appSetupPriorVersion(base, dest string, proof func() (appSetupProof, error)
 			}
 		}
 	}
+	if v := appSetupHistoricalPriorVersion(base, dest, trust); v != "" {
+		return v, nil
+	}
 	d, err := os.Open(base)
 	if err != nil {
 		return "", err
@@ -307,6 +311,35 @@ func appSetupPriorVersion(base, dest string, proof func() (appSetupProof, error)
 		}
 	}
 	return "", errors.New("Подпись уже установленной копии не найдена")
+}
+
+func appSetupMatchHistoricalProof(trust appUpdateTrust, proofs []appSetupProof, matchFile func(appReleaseManifest) bool) string {
+	for _, p := range proofs {
+		m, err := verifyAppRelease(trust, p.manifest, p.signature)
+		if err == nil && (m.Version == "0.7.29" || m.Version == "0.7.30") && matchFile(m) {
+			return m.Version
+		}
+	}
+	return ""
+}
+
+// Compatibility only at the canonical, already protected installed path.
+// The detached official pins substitute for a lost ARP/update receipt, not
+// for proof of path, file identity, ownership, or a valid newer offer.
+func appSetupHistoricalPriorVersion(base, dest string, trust appUpdateTrust) string {
+	known, err := appUpdateBasePath()
+	if err != nil || !strings.EqualFold(base, known) || !strings.EqualFold(dest, filepath.Join(known, appUpdateInstalledName)) ||
+		appUpdateProtectedDir(known, false) != nil || appSetupCheckExecutable(dest) != nil {
+		return ""
+	}
+	h, info, closeFile, err := appFullUninstallCoreOpenAccess(dest, false, false, true, true)
+	if err != nil {
+		return ""
+	}
+	defer closeFile()
+	return appSetupMatchHistoricalProof(trust, appLegacyCleanupHistoricalStartupProofs(), func(m appReleaseManifest) bool {
+		return appLegacyCleanupStartupFileMatches(h, info, m)
+	})
 }
 
 func appSetupIsOrdinary(path string) (bool, error) {
@@ -344,6 +377,109 @@ func appSetupIdleGuard(base string) (func(), error) {
 		return nil, errors.New("Остался незавершённый сеанс браузера. Сначала откройте XProxy, дождитесь восстановления, затем выйдите")
 	}
 	return close, nil
+}
+
+var errAppSetupPriorOpen = errors.New("XProxy ещё открыт. Выберите «Выход» в меню значка XProxy рядом с часами, затем запустите Setup снова. Настройки не удалены")
+
+type appSetupPriorWaitOps struct {
+	stop   func()
+	exited func() bool
+	ready  func() error
+	now    func() time.Time
+	wait   func(time.Duration)
+}
+
+// No terminate operation is exposed to Setup. An old GUI's ordinary Stop
+// controls future routing, not permission for Setup to terminate that process.
+func appSetupWaitVerifiedPriorExit(ops appSetupPriorWaitOps) error {
+	if ops.exited() {
+		return nil
+	}
+	if err := ops.ready(); err != nil {
+		ops.stop()
+	}
+	first := ops.now()
+	for {
+		if ops.exited() {
+			return nil
+		}
+		now := ops.now()
+		if err := ops.ready(); err == nil {
+			if !now.Before(first.Add(4 * time.Second)) {
+				return errAppSetupPriorOpen
+			}
+		} else if !now.Before(first.Add(26 * time.Second)) {
+			return errors.Join(errAppSetupPriorOpen, err)
+		}
+		ops.wait(200 * time.Millisecond)
+	}
+}
+
+// Setup-only guard, called exclusively on explicit Review -> Install after
+// the payload is re-verified. A foreign app or pending recovery is not signaled.
+func appSetupInstallIdleGuard(base string) (func(), error) {
+	sid, err := startupUser()
+	if err != nil {
+		return nil, errors.New("Установка остановлена: подтвердите права администратора той же учётной записи Windows. Настройки не изменены")
+	}
+	h, err := mutex()
+	if err == nil {
+		syscall.CloseHandle(syscall.Handle(h))
+		return appSetupIdleGuard(base)
+	}
+	if !errors.Is(err, errXProxyAlreadyRunning) {
+		return appSetupIdleGuard(base)
+	}
+	err = func() error {
+		closeSetup, err := appSetupLock()
+		if err != nil {
+			return err
+		}
+		defer closeSetup()
+		paths, err := appFullUninstallCorePathsNow(false)
+		if err != nil || paths.sid != sid {
+			return errStartupIdentityMismatch
+		}
+		if err := appLegacyCleanupAllJournalsIdle(paths); err != nil {
+			return fmt.Errorf("Сначала отключитесь в прежнем XProxy, дождитесь восстановления и выберите «Выход»: %w", err)
+		}
+		// Read/synchronize access only, never PROCESS_TERMINATE.
+		hwnd, pid, process, _, _, closeGUI, err := appLegacyCleanupOpenRunningGUI(base, "", sid, false)
+		if err != nil {
+			return fmt.Errorf("%w: работающая копия не подтверждена", errAppSetupPriorOpen)
+		}
+		defer closeGUI()
+		sameWindow := func() bool {
+			return appLegacyCleanupWindowPID(hwnd) == pid && appLegacyCleanupVerifyProcessUser(process, pid, sid)
+		}
+		return appSetupWaitVerifiedPriorExit(appSetupPriorWaitOps{
+			stop: func() {
+				if sameWindow() && appLegacyCleanupAllJournalsIdle(paths) == nil {
+					appLegacyCleanupWindowsMessage(hwnd, 0x111, uintptr(idStop))
+				}
+			},
+			exited: func() bool {
+				state, err := syscall.WaitForSingleObject(process, 0)
+				return err == nil && state == 0
+			},
+			ready: func() error {
+				if err := appLegacyCleanupAllJournalsIdle(paths); err != nil {
+					return err
+				}
+				if !sameWindow() || !appLegacyCleanupGUIIdle(hwnd, pid) {
+					return errLegacyCleanupLiveBlocked
+				}
+				return nil
+			},
+			now: time.Now, wait: time.Sleep,
+		})
+	}()
+	if err != nil {
+		return nil, err
+	}
+	// Reacquire the ordinary installation locks and recheck all journals
+	// after any graceful exit; a new running copy cannot be overwritten.
+	return appSetupIdleGuard(base)
 }
 
 func appSetupReadPayload(path string) (*os.File, setupbundle.Contents, appReleaseManifest, error) {
@@ -639,7 +775,7 @@ func appSetupInstallWithWizardOptions(base string, c setupbundle.Contents, m app
 		if e != nil {
 			previous, err := appSetupPriorVersion(base, dest, store.readBinaryProof)
 			if err != nil {
-				return errors.New("Не удалось подтвердить уже установленный XProxy. Обновите установленную копию через «Настройки», затем запустите Setup той же версии")
+				return errors.New("Не удалось подтвердить прежнюю установку XProxy. Сначала штатно удалите её с сохранением настроек. Если штатное удаление не работает, экспортируйте настройки перед использованием отдельного BAT")
 			}
 			if !appIsNewer(m.Version, previous) {
 				return errors.New("Установка не заменит XProxy другой сборкой той же или более старой версии")
@@ -965,7 +1101,7 @@ func appSetupRun() error {
 	_, canLink := appSetupWizardStartMenu(base)
 	info := appSetupWizardInfo{Version: m.Version, Destination: base, StartMenuAvailable: canLink}
 	install := appSetupMakeWizardInstall(path, m, info, appSetupWizardBackend{
-		verify: appSetupReadPayload, idle: appSetupIdleGuard,
+		verify: appSetupReadPayload, idle: appSetupInstallIdleGuard,
 		install: func(base string, c setupbundle.Contents, m appReleaseManifest, options appSetupWizardOptions, report func(appSetupWizardStage)) error {
 			return appSetupInstallWithWizardOptions(base, c, m, appSetupWindowsStore(), options, report)
 		},
@@ -1327,6 +1463,9 @@ func appSetupFinishRemoval(args []string) error {
 		return errors.New("Не подтверждён запрос удаления XProxy")
 	}
 	if _, err := appSetupVerifyFileProof(ownExe, removal); err != nil {
+		return err
+	}
+	if err := appSetupRemoveOwnDirectStartup(); err != nil {
 		return err
 	}
 	detached, err := appSetupRemoveOwned(base, stage, appSetupWindowsStore())

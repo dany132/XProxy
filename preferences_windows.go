@@ -30,8 +30,8 @@ const idAutoConnect = 225
 const idDNSSettings = 226
 const idCheckRoute = 363
 
-var startupOn, startupStatusKnown bool
-var startupStatusResults = make(chan bool, 1)
+var startupOn, startupPreviousTarget, startupStatusKnown bool
+var startupStatusResults = make(chan startupDisplayState, 1)
 
 const wmStartupState = 0x8005
 const wmUpdateStartupCopy = 0x8006
@@ -39,8 +39,8 @@ const wmUpdateStartupCopy = 0x8006
 var pendingUpdateStartupCopy updateStartupCopyTask
 
 func queryStartupStatus() {
-	if on, err := startupEnabled(); err == nil {
-		startupStatusResults <- on
+	if state, err := readStartupDisplayState(); err == nil {
+		startupStatusResults <- state
 		call("PostMessageW", win, wmStartupState, 0, 0)
 	}
 }
@@ -62,6 +62,7 @@ func finishUpdateStartupCopy() bool {
 	}
 	if r.known {
 		startupOn, startupStatusKnown = r.enabled, true
+		startupPreviousTarget = r.enabled && errors.Is(r.err, errStartupPreviousTarget)
 	}
 	if r.err != nil {
 		if errors.Is(r.err, errStartupTaskUnconfirmed) {
@@ -215,10 +216,24 @@ func drawMenuItem(d *drawItem) {
 	}
 }
 
+func startupSettingsMenuItem(enabled, previousTarget bool) menuItem {
+	if enabled && previousTarget {
+		return item(idAutoStart, "Отключить старый автозапуск XProxy")
+	}
+	return checked(idAutoStart, "Запускать при входе в Windows", enabled)
+}
+
 func settingsMenuItems() []menuItem {
+	if settingsCheckpointBlocked {
+		exporter := item(idExport, "Экспорт настроек")
+		if busy {
+			exporter.flags |= 3
+		}
+		return []menuItem{exporter, item(idHelp, "Справка"), item(idTrayExit, "Выход")}
+	}
 	unavailable := locked || busy
 	startupCopyPending := pendingUpdateStartupCopy.pending()
-	auto := checked(idAutoStart, "Запускать при входе в Windows", startupOn)
+	auto := startupSettingsMenuItem(startupOn, startupPreviousTarget)
 	if unavailable || startupCopyPending {
 		auto.flags |= 3
 	}
@@ -263,7 +278,11 @@ func settingsMenu() {
 	var bounds windowRect
 	call("GetWindowRect", controls[idSettings], uintptr(unsafe.Pointer(&bounds)))
 	items := settingsMenuItems()
-	switch id := openMenuAligned(bounds.right, bounds.bottom+6, 0x08, items); id {
+	id := openMenuAligned(bounds.right, bounds.bottom+6, 0x08, items)
+	if appLegacyCleanupExitRequested {
+		return
+	}
+	switch id {
 	case idAutoStart:
 		if pendingUpdateStartupCopy.pending() {
 			return

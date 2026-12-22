@@ -1238,3 +1238,56 @@ func TestAppSetupWizardRefusesChangedPayloadAndDoesNotMaskPartialFailure(t *test
 		})
 	}
 }
+
+func TestAppSetupHistoricalPriorRequiresExactSupportedSignedBinary(t *testing.T) {
+	priv := appSetupFixtureTrust(t)
+	trust, err := configuredAppUpdate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe := appSetupFixturePE(t, pe.IMAGE_FILE_MACHINE_AMD64, 1)
+	exePath := filepath.Join(t.TempDir(), "prior.exe")
+	if err = os.WriteFile(exePath, exe, 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(exePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := appSetupFixtureManifest(exe)
+	pins := func(v string) appSetupProof {
+		m := manifest
+		m.Version, m.Asset = v, appReleaseAssetName(v)
+		raw, sig := appSetupFixtureProof(t, priv, m)
+		return appSetupProof{raw, sig}
+	}
+	match := func(m appReleaseManifest) bool { return validateAppUpdateFile(f, m) == nil }
+	for _, v := range []string{"0.7.29", "0.7.30"} {
+		if got := appSetupMatchHistoricalProof(trust, []appSetupProof{pins(v)}, match); got != v {
+			t.Fatalf("signed historical %s rejected: %q", v, got)
+		}
+	}
+	if got := appSetupMatchHistoricalProof(trust, []appSetupProof{pins("0.7.28")}, match); got != "" {
+		t.Fatal("unreviewed old release accepted")
+	}
+	bad := pins("0.7.30")
+	bad.signature[0] ^= 1
+	if got := appSetupMatchHistoricalProof(trust, []appSetupProof{bad}, match); got != "" {
+		t.Fatal("changed detached signature accepted")
+	}
+	if err = f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	exe[len(exe)-1] ^= 1
+	if err = os.WriteFile(exePath, exe, 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, err = os.Open(exePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if got := appSetupMatchHistoricalProof(trust, []appSetupProof{pins("0.7.30")}, match); got != "" {
+		t.Fatal("changed old bytes accepted")
+	}
+}

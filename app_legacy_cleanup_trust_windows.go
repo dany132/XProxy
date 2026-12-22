@@ -107,6 +107,18 @@ func appLegacyCleanupSafeFailure(err error) string {
 		return "Не подтверждены владелец или права записи XProxy в реестре Windows. Запись оставлена."
 	case errors.Is(err, errLegacyCleanupRegistryProof):
 		return "Не совпали поля или подписанные данные записи XProxy в реестре Windows. Запись оставлена."
+	case errors.Is(err, errLegacyCleanupComponentPending):
+		return "Незавершённое обновление XProxy не позволяет безопасно продолжить. Журнал и файлы сохранены."
+	case errors.Is(err, errLegacyCleanupFilterPending):
+		return "Сохранился журнал сетевого фильтра ProxiFyre. Исходные настройки не удалены: требуется штатное восстановление соединения."
+	case errors.Is(err, errLegacyCleanupBrowserPending):
+		return "Не подтверждено восстановление прежнего прокси Windows. Журнал и настройки сохранены."
+	case errors.Is(err, errLegacyCleanupLiveUnknown), errors.Is(err, errXProxyAlreadyRunning):
+		return "Не подтверждён запущенный XProxy этой учётной записи. Чужие процессы не завершены."
+	case errors.Is(err, errLegacyCleanupLegacyExit):
+		return "Старая версия XProxy не умеет подтверждать автоматический выход. Выйдите через меню значка рядом с часами и снова запустите очиститель."
+	case errors.Is(err, errLegacyCleanupLiveBlocked):
+		return "Подтверждённый XProxy не успел отключиться или завершиться. Файлы не удалены принудительно."
 	case strings.Contains(s, "журнал") || strings.Contains(s, "восстановлен") || strings.Contains(s, "xproxy работает"):
 		return "Сначала отключитесь и выйдите из XProxy. Если требуется, завершите штатное восстановление соединения."
 	case errors.Is(err, errLegacyCleanupProfileRemaining):

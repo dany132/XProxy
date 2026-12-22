@@ -69,11 +69,15 @@ func trayMenuAt(pt point) {
 	if active != nil || hasJournal() {
 		route = item(idStop, "Отключить")
 	}
-	if busy && !(route.id == idStop && siteApplyCancel != nil && !siteApplyStopRequested) ||
+	if settingsCheckpointBlocked || busy && !(route.id == idStop && siteApplyCancel != nil && !siteApplyStopRequested) ||
 		route.id == idStart && (locked || !state.hasRoutes() || globalServer(state) == "") {
 		route.flags = 3
 	}
-	switch id := openNativeTrayMenu(pt, []menuItem{item(idTrayOpen, "Открыть XProxy"), route, {flags: 0x800}, item(idTrayExit, "Выход")}); id {
+	id := openNativeTrayMenu(pt, []menuItem{item(idTrayOpen, "Открыть XProxy"), route, {flags: 0x800}, item(idTrayExit, "Выход")})
+	if appLegacyCleanupExitRequested {
+		return
+	}
+	switch id {
 	case idTrayOpen:
 		showMainWindow()
 	case idTrayExit:

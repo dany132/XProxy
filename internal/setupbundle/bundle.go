@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 )
 
@@ -16,8 +17,16 @@ const MaxEXE = 96 << 20
 const MaxManifest = 8192
 const MaxSignature = 256
 const footerSize = 8 + 4*8
+const MinBundle = 2*1024 + 2 + footerSize
+const MaxBundle = 2*MaxEXE + MaxManifest + MaxSignature + footerSize
 
 var magic = [8]byte{'X', 'P', 'S', 'E', 'T', 'U', 'P', 1}
+
+// SignaturePayload is the public signed envelope for the entire Setup file.
+// The digest is computed by the caller over exactly size file bytes.
+func SignaturePayload(repo, version string, size int64, digest [32]byte) []byte {
+	return []byte(fmt.Sprintf("XProxy Setup v1\n%s\n%s\n%d\n%x\n", repo, version, size, digest))
+}
 
 // Read returns only bounded readers into the bundle. Signature and executable
 // identity still need to be verified by the caller before any writes.
@@ -33,7 +42,7 @@ func valid(stub, exe, manifest, sig uint64) bool {
 func Read(r io.ReaderAt, size int64) (Contents, error) {
 	var result Contents
 	fail := errors.New("malformed XProxy Setup bundle")
-	if size < footerSize || size > 2*MaxEXE+MaxManifest+MaxSignature+footerSize {
+	if size < MinBundle || size > MaxBundle {
 		return result, fail
 	}
 	var footer [footerSize]byte

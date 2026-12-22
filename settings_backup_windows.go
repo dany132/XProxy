@@ -619,13 +619,47 @@ func snapshotSettingsBeforeUpdate(version string) error {
 // When a pre-update snapshot exists for this exact version, verify it instead
 // of overwriting it with accidentally changed data.
 func checkpointSettingsOnLaunch() error {
+	_, err := checkpointSettingsOnLaunchMode(false)
+	return err
+}
+
+type settingsReadOnlySnapshot struct {
+	profile State
+	prefs   preferences
+}
+
+// Permit inspection/export only on an ordinary launch, and only if the
+// already authenticated primary profile and preferences passed validation.
+// The updater keeps its original fail-closed handshake/rollback behavior.
+func checkpointSettingsOnLaunchMode(readOnlyOnMetadataError bool) (*settingsReadOnlySnapshot, error) {
 	localSettingsMu.Lock()
 	defer localSettingsMu.Unlock()
 	p, sid, err := verifiedSettingsPairLocked()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	root := localDir()
+	err = checkpointSettingsPairLocked(root, sid, p)
+	if err == nil || !readOnlyOnMetadataError || !p.Profiles.Present {
+		return nil, err
+	}
+	confirmedSID, confirmedRoot, idErr := verifiedStateIdentity()
+	g := localSettingsGuardFor(root)
+	if idErr != nil || confirmedSID != sid || !strings.EqualFold(confirmedRoot, root) || g == nil || g.sid != sid {
+		return nil, err
+	}
+	profile, profileErr := decodeLocalProfile(p.Profiles)
+	prefs, prefsErr := decodeLocalPrefs(p.Preferences, prefs)
+	if profileErr != nil || prefsErr != nil {
+		return nil, err
+	}
+	// Do not adopt a newer primary or mark the failed checkpoint current.
+	// No profile/preference mutation can use this in-memory snapshot.
+	g.blocked = true
+	return &settingsReadOnlySnapshot{profile: profile, prefs: prefs}, err
+}
+
+func checkpointSettingsPairLocked(root, sid string, p localSettingsPair) error {
 	m, exists, err := readSettingsVersion(root, sid)
 	if err != nil {
 		return errSettingsBackup

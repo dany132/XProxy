@@ -43,10 +43,10 @@ type appUpdatePortableFileIdentity struct {
 	SHA               [sha256.Size]byte
 }
 
-type appUpdatePortableProof struct{ Manifest, Signature []byte }
-
 var appUpdatePortableCurrentProof *appUpdatePortableProof
 var appUpdatePortableLaunchIdentity *appUpdatePortableFileIdentity
+var appUpdatePortableLaunchProblem error // fixed user-safe category only; never the original path/token error
+var errPortableLinkedWrongUser = errors.New("ограниченный токен другого пользователя Windows")
 
 type appUpdatePortablePlan struct {
 	Target, Parent, SID string
@@ -129,7 +129,7 @@ func appUpdatePortableLinkedToken() (syscall.Token, string, error) {
 	}()
 	got, err := appUpdatePortableTokenSID(linked)
 	if err != nil || got != sid {
-		return 0, "", errors.New("ограниченный токен другого пользователя Windows")
+		return 0, "", errPortableLinkedWrongUser
 	}
 	var e uint32
 	if err = syscall.GetTokenInformation(linked, tokenElevation, (*byte)(unsafe.Pointer(&e)), 4, &n); err != nil || e != 0 {
@@ -152,11 +152,18 @@ func appUpdateWithPortableToken(expectedSID string, fn func(string) error) error
 	if expectedSID != "" && sid != expectedSID {
 		return errors.New("учётная запись обновления изменилась")
 	}
+	_, err = appUpdateRunWithPortableToken(token, sid, fn)
+	return err
+}
+
+// entered marks callback execution, not filesystem success; it prevents
+// switching tokens after a mutation may already have started.
+func appUpdateRunWithPortableToken(token syscall.Token, sid string, fn func(string) error) (entered bool, err error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	ok, _, e := appUpdateSecurity.NewProc("ImpersonateLoggedOnUser").Call(uintptr(token))
 	if ok == 0 {
-		return fmt.Errorf("не удалось ограничить права записи: %w", e)
+		return false, fmt.Errorf("не удалось ограничить права записи: %w", e)
 	}
 	defer func() {
 		ok, _, _ := appUpdateSecurity.NewProc("RevertToSelf").Call()
@@ -166,7 +173,7 @@ func appUpdateWithPortableToken(expectedSID string, fn func(string) error) error
 			os.Exit(1)
 		}
 	}()
-	return fn(sid)
+	return true, fn(sid)
 }
 
 // Pin every directory component against rename/delete until the handle-based
@@ -335,23 +342,26 @@ func appUpdatePortableVerifyProof(proof appUpdatePortableProof, version string, 
 	if e != nil {
 		return e
 	}
-	m, e := verifyAppRelease(trust, proof.Manifest, proof.Signature)
-	if e != nil || m.Version != version || m.Size != id.Size || !strings.EqualFold(m.SHA256, hex.EncodeToString(id.SHA[:])) {
-		return errors.New("исходный portable EXE не совпадает с подписанным выпуском")
-	}
-	return nil
+	return verifyAppUpdatePortableProof(trust, proof, version, &appUpdatePortableProofIdentity{Size: id.Size, SHA: id.SHA})
 }
 
 func initializeAppUpdatePortableLaunchIdentity() {
 	appUpdatePortableLaunchIdentity = nil
+	appUpdatePortableLaunchProblem = nil
 	if appUpdatePortableOriginPath != "" {
 		return
 	}
 	base, e := appUpdateBasePath()
-	if e != nil || appUpdateModeForExecutable(ownExe, base) != appUpdatePortableMode || isStartupScheduledCopy(base, ownExe) {
+	if e != nil {
+		appUpdatePortableLaunchProblem = errAppPortableUpdateLaunchPath
 		return
 	}
-	_ = appUpdateWithPortableToken("", func(_ string) error {
+	if appUpdateModeForExecutable(ownExe, base) != appUpdatePortableMode || isStartupScheduledCopy(base, ownExe) {
+		return
+	}
+	problem := errAppPortableUpdateLaunchAccount
+	e = appUpdateWithPortableUpdaterToken("", func(_ string) error {
+		problem = errAppPortableUpdateLaunchPath
 		pinned, e := appUpdatePortablePinParents(ownExe)
 		if e != nil {
 			return e
@@ -369,52 +379,59 @@ func initializeAppUpdatePortableLaunchIdentity() {
 		if !appUpdatePortableCanonicalDOS(syscall.Handle(f.Fd()), ownExe) {
 			return errors.New("исходный путь не подтверждён")
 		}
+		problem = errAppPortableUpdateLaunched
 		id, e := appUpdatePortableIdentity(f)
 		if e == nil {
 			appUpdatePortableLaunchIdentity = &id
 		}
 		return e
 	})
+	if e != nil {
+		appUpdatePortableLaunchProblem = problem
+	}
 }
 
 func captureAppUpdatePortablePlan() (appUpdatePortablePlan, error) {
 	out := appUpdatePortablePlan{Target: appUpdatePortableTarget(), Parent: ownExe}
+	if base, e := appUpdateBasePath(); e == nil && appUpdatePortableOriginPath == "" && isStartupScheduledCopy(base, ownExe) {
+		return out, errAppPortableUpdateOrigin
+	}
+	if strings.EqualFold(out.Target, ownExe) && appUpdatePortableLaunchProblem != nil {
+		return out, appUpdatePortableLaunchProblem
+	}
 	if appUpdatePortableCurrentProof == nil {
-		return out, errors.New("нет подписанного описания текущей версии")
+		return out, errAppPortableUpdateProof
 	}
 	out.Proof = *appUpdatePortableCurrentProof
-	if base, e := appUpdateBasePath(); e == nil && appUpdatePortableOriginPath == "" && isStartupScheduledCopy(base, ownExe) {
-		return out, errors.New("запустите XProxy из его исходной переносной папки, адрес которой не подтверждён")
-	}
-	err := appUpdateWithPortableToken("", func(sid string) error {
+	err := appUpdateWithPortableUpdaterToken("", func(sid string) error {
 		out.SID = sid
 		pinned, err := appUpdatePortablePinParents(out.Target)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errAppPortableUpdatePath, err)
 		}
 		defer appUpdatePortableCloseParents(pinned)
 		physical, e := appUpdatePortablePhysicalParent(pinned)
 		if e != nil {
-			return e
+			return fmt.Errorf("%w: %w", errAppPortableUpdatePath, e)
 		}
 		target, err := appUpdatePortableOpenOriginal(physical+"\\"+filepath.Base(out.Target), true)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errAppPortableUpdatePath, err)
 		}
 		defer target.Close()
 		if !appUpdatePortableCanonicalDOS(syscall.Handle(target.Fd()), out.Target) {
-			return errors.New("исходный путь EXE не подтверждён")
+			return errAppPortableUpdatePath
 		}
 		out.Identity, err = appUpdatePortableIdentity(target)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errAppPortableUpdatePath, err)
 		}
 		if e := appUpdatePortableVerifyProof(out.Proof, appVersion, out.Identity); e != nil {
 			return e
 		}
 		if strings.EqualFold(out.Target, ownExe) {
 			if appUpdatePortableLaunchIdentity == nil || *appUpdatePortableLaunchIdentity != out.Identity {
-				return errors.New("исходный EXE не совпадает с файлом при запуске")
+				return errAppPortableUpdateLaunched
 			}
 		}
 		if !strings.EqualFold(out.Target, ownExe) {
@@ -422,17 +439,20 @@ func captureAppUpdatePortablePlan() (appUpdatePortablePlan, error) {
 			// user-controlled path. It must still be byte-identical to this image.
 			f, e := os.Open(ownExe)
 			if e != nil {
-				return e
+				return fmt.Errorf("%w: %w", errAppPortableUpdateLaunched, e)
 			}
 			defer f.Close()
 			h := sha256.New()
 			n, e := io.Copy(h, io.LimitReader(f, appUpdateMaxBinary+1))
 			if e != nil || n <= 0 || n > appUpdateMaxBinary || !bytes.Equal(h.Sum(nil), out.Identity.SHA[:]) {
-				return errors.New("исходный portable EXE уже отличается от запущенной версии")
+				return errAppPortableUpdateLaunched
 			}
 		}
 		return nil
 	})
+	if err != nil && out.SID == "" {
+		err = fmt.Errorf("%w: %w", errAppPortableUpdateAccount, err)
+	}
 	return out, err
 }
 
@@ -928,7 +948,7 @@ func runAppUpdatePortableInstaller(args []string) error {
 		return errors.New("не завершено восстановление прежнего соединения")
 	}
 	var txn *appUpdatePortableTxn
-	err = appUpdateWithPortableToken(v.Plan.SID, func(_ string) error {
+	err = appUpdateWithPortableUpdaterToken(v.Plan.SID, func(_ string) error {
 		var e error
 		txn, e = appUpdatePortablePrepareTransaction(v.Plan, ownExe, m)
 		return e
@@ -939,12 +959,12 @@ func runAppUpdatePortableInstaller(args []string) error {
 	defer txn.close()
 	ready, exited, err := appUpdatePortableRestart(ownExe, v)
 	if ready {
-		return appUpdateWithPortableToken(v.Plan.SID, func(_ string) error { return txn.commit() })
+		return appUpdateWithPortableUpdaterToken(v.Plan.SID, func(_ string) error { return txn.commit() })
 	}
 	if !exited {
 		return fmt.Errorf("новый XProxy ещё работает, готовность не подтверждена; резервная копия: %s: %w", txn.backup, err)
 	}
-	rb := appUpdateWithPortableToken(v.Plan.SID, func(_ string) error { return txn.rollback() })
+	rb := appUpdateWithPortableUpdaterToken(v.Plan.SID, func(_ string) error { return txn.rollback() })
 	if rb != nil {
 		return fmt.Errorf("не удалось запустить новую версию; резервная копия: %s; %v", txn.backup, rb)
 	}

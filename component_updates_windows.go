@@ -93,8 +93,20 @@ func componentUpdateMenuLabel() string {
 }
 
 func startComponentUpdateCheck(manual bool) {
+	if appLegacyCleanupExitRequested {
+		return
+	}
 	defer renderComponentOverview()
 	if componentCheckPending {
+		return
+	}
+	if _, err := checkRuntimeWorkspace(false); err != nil {
+		if manual {
+			componentInstallOverviewStatus = err.Error()
+		} else {
+			pendingStartupUpdateNotice.recordComponents("", "")
+			finishStartupUpdateNotice(false)
+		}
 		return
 	}
 	componentCheckPending = true
@@ -623,6 +635,9 @@ func undoComponentUpdate() {
 		return
 	}
 	task(func() taskResult {
+		if _, err := checkRuntimeWorkspace(false); err != nil {
+			return taskResult{err: err}
+		}
 		if err := revertComponentCore(); err != nil {
 			return taskResult{err: err}
 		}

@@ -6,6 +6,8 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"debug/pe"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -22,6 +24,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"xproxy/internal/setupbundle"
 )
 
 func appUpdateTestSigned(t *testing.T, data []byte) (appUpdateTrust, ed25519.PrivateKey, appReleaseManifest, []byte, []byte) {
@@ -171,9 +175,7 @@ func TestXProxyNonAdjacentReleaseSelection(t *testing.T) {
 			names = append(names, appReleaseAssetName(version))
 		}
 		for _, name := range names {
-			r.Assets = append(r.Assets, struct {
-				Name string `json:"name"`
-			}{name})
+			r.Assets = append(r.Assets, appGitHubAsset{Name: name})
 		}
 		return r
 	}
@@ -252,9 +254,7 @@ func TestXProxyStableReleaseChannelSelection(t *testing.T) {
 			names = append(names, appReleaseAssetName(version))
 		}
 		for _, name := range names {
-			r.Assets = append(r.Assets, struct {
-				Name string `json:"name"`
-			}{name})
+			r.Assets = append(r.Assets, appGitHubAsset{Name: name})
 		}
 		return r
 	}
@@ -340,6 +340,236 @@ func TestXProxyStableReleaseChannelSelection(t *testing.T) {
 				t.Fatalf("requests %v, want %v", got, want)
 			}
 		})
+	}
+}
+
+func appUpdateSetupFixturePE(t *testing.T, marker byte) []byte {
+	t.Helper()
+	img := make([]byte, 2048)
+	copy(img, "MZ")
+	binary.LittleEndian.PutUint32(img[0x3c:], 0x80)
+	copy(img[0x80:], "PE\x00\x00")
+	opt := pe.OptionalHeader64{Magic: 0x20b, SizeOfImage: 4096, SizeOfHeaders: 512, FileAlignment: 512,
+		SectionAlignment: 4096, Subsystem: 2, NumberOfRvaAndSizes: 16}
+	var out bytes.Buffer
+	if err := binary.Write(&out, binary.LittleEndian, pe.FileHeader{
+		Machine: pe.IMAGE_FILE_MACHINE_AMD64, SizeOfOptionalHeader: uint16(binary.Size(opt)),
+		Characteristics: pe.IMAGE_FILE_EXECUTABLE_IMAGE,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := binary.Write(&out, binary.LittleEndian, opt); err != nil {
+		t.Fatal(err)
+	}
+	copy(img[0x84:], out.Bytes())
+	img[len(img)-1] = marker
+	return img
+}
+
+func appUpdateSetupFixture(t *testing.T, inner []byte) (appUpdateTrust, appRelease, []byte, func([]byte) []byte) {
+	t.Helper()
+	trust, key, m, _, _ := appUpdateTestSigned(t, inner)
+	t.Cleanup(func() { clear(key) })
+	const version = "0.7.32"
+	m.Version, m.Asset = version, appReleaseAssetName(version)
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := []byte(hex.EncodeToString(ed25519.Sign(key, raw)) + "\n")
+	stub := appUpdateSetupFixturePE(t, 19)
+	var bundle bytes.Buffer
+	if err := setupbundle.Write(&bundle, bytes.NewReader(stub), bytes.NewReader(inner), int64(len(stub)), int64(len(inner)), raw, sig); err != nil {
+		t.Fatal(err)
+	}
+	sign := func(body []byte) []byte {
+		// Construct the established public signing format independently of
+		// SignaturePayload, so the builder/verifier contract is tested too.
+		payload := []byte(fmt.Sprintf("XProxy Setup v1\n%s\n%s\n%d\n%x\n", trust.repo, version, len(body), sha256.Sum256(body)))
+		return []byte(hex.EncodeToString(ed25519.Sign(key, payload)) + "\n")
+	}
+	data := bundle.Bytes()
+	r := appRelease{appReleaseManifest: m, tag: "v" + version, manifest: raw, signature: sig, setupSize: int64(len(data)), setupSignature: sign(data)}
+	return trust, r, data, sign
+}
+
+func TestXProxySetupOnlyDiscoveryUsesSignedSmallMetadata(t *testing.T) {
+	trust, r, setup, _ := appUpdateSetupFixture(t, appUpdateSetupFixturePE(t, 23))
+	const current = "0.7.31"
+	asset := appUpdateSetupAssetName(r.Version)
+	for _, name := range []string{"valid", "raw-only", "missing detached proof", "missing inner proof", "over limit", "duplicate setup", "bad setup proof"} {
+		t.Run(name, func(t *testing.T) {
+			assets := []appGitHubAsset{{Name: appUpdateManifestAsset}, {Name: appUpdateSignatureAsset}}
+			setupFile := appGitHubAsset{Name: asset, Size: int64(len(setup))}
+			proof := appGitHubAsset{Name: asset + ".sig"}
+			switch name {
+			case "raw-only":
+				assets = append(assets, appGitHubAsset{Name: r.Asset, Size: r.Size})
+			case "missing detached proof":
+				assets = append(assets, setupFile)
+			case "missing inner proof":
+				assets = append(assets[:1], setupFile, proof)
+			case "over limit":
+				setupFile.Size = setupbundle.MaxBundle + 1
+				assets = append(assets, setupFile, proof)
+			case "duplicate setup":
+				assets = append(assets, setupFile, setupFile, proof)
+			default:
+				assets = append(assets, setupFile, proof)
+			}
+			list, err := json.Marshal([]appGitHubRelease{{Tag: r.tag, Assets: assets}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			api := "https://api.github.com/repos/" + trust.repo + "/releases?per_page=30"
+			files := map[string][]byte{api: list}
+			if name == "valid" || name == "bad setup proof" {
+				files[appDownloadURL(trust, r.tag, appUpdateManifestAsset)] = r.manifest
+				files[appDownloadURL(trust, r.tag, appUpdateSignatureAsset)] = r.signature
+				files[appDownloadURL(trust, r.tag, proof.Name)] = r.setupSignature
+				if name == "bad setup proof" {
+					files[appDownloadURL(trust, r.tag, proof.Name)] = []byte("not a detached signature")
+				}
+			}
+			var mu sync.Mutex
+			called := 0
+			client := &http.Client{Transport: appUpdateTestTransport(func(req *http.Request) (*http.Response, error) {
+				mu.Lock()
+				called++
+				mu.Unlock()
+				if content, ok := files[req.URL.String()]; ok {
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(content)), ContentLength: int64(len(content)), Header: make(http.Header)}, nil
+				}
+				t.Errorf("discovery requested an unexpected file: %s", req.URL.Path)
+				return nil, errors.New("unexpected request")
+			})}
+			got, err := checkAppRelease(context.Background(), client, trust, current)
+			if name == "valid" {
+				if err != nil || got == nil || got.appReleaseManifest != r.appReleaseManifest || got.downloadSize() != int64(len(setup)) || !bytes.Equal(got.setupSignature, r.setupSignature) {
+					t.Fatalf("signed Setup-only release not selected: %v", err)
+				}
+			} else if got != nil || (name == "bad setup proof") != (err != nil) {
+				t.Fatalf("invalid Setup-only release result: %v", err)
+			}
+			if called != len(files) {
+				t.Fatalf("metadata requests = %d, want %d", called, len(files))
+			}
+		})
+	}
+}
+
+func TestXProxySetupBundleRequiresBothExactSignaturesAndInnerPE(t *testing.T) {
+	exe := appUpdateSetupFixturePE(t, 23)
+	trust, r, setup, sign := appUpdateSetupFixture(t, exe)
+	for _, name := range []string{"valid", "altered outer", "altered signed inner", "altered signed envelope", "altered signed footer", "wrong API size", "non PE"} {
+		t.Run(name, func(t *testing.T) {
+			trust, r, setup := trust, r, bytes.Clone(setup)
+			switch name {
+			case "altered outer":
+				setup[0] ^= 1
+			case "altered signed inner":
+				setup[2048+len(exe)-1] ^= 1
+				r.setupSignature = sign(setup)
+			case "altered signed envelope":
+				setup[2048+len(exe)+len(r.manifest)-1] ^= 1
+				r.setupSignature = sign(setup)
+			case "altered signed footer":
+				setup[len(setup)-1] ^= 1
+				r.setupSignature = sign(setup)
+			case "wrong API size":
+				r.setupSize++
+			case "non PE":
+				trust, r, setup, _ = appUpdateSetupFixture(t, bytes.Repeat([]byte{25}, len(exe)))
+			}
+			f, err := os.CreateTemp(t.TempDir(), "setup")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			if _, err := f.Write(setup); err != nil {
+				t.Fatal(err)
+			}
+			got, err := verifiedAppUpdateSetupPayload(f, trust, r)
+			if name != "valid" {
+				if err == nil || got != nil {
+					t.Fatal("unverified Setup downloaded as an update")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			content, err := io.ReadAll(got)
+			if err != nil || !bytes.Equal(content, exe) {
+				t.Fatal("verified reader did not return precisely the inner PE", err)
+			}
+		})
+	}
+}
+
+func TestXProxySetupMetadataDownloadsOverlap(t *testing.T) {
+	trust, r, setup, _ := appUpdateSetupFixture(t, appUpdateSetupFixturePE(t, 3))
+	asset := appUpdateSetupAssetName(r.Version)
+	list, err := json.Marshal([]appGitHubRelease{{Tag: r.tag, Assets: []appGitHubAsset{
+		{Name: appUpdateManifestAsset}, {Name: appUpdateSignatureAsset},
+		{Name: asset, Size: int64(len(setup))}, {Name: asset + ".sig"},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string][]byte{
+		appDownloadURL(trust, r.tag, appUpdateManifestAsset):  r.manifest,
+		appDownloadURL(trust, r.tag, appUpdateSignatureAsset): r.signature,
+		appDownloadURL(trust, r.tag, asset+".sig"):            r.setupSignature,
+	}
+	started, release := make(chan string, 3), make(chan struct{})
+	client := &http.Client{Transport: appUpdateTestTransport(func(req *http.Request) (*http.Response, error) {
+		body := list
+		if req.URL.Host != "api.github.com" {
+			var ok bool
+			body, ok = files[req.URL.String()]
+			if !ok {
+				return nil, errors.New("unexpected request during metadata check")
+			}
+			started <- req.URL.String()
+			select {
+			case <-release:
+			case <-req.Context().Done():
+				return nil, req.Context().Err()
+			}
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body)), Header: make(http.Header)}, nil
+	})}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		got, err := checkAppRelease(ctx, client, trust, "0.7.31")
+		if got == nil && err == nil {
+			err = errors.New("release not selected")
+		}
+		done <- err
+	}()
+	seen := map[string]bool{}
+	for range files {
+		select {
+		case name := <-started:
+			seen[name] = true
+		case <-ctx.Done():
+			t.Fatal("one blocked metadata request delayed starting its siblings")
+		}
+	}
+	close(release)
+	if len(seen) != len(files) {
+		t.Fatal("missing or duplicate metadata request")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("metadata check did not finish")
 	}
 }
 
@@ -536,3 +766,117 @@ func TestXProxyBinaryDownloadRejectsWrongLengthAndWriteError(t *testing.T) {
 type appUpdateFailWriter struct{}
 
 func (appUpdateFailWriter) Write([]byte) (int, error) { return 0, errors.New("fixture write failure") }
+
+func TestXProxyPortableProofGetsSeparateBudgetAfterReleaseCheck(t *testing.T) {
+	body := bytes.Repeat([]byte{7}, 2048)
+	trust, _, m, raw, sig := appUpdateTestSigned(t, body)
+	id := &appUpdatePortableProofIdentity{Size: m.Size, SHA: sha256.Sum256(body)}
+	latest := &appRelease{appReleaseManifest: appReleaseManifest{Version: "0.7.30"}}
+	var latestCtx context.Context
+	release, proof, releaseErr, proofErr := checkAppUpdateAndPortableProof(context.Background(), 5*time.Millisecond, time.Second,
+		trust, m.Version, nil, id, func(ctx context.Context) (*appRelease, error) {
+			// A fully read release can finish validation at its deadline.
+			latestCtx = ctx
+			<-ctx.Done()
+			return latest, nil
+		}, func(ctx context.Context) (*appUpdatePortableProof, error) {
+			if latestCtx == nil || !errors.Is(latestCtx.Err(), context.DeadlineExceeded) || ctx.Err() != nil || latestCtx == ctx {
+				t.Fatalf("current proof did not have a fresh context: prior=%v current=%v", latestCtx, ctx.Err())
+			}
+			return &appUpdatePortableProof{raw, sig}, nil
+		})
+	if release != latest || releaseErr != nil || proofErr != nil || proof == nil || !bytes.Equal(proof.Signature, sig) {
+		t.Fatalf("valid proof was lost after latest check used its budget: release=%v proof=%v errors=%v,%v", release != nil, proof != nil, releaseErr, proofErr)
+	}
+}
+
+func TestXProxyPortableProofTimeoutDoesNotInvalidateLatestRelease(t *testing.T) {
+	body := bytes.Repeat([]byte{7}, 2048)
+	trust, _, m, raw, sig := appUpdateTestSigned(t, body)
+	id := &appUpdatePortableProofIdentity{Size: m.Size, SHA: sha256.Sum256(body)}
+	latest := &appRelease{appReleaseManifest: appReleaseManifest{Version: "0.7.30"}}
+	release, proof, releaseErr, proofErr := checkAppUpdateAndPortableProof(context.Background(), time.Second, 5*time.Millisecond,
+		trust, m.Version, nil, id, func(context.Context) (*appRelease, error) { return latest, nil },
+		func(ctx context.Context) (*appUpdatePortableProof, error) {
+			<-ctx.Done()
+			// Even a callback erroneously returning success after timeout is not accepted.
+			return &appUpdatePortableProof{raw, sig}, nil
+		})
+	if release != latest || releaseErr != nil || proof != nil || !errors.Is(proofErr, errAppPortableUpdateProofTimeout) {
+		t.Fatalf("timeout should permit verified manual mode only: release=%v proof=%v errors=%v,%v", release != nil, proof != nil, releaseErr, proofErr)
+	}
+}
+
+func TestXProxyPortableProofCacheRequiresSignedLaunchIdentity(t *testing.T) {
+	body := bytes.Repeat([]byte{7}, 2048)
+	trust, key, m, raw, sig := appUpdateTestSigned(t, body)
+	good := appUpdatePortableProof{raw, sig}
+	id := appUpdatePortableProofIdentity{Size: m.Size, SHA: sha256.Sum256(body)}
+	badSig := appUpdatePortableProof{raw, []byte(strings.Repeat("a", 128))}
+	other := m
+	other.SHA256 = strings.Repeat("0", 64)
+	otherRaw, err := json.Marshal(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherFile := appUpdatePortableProof{otherRaw, []byte(hex.EncodeToString(ed25519.Sign(key, otherRaw)))}
+	latest := &appRelease{appReleaseManifest: appReleaseManifest{Version: "0.7.30"}}
+	latestErr := errors.New("synthetic latest lookup unavailable")
+	for _, tc := range []struct {
+		name      string
+		cache     *appUpdatePortableProof
+		launch    *appUpdatePortableProofIdentity
+		latestErr error
+		fresh     *appUpdatePortableProof
+		wantRead  bool
+		wantProof bool
+		wantErr   error
+	}{
+		{"signed cache survives transient latest error", &good, &id, latestErr, nil, false, true, nil},
+		{"matching cache avoids second metadata fetch", &good, &id, nil, nil, false, true, nil},
+		{"unsigned cache refreshed", &badSig, &id, nil, &good, true, true, nil},
+		{"wrong file in signed cache refreshed", &otherFile, &id, nil, &good, true, true, nil},
+		{"unknown launch identity forbids cache reuse", &good, nil, nil, &good, true, true, nil},
+		{"bad cache cleared when latest fails", &badSig, &id, latestErr, nil, false, false, nil},
+		{"unsigned current proof refused", nil, &id, nil, &badSig, true, false, errAppPortableUpdateProof},
+		{"signed fresh proof for different EXE refused", nil, &id, nil, &otherFile, true, false, errAppPortableUpdateRelease},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			_, got, releaseErr, proofErr := checkAppUpdateAndPortableProof(context.Background(), time.Second, time.Second,
+				trust, m.Version, tc.cache, tc.launch, func(context.Context) (*appRelease, error) {
+					if tc.latestErr != nil {
+						return nil, tc.latestErr
+					}
+					return latest, nil
+				}, func(context.Context) (*appUpdatePortableProof, error) {
+					calls++
+					return tc.fresh, nil
+				})
+			if calls > 1 || (calls == 1) != tc.wantRead || (got != nil) != tc.wantProof ||
+				!errors.Is(releaseErr, tc.latestErr) || !errors.Is(proofErr, tc.wantErr) {
+				t.Fatalf("unexpected result: reads=%d proof=%t errors=%v,%v", calls, got != nil, releaseErr, proofErr)
+			}
+			if got != nil && (got == tc.cache || got == tc.fresh || !bytes.Equal(got.Manifest, raw) || !bytes.Equal(got.Signature, sig)) {
+				t.Fatal("proof was not an independent copy of the exact signed release")
+			}
+		})
+	}
+}
+
+func TestXProxyPortableFallbackReasonsNeverRevealWrappedDetails(t *testing.T) {
+	const private = `C:\Users\Private\proxy password=hidden`
+	for _, category := range []error{
+		errAppPortableUpdateProof, errAppPortableUpdateProofTimeout, errAppPortableUpdateOrigin,
+		errAppPortableUpdateAccount, errAppPortableUpdateLaunchAccount, errAppPortableUpdateLaunchPath,
+		errAppPortableUpdatePath, errAppPortableUpdateRelease, errAppPortableUpdateLaunched,
+	} {
+		err := fmt.Errorf("%w: %s", category, private)
+		if got := appUpdatePortableFallbackReason(err); got != category.Error() || strings.Contains(got, private) {
+			t.Fatalf("wrong or unredacted fallback: %q", got)
+		}
+	}
+	if got := appUpdatePortableFallbackReason(errors.New(private)); strings.Contains(got, private) || got == "" {
+		t.Fatalf("unknown reason leaked raw text: %q", got)
+	}
+}

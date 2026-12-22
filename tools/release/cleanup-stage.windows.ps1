@@ -1,8 +1,8 @@
-# Embedded by the release packer; not an independently executable installer.
+#~ Embedded by the release packer; not an independently executable installer.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
 
-# Keep redirected diagnostics UTF-8 without changing the caller console codepage.
+#~ Keep redirected diagnostics UTF-8 without changing the caller console codepage.
 function Write-CleanupLine([string]$line) {
     if ([Console]::IsOutputRedirected) {
         $raw = [Text.Encoding]::UTF8.GetBytes($line+[Environment]::NewLine)
@@ -10,7 +10,7 @@ function Write-CleanupLine([string]$line) {
     } else { [Console]::WriteLine($line) }
 }
 
-# Only the fixed, first line from the verified helper can attest profile removal.
+#~ Only the fixed, first line from the verified helper can attest profile removal.
 function Test-CleanupSuccessProfile([string]$details) {
     return ($details -cmatch '\AПрофили XProxy: (удалены|не найдены)\.\r?\n') -and
         ([regex]::Matches($details,'(?im)^Профили XProxy:').Count -eq 1)
@@ -18,15 +18,22 @@ function Test-CleanupSuccessProfile([string]$details) {
 
 function Write-CleanupResult([int]$status,[string]$details) {
     $message = 'Очистка не завершена. Настройки могли остаться.'
-    if ($status -eq 0) { $message = 'Обработка подтверждённых компонентов завершена. Проверьте в отчёте, что было сохранено.' }
+    if ($status -eq 0) { $message = 'Очистка подтверждённых компонентов завершена. Общие и неподтверждённые компоненты не удалялись.' }
     if ($status -eq 2) { $message = 'Очистка не началась или её результат не удалось проверить.' }
     Write-CleanupLine $message
+    $printed = 0
     foreach ($line in ($details -split '\r?\n')) {
         if ($line -cmatch '^Профили XProxy: (удалены|не найдены|сохранены|очистка не подтверждена)\.$' -or
-            ($status -ne 0 -and $line -cmatch '^Очистка не завершена: [^\p{C}]{1,240}$')) {
+            ($status -ne 0 -and $line -cmatch '^Очистка не завершена: [^\p{C}]{1,240}$') -or
+            $line -ceq 'Для завершения поставщик запросил перезагрузку. Сам очиститель не запускает перезагрузку.') {
             Write-CleanupLine $line
+            $printed++
+            if ($printed -ge 6) { break }
         }
     }
+}
+
+function Wait-CleanupConsole {
     if ($xcWait -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected) {
         try {
             [Console]::WriteLine('Нажмите любую клавишу, чтобы закрыть окно.')
@@ -34,6 +41,81 @@ function Write-CleanupResult([int]$status,[string]$details) {
         } catch { }
     }
 }
+
+# BEGIN CLEANUP SELF STAGE
+#~ Scope these actions to the stage this invocation created, never old stages.
+#~ Ordinary users cannot modify any ancestor or leaf after these ACL checks.
+function Remove-VerifiedCleanupStage([string]$programFiles,[string]$root,[string]$stage,
+    [array]$files,[string]$reportHash,[string]$dirSDDL,[string]$fileSDDL,[string]$reportSDDL) {
+    if ($root -cne [IO.Path]::Combine($programFiles,'XProxyCleanup') -or
+        [IO.Path]::GetDirectoryName($stage) -cne $root -or
+        [IO.Path]::GetFileName($stage) -cnotmatch '^stage-[0-9a-f]{32}$' -or
+        $files.Count -ne 5 -or $reportHash -cnotmatch '^[0-9a-f]{64}$') {
+        throw 'Cleanup stage changed.'
+    }
+    Assert-OrdinaryDirectoryTree $stage
+    Assert-WindowsProgramFilesACL $programFiles
+    Assert-ExactACL $root $true $dirSDDL
+    Assert-ExactACL $stage $true $dirSDDL
+
+    $expected = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $knownNames = @('XProxyCleanup.exe','xproxy-update-windows-amd64.json','xproxy-update-windows-amd64.json.sig',
+        'xproxy-cleanup-authorization-windows-amd64.json','xproxy-cleanup-authorization-windows-amd64.json.sig')
+    [void]$expected.Add('cleanup-report.txt')
+    foreach ($f in $files) {
+        if ($knownNames -cnotcontains $f.Target -or -not $expected.Add($f.Target)) {
+            throw 'Cleanup stage changed.'
+        }
+    }
+    #~ Before removing any file, require the entire inventory to be known.
+    foreach ($item in [IO.Directory]::EnumerateFileSystemEntries($stage)) {
+        if (-not $expected.Remove([IO.Path]::GetFileName($item))) { throw 'Cleanup stage changed.' }
+    }
+    if ($expected.Count -ne 0) { throw 'Cleanup stage changed.' }
+
+    foreach ($f in $files) {
+        $p = [IO.Path]::Combine($stage,$f.Target)
+        Assert-ExactACL $p $false $fileSDDL
+        Assert-Bytes (Read-OrdinaryFile $p $f.Length $f.Length) $f.Length $f.Hash
+    }
+    $report = [IO.Path]::Combine($stage,'cleanup-report.txt')
+    Assert-ExactACL $report $false $reportSDDL
+    if ((Get-CleanupSHA (Read-OrdinaryFile $report 1 65536)) -cne $reportHash) {
+        throw 'Cleanup stage changed.'
+    }
+
+    #~ Keep the report until the other leaves have actually been removed.
+    foreach ($f in $files) { [IO.File]::Delete([IO.Path]::Combine($stage,$f.Target)) }
+    [IO.File]::Delete($report)
+    [IO.Directory]::Delete($stage,$false)
+    #~ Leaving a common root with earlier reports or concurrent stages is
+    #~ expected. A non-recursive removal can succeed only when it is empty.
+    try { [IO.Directory]::Delete($root,$false) } catch { }
+}
+
+function Finish-CleanupStage([int]$exitCode,[string]$details,[string]$report,[scriptblock]$removeArtifacts) {
+    if ($exitCode -eq 0 -and -not (Test-CleanupSuccessProfile $details)) {
+        $exitCode = 1
+        $details = 'Профили XProxy: очистка не подтверждена.'
+    } elseif ($exitCode -eq 0 -and $details -cmatch '(?m)^Для завершения поставщик запросил перезагрузку\. Сам очиститель не запускает перезагрузку\.\r?$') {
+        $exitCode = 1
+    }
+    Write-CleanupResult $exitCode $details
+    if ($exitCode -eq 0) {
+        try {
+            & $removeArtifacts
+            Write-CleanupLine 'Служебные файлы этой очистки удалены.'
+        } catch {
+            $exitCode = 1
+            Write-CleanupLine 'Служебная папка осталась: не удалось подтвердить или удалить её файлы.'
+        }
+    }
+    if ($exitCode -ne 0 -and [IO.File]::Exists($report)) {
+        Write-CleanupLine ('Отчёт очистки (для администратора): '+$report)
+    }
+    return $exitCode
+}
+# END CLEANUP SELF STAGE
 
 try {
     if (-not [Environment]::Is64BitProcess -or -not $xcBatchPath) { throw 'Use the official signed XProxy cleanup BAT for Windows x64.' }
@@ -69,9 +151,9 @@ try {
     }
 
     function Assert-WindowsProgramFilesACL([string]$path) {
-        # The protected child alone cannot protect against a writable parent.
-        # Allow Windows' standard owners and only trusted administrators,
-        # LocalSystem or TrustedInstaller to manipulate this parent.
+        #~ The protected child alone cannot protect against a writable parent.
+        #~ Allow Windows' standard owners and only trusted administrators,
+        #~ LocalSystem or TrustedInstaller to manipulate this parent.
         $trusted = @('S-1-5-32-544','S-1-5-18','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
         $p = [IO.DirectoryInfo]::new($path)
         $first = $true
@@ -112,8 +194,8 @@ try {
         }
     }
 
-    # In-memory P/Invoke only. No elevated Add-Type invocation/compiler or
-    # temporary executable source under the user's writable TEMP directory.
+    #~ In-memory P/Invoke only. No elevated Add-Type invocation/compiler or
+    #~ temporary executable source under the user's writable TEMP directory.
     $assemblyName = [Reflection.AssemblyName]::new('XProxyCleanupReadOnlyNative')
     $assembly = [AppDomain]::CurrentDomain.DefineDynamicAssembly($assemblyName,[Reflection.Emit.AssemblyBuilderAccess]::Run)
     $module = $assembly.DefineDynamicModule($assemblyName.Name)
@@ -136,8 +218,8 @@ try {
     }
 
     function Read-OrdinaryFile([string]$path, [long]$min, [long]$max) {
-        # FILE_FLAG_OPEN_REPARSE_POINT: never follow a file-level redirect. Use
-        # only this open handle for the type, link count, length and bytes.
+        #~ FILE_FLAG_OPEN_REPARSE_POINT: never follow a file-level redirect. Use
+        #~ only this open handle for the type, link count, length and bytes.
         $raw = $native::CreateFile($path,[uint32]2147483648,1,[IntPtr]::Zero,3,0x200000,[IntPtr]::Zero)
         $safe = [Microsoft.Win32.SafeHandles.SafeFileHandle]::new($raw,$true)
         try {
@@ -173,8 +255,8 @@ try {
     }
 
     function Read-EmbeddedPayload([string]$path) {
-        # The elevated loader already contains this fixed script. Only inert
-        # ASCII data is reopened from the BAT, never commands or PowerShell.
+        #~ The elevated loader already contains this fixed script. Only inert
+        #~ ASCII data is reopened from the BAT, never commands or PowerShell.
         $zipLength = [int]@@XPROXY_PAYLOAD_SIZE@@
         if ($zipLength -lt 1 -or $zipLength -gt 100663296) { throw 'Invalid embedded payload size.' }
         $encodedLength = [int](4 * [Math]::Ceiling($zipLength/3.0))
@@ -215,8 +297,8 @@ try {
     Assert-OrdinaryDirectoryTree $programFiles
     Assert-WindowsProgramFilesACL $programFiles
     $payload = @{}
-    # Authenticate the compressed frame before inflation and all five members
-    # before creating any directory. There are no archive paths to extract.
+    #~ Authenticate the compressed frame before inflation and all five members
+    #~ before creating any directory. There are no archive paths to extract.
     $compressed = Read-EmbeddedPayload $batPath
     $payloadStream = [IO.MemoryStream]::new($compressed,$false)
     $gzip = [IO.Compression.GZipStream]::new($payloadStream,[IO.Compression.CompressionMode]::Decompress)
@@ -257,8 +339,8 @@ try {
     }
     $helper = [IO.Path]::Combine($stage,'XProxyCleanup.exe')
     [Console]::WriteLine('XProxy protected cleanup stage: '+$stage)
-    # No shell association, path search or user-module cmdlet is involved in
-    # executing the authenticated, protected helper under this elevated token.
+    #~ No shell association, path search or user-module cmdlet is involved in
+    #~ executing the authenticated, protected helper under this elevated token.
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $helper
     $start.Arguments = '--xproxy-legacy-cleanup'
@@ -270,22 +352,25 @@ try {
     finally { $run.Dispose() }
 
     $report = [IO.Path]::Combine($stage,'cleanup-report.txt')
+    $reportSDDL = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)'
+    $reportHash = ''
     $details = ''
     if ([IO.File]::Exists($report)) {
         try {
-            Assert-ExactACL $report $false 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)'
-            $details = [Text.UTF8Encoding]::new($false,$true).GetString((Read-OrdinaryFile $report 1 65536))
-            [Console]::WriteLine('XProxy report (administrator access): '+$report)
+            Assert-ExactACL $report $false $reportSDDL
+            $reportBytes = Read-OrdinaryFile $report 1 65536
+            $reportHash = Get-CleanupSHA $reportBytes
+            $details = [Text.UTF8Encoding]::new($false,$true).GetString($reportBytes)
         } catch { }
     }
-    if ($exitCode -eq 0 -and -not (Test-CleanupSuccessProfile $details)) {
-        $exitCode = 1
-        $details = 'Профили XProxy: очистка не подтверждена.'
+    $exitCode = Finish-CleanupStage $exitCode $details $report {
+        Remove-VerifiedCleanupStage $programFiles $root $stage $files $reportHash $dirSDDL $fileSDDL $reportSDDL
     }
-    Write-CleanupResult $exitCode $details
+    Wait-CleanupConsole
     exit $exitCode
 } catch {
     [Console]::Error.WriteLine('XProxy cleanup was not started or could not finish: '+$_.Exception.Message)
     Write-CleanupResult 2 ''
+    Wait-CleanupConsole
     exit 2
 }

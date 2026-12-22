@@ -94,7 +94,8 @@ func TestSetupPublisherRequiresWholeSignedArtifactAndExactPayload(t *testing.T) 
 func TestPortableOnlyReleasePolicy(t *testing.T) {
 	for version, want := range map[string]bool{
 		"0.7.23": false, "0.7.24": false, "0.7.25": true, "0.7.25-preview.1": true, "0.7.26": true,
-		"0.8.0": true, "1.0.0": true, "not-a-version": false,
+		"0.7.30": true, "0.7.30-preview.2": true, "0.7.31": false,
+		"0.8.0": false, "1.0.0": false, "not-a-version": false,
 	} {
 		if got := releasePortableOnly(version); got != want {
 			t.Errorf("%s portable-only=%t, want %t", version, got, want)
@@ -105,7 +106,11 @@ func TestPortableOnlyReleasePolicy(t *testing.T) {
 // Use the actual Go release builder and real signed Windows executables with
 // a scratch key, without executing Setup, the app or the cleanup BAT.
 func TestPortableOnlyOfflineReleaseBuild(t *testing.T) {
-	testOfflineReleaseBuild(t, cleanupVersion, false)
+	testOfflineReleaseBuild(t, "0.7.30", false)
+}
+
+func TestSetupOnlyOfflineReleaseBuild(t *testing.T) {
+	testOfflineReleaseBuild(t, "0.7.31", true)
 }
 
 func TestSetupOfflineReleaseBuild(t *testing.T) {
@@ -176,14 +181,49 @@ func testOfflineReleaseBuild(t *testing.T, version string, wantSetup bool) {
 	if wantSetup {
 		wantCount = 7
 	}
-	if plan, e := signedReleasePlan(s, d, fixtureCommitSHA, notes, pub); e != nil || len(plan.files) != wantCount {
+	if releaseSetupOnly(version) {
+		wantCount--
+	}
+	plan, e := signedReleasePlan(s, d, fixtureCommitSHA, notes, pub)
+	if e != nil || len(plan.files) != wantCount {
 		t.Fatalf("real release publisher: %d / %v", len(plan.files), e)
 	}
-	if !wantSetup {
-		plan, e := signedReleasePlan(s, d, fixtureCommitSHA, notes, pub)
-		if e != nil {
-			t.Fatal(e)
+	if releaseSetupOnly(version) {
+		rawPath := filepath.Join(d, assetName(version))
+		raw, e := os.ReadFile(rawPath)
+		if e != nil || !bytes.Equal(raw, plan.localCleanupEXE) {
+			t.Fatal("signed install payload missing from offline build")
 		}
+		for _, f := range plan.files {
+			if f.name == assetName(version) {
+				t.Fatal("private raw application was included in upload plan")
+			}
+		}
+		if strings.Contains(plan.body, "/"+assetName(version)) ||
+			!strings.Contains(plan.body, "/"+setupAssetName(version)) ||
+			releaseAssetLabel(plan, setupAssetName(version)) != "Установщик XProxy" {
+			t.Fatal("setup-only release body advertises wrong primary download")
+		}
+		for _, name := range []string{setupAssetName(version), setupAssetName(version) + ".sig"} {
+			path := filepath.Join(d, name)
+			data, e := os.ReadFile(path)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if e := os.Remove(path); e != nil {
+				t.Fatal(e)
+			}
+			if _, e := signedReleasePlan(s, d, fixtureCommitSHA, notes, pub); e == nil {
+				t.Fatal("missing mandatory Setup or signature accepted")
+			}
+			writeFixture(t, path, append(bytes.Clone(data), '!'))
+			if _, e := signedReleasePlan(s, d, fixtureCommitSHA, notes, pub); e == nil {
+				t.Fatal("altered mandatory Setup or signature accepted")
+			}
+			writeFixture(t, path, data)
+		}
+	}
+	if !wantSetup {
 		for _, member := range []string{setupAssetName(version), setupAssetName(version) + ".sig"} {
 			path := filepath.Join(d, member)
 			if _, e := os.Lstat(path); !os.IsNotExist(e) {
@@ -197,13 +237,15 @@ func testOfflineReleaseBuild(t *testing.T, version string, wantSetup bool) {
 				t.Fatal(e)
 			}
 		}
+	}
+	if version == cleanupVersion {
 		bat, e := buildCleanupBAT(plan, priv)
 		if e != nil {
 			t.Fatal(e)
 		}
 		v, e := verifyBuiltBATFixture(t, plan, bat, pub)
 		if e != nil || len(v) != 1 || v[0].name != cleanupBatName() {
-			t.Fatalf("portable-only build did not produce the expected sixth BAT asset: %+v %v", v, e)
+			t.Fatalf("offline build did not produce the expected single manual BAT asset: %+v %v", v, e)
 		}
 	}
 }

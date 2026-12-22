@@ -43,6 +43,9 @@ func (c installedCoreUpdate) componentDir(root string) string {
 }
 
 func trustedComponentRoot() (string, error) {
+	if !runtimeWorkspaceReadable() {
+		return "", errRuntimeWorkspaceUnsafe
+	}
 	// Restrict elevated updater files to the real 64-bit Program Files.
 	folder := syscall.GUID{Data1: 0x905e63b6, Data2: 0xc1bf, Data3: 0x494e, Data4: [8]byte{0xb2, 0x9c, 0x65, 0xb7, 0x32, 0xd3, 0xd2, 0x1a}}
 	var p *uint16

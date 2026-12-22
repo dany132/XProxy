@@ -17,6 +17,9 @@ app_legacy_cleanup_profile_windows.go
 app_legacy_cleanup_profile_windows_test.go
 app_legacy_cleanup_registration_test.go
 app_legacy_cleanup_registry_windows.go
+app_legacy_cleanup_session.go
+app_legacy_cleanup_session_test.go
+app_legacy_cleanup_session_windows.go
 app_legacy_cleanup_setup_paths_windows.go
 app_legacy_cleanup_setup_paths_windows_test.go
 app_legacy_cleanup_startup_copy_windows.go
@@ -24,6 +27,8 @@ app_legacy_cleanup_startup_copy_windows_test.go
 app_legacy_cleanup_startup_scan_windows_test.go
 app_legacy_cleanup_startup_windows.go
 app_legacy_cleanup_trust_windows.go
+app_legacy_cleanup_user_portable_windows.go
+app_legacy_cleanup_user_portable_windows_test.go
 app_legacy_cleanup_vendor.go
 app_legacy_cleanup_vendor_test.go
 app_legacy_cleanup_vendor_windows.go
@@ -47,6 +52,9 @@ app_update_install_windows.go
 app_update_install_windows_test.go
 app_update_periodic_windows.go
 app_update_periodic_windows_test.go
+app_update_portable_token_policy.go
+app_update_portable_token_policy_test.go
+app_update_portable_token_windows.go
 app_update_portable_transaction_windows.go
 app_update_portable_transaction_windows_test.go
 app_update_portable_windows.go
@@ -116,6 +124,8 @@ geoip_catalog.go
 geoip_catalog_windows.go
 geoip_windows_test.go
 go.mod
+gui_root_startup_entry_qa_test.go
+gui_root_startup_native_qa_windows_test.go
 internal/setupbundle/bundle.go
 internal/setupbundle/bundle_test.go
 journal_surface_windows.go

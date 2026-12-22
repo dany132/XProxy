@@ -72,6 +72,9 @@ func initDashboardPanels() {
 	savedDashboardPanels = dashboardPanels
 }
 func flushDashboardPanels() error {
+	if settingsCheckpointBlocked {
+		return nil
+	}
 	path := dashboardPanelFile()
 	if path == "" || dashboardPanels == savedDashboardPanels {
 		return nil

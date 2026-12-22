@@ -285,3 +285,36 @@ func TestAppUpdatePortableLaunchPeer(t *testing.T) {
 	}
 	time.Sleep(500 * time.Millisecond)
 }
+
+func TestPortableShellTokenNativeSplitUAC(t *testing.T) {
+	if os.Getenv("XPROXY_TEST_NATIVE_PORTABLE_UAC") != "1" {
+		t.Skip("only run on an isolated interactive Windows PC with same-user split-UAC elevation")
+	}
+	if !admin() {
+		t.Fatal("this opt-in test must be started as the same interactive user's elevated test process")
+	}
+	sid, err := startupUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	shell, err := appUpdatePortableShellToken(sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shell.Close()
+	session, err := portableTokenDWORD(shell, syscall.TokenSessionId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	called := 0
+	entered, err := appUpdateRunWithPortableToken(shell, sid, func(actual string) error {
+		called++
+		if !portableEffectiveShellTokenAllowed(actual, session) {
+			return errPortableShellToken
+		}
+		return nil
+	})
+	if err != nil || !entered || called != 1 {
+		t.Fatalf("ordinary shell token did not become the same-user medium thread token: entered=%v calls=%d err=%v", entered, called, err)
+	}
+}

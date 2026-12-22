@@ -587,7 +587,7 @@ func TestPublisherDraftURLRejectsForeignOrMalformedValues(t *testing.T) {
 
 func TestPublisherRequiresCurrentSignedCleanup(t *testing.T) {
 	current := mockPlanForTag("v" + cleanupVersion)
-	if cleanupVersion != "0.7.30" || !requiresReleaseCleanup(current) ||
+	if !requiresReleaseCleanup(current) ||
 		requiresReleaseCleanup(mockPlanForTag("v0.7.29")) ||
 		requiresReleaseCleanup(mockPlanForTag("v"+cleanupVersion+"-preview.1")) {
 		t.Fatalf("manual cleanup release gate does not match the current stable version %q", cleanupVersion)
@@ -596,15 +596,24 @@ func TestPublisherRequiresCurrentSignedCleanup(t *testing.T) {
 	for _, d := range releasePrimaryDownloads(current) {
 		if d.name == cleanupBatName() {
 			found = true
-			if !strings.HasSuffix(releaseAssetDownloadURL(current, d.name), "/v0.7.30/XProxy-Cleanup-0.7.30-x64.bat") {
+			if !strings.HasSuffix(releaseAssetDownloadURL(current, d.name), "/v"+cleanupVersion+"/"+cleanupBatName()) {
 				t.Fatal("current clean-up download link mismatch")
 			}
-		}
-		if strings.Contains(d.name, "Setup") {
-			t.Fatal("portable-only release lists Setup")
+		} else if releaseSetupOnly(cleanupVersion) != strings.Contains(d.name, "Setup") {
+			t.Fatal("wrong download shape for the current stable release")
 		}
 	}
 	if !found {
 		t.Fatal("manual cleanup asset not listed")
+	}
+}
+
+func TestSetupOnlyPublisherExposesOnlyInstallerAndManualBAT(t *testing.T) {
+	plan := mockPlanForTag("v0.7.31")
+	downloads := releasePrimaryDownloads(plan)
+	if len(downloads) != 2 || downloads[0].name != setupAssetName("0.7.31") || downloads[1].name != releaseBATAssetName(plan) ||
+		releaseAssetLabel(plan, assetName("0.7.31")) != "" ||
+		releaseAssetLabel(plan, manifestName) != "" || releaseAssetLabel(plan, signatureName) != "" {
+		t.Fatalf("unexpected setup-only links/labels: %+v", downloads)
 	}
 }

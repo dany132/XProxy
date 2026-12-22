@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"xproxy/internal/setupbundle"
 )
 
 // Set both linker values on distribution builds. Unsigned development builds
@@ -43,6 +45,7 @@ var (
 	errAppUpdateDownloadBroken  = errors.New("соединение прервалось до окончания скачивания файла обновления")
 	errAppUpdateDownloadWrite   = errors.New("не удалось записать файл обновления на диск")
 	errAppUpdateDownloadSize    = errors.New("размер файла не соответствует подписанному манифесту")
+	errAppUpdateSetupRequired   = errors.New("новый XProxy доступен только в виде установщика. Сохраните настройки, закройте переносную копию и скачайте Setup со страницы выпусков XProxy на GitHub")
 	errAppUpdateUnconfigured    = errors.New("в этой сборке не настроен подписанный канал обновлений XProxy")
 	appUpdateRepoPattern        = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 	appUpdateVersionPattern     = regexp.MustCompile("^(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})(?:-preview\\.([1-9][0-9]{0,8}))?$")
@@ -86,6 +89,109 @@ type appRelease struct {
 	appReleaseManifest
 	tag                 string
 	manifest, signature []byte
+	setupSize           int64
+	setupSignature      []byte
+}
+
+func appUpdateRequiresSetup(version string) bool { return appIsNewer(version, "0.7.30") }
+
+func appUpdateSetupAssetName(v string) string { return "XProxy-Setup-" + v + "-x64.exe" }
+
+func (r appRelease) downloadSize() int64 {
+	if appUpdateRequiresSetup(r.Version) {
+		return r.setupSize
+	}
+	return r.Size
+}
+
+// Public signed release metadata is not authority to replace anything by
+// itself. The Windows transaction re-verifies it against the actual open
+// source file, its startup identity, Windows SID and pinned destination.
+type appUpdatePortableProof struct{ Manifest, Signature []byte }
+
+type appUpdatePortableProofIdentity struct {
+	Size int64
+	SHA  [sha256.Size]byte
+}
+
+var (
+	errAppPortableUpdateProof         = errors.New("Не удалось подтвердить подпись текущей версии XProxy через GitHub")
+	errAppPortableUpdateProofTimeout  = errors.New("Истекло время проверки подписи текущей версии XProxy через GitHub")
+	errAppPortableUpdateOrigin        = errors.New("Не удалось найти исходный EXE автозапуска XProxy. Запустите свою переносную копию вручную")
+	errAppPortableUpdateAccount       = errors.New("Windows не подтвердила обычные права той же учётной записи для замены EXE")
+	errAppPortableUpdateLaunchAccount = errors.New("При запуске Windows не подтвердила обычные права той же учётной записи для обновления. Закройте XProxy и запустите исходный EXE снова")
+	errAppPortableUpdateLaunchPath    = errors.New("При запуске Windows не подтвердила безопасный доступ к исходному EXE. Закройте XProxy и запустите исходный EXE снова")
+	errAppPortableUpdatePath          = errors.New("Windows не подтвердила безопасный доступ к исходному EXE и его папке")
+	errAppPortableUpdateRelease       = errors.New("Исходный EXE не совпал с подписанным выпуском XProxy")
+	errAppPortableUpdateLaunched      = errors.New("Не удалось подтвердить, что исходный EXE не менялся с запуска XProxy. Закройте приложение и запустите исходный EXE снова")
+)
+
+func appUpdatePortableFallbackReason(err error) string {
+	// Never echo wrapped Windows/network errors here: they can contain
+	// paths, account names, proxy credentials or arbitrary response data.
+	for _, safe := range []error{
+		errAppPortableUpdateProof, errAppPortableUpdateProofTimeout, errAppPortableUpdateOrigin, errAppPortableUpdateAccount,
+		errAppPortableUpdateLaunchAccount, errAppPortableUpdateLaunchPath, errAppPortableUpdatePath,
+		errAppPortableUpdateRelease, errAppPortableUpdateLaunched,
+	} {
+		if errors.Is(err, safe) {
+			return safe.Error()
+		}
+	}
+	return "Безопасная автоматическая замена XProxy недоступна"
+}
+
+func verifyAppUpdatePortableProof(trust appUpdateTrust, p appUpdatePortableProof, version string, id *appUpdatePortableProofIdentity) error {
+	m, err := verifyAppRelease(trust, p.Manifest, p.Signature)
+	if err != nil || m.Version != version {
+		return errAppPortableUpdateProof
+	}
+	if id != nil && (m.Size != id.Size || m.SHA256 != hex.EncodeToString(id.SHA[:])) {
+		return errAppPortableUpdateRelease
+	}
+	return nil
+}
+
+func appUpdateClonePortableProof(p *appUpdatePortableProof) *appUpdatePortableProof {
+	if p == nil {
+		return nil
+	}
+	return &appUpdatePortableProof{Manifest: bytes.Clone(p.Manifest), Signature: bytes.Clone(p.Signature)}
+}
+
+func checkAppUpdateAndPortableProof(parent context.Context, releaseBudget, proofBudget time.Duration, trust appUpdateTrust, version string,
+	cached *appUpdatePortableProof, launched *appUpdatePortableProofIdentity,
+	checkRelease func(context.Context) (*appRelease, error),
+	readCurrent func(context.Context) (*appUpdatePortableProof, error)) (*appRelease, *appUpdatePortableProof, error, error) {
+	releaseCtx, stopRelease := context.WithTimeout(parent, releaseBudget)
+	release, checkErr := checkRelease(releaseCtx)
+	stopRelease()
+	if readCurrent == nil || release != nil && appUpdateRequiresSetup(release.Version) {
+		return release, nil, checkErr, nil
+	}
+	// The same signed metadata is reusable only when it is freshly verified
+	// against the exact release bytes captured at this process's launch.
+	if cached != nil && launched != nil && verifyAppUpdatePortableProof(trust, *cached, version, launched) == nil {
+		return release, appUpdateClonePortableProof(cached), checkErr, nil
+	}
+	if checkErr != nil || release == nil {
+		return release, nil, checkErr, nil
+	}
+	// Verifying the newly advertised release must not consume the time
+	// allotted to the separate two-request proof of the current executable.
+	proofCtx, stopProof := context.WithTimeout(parent, proofBudget)
+	defer stopProof()
+	p, err := readCurrent(proofCtx)
+	if errors.Is(proofCtx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return release, nil, checkErr, errAppPortableUpdateProofTimeout
+	}
+	if err != nil || proofCtx.Err() != nil || p == nil {
+		return release, nil, checkErr, errAppPortableUpdateProof
+	}
+	if e := verifyAppUpdatePortableProof(trust, *p, version, launched); e != nil {
+		return release, nil, checkErr, e
+	}
+	return release, appUpdateClonePortableProof(p), checkErr, nil
 }
 
 type appUpdateTrust struct {
@@ -137,6 +243,16 @@ func validateAppUpdateFile(f *os.File, m appReleaseManifest) error {
 	if !st.Mode().IsRegular() || st.Size() != m.Size {
 		return errors.New("размер файла не соответствует подписи")
 	}
+	return validateAppUpdateImage(f, m)
+}
+
+type appUpdateImageReader interface {
+	io.Reader
+	io.ReaderAt
+	io.Seeker
+}
+
+func validateAppUpdateImage(f appUpdateImageReader, m appReleaseManifest) error {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
@@ -158,6 +274,49 @@ func validateAppUpdateFile(f *os.File, m appReleaseManifest) error {
 		return errors.New("выпуск не содержит приложение Windows x64")
 	}
 	return nil
+}
+
+// Neither the download nor bundle parsing executes the outer Setup. The
+// returned reader is a bounded slice of the doubly verified signed package;
+// callers stage only those inner PE bytes, never a path from the archive.
+func verifiedAppUpdateSetupPayload(f *os.File, trust appUpdateTrust, r appRelease) (*io.SectionReader, error) {
+	m, err := verifyAppRelease(trust, r.manifest, r.signature)
+	s := strings.TrimSpace(string(r.setupSignature))
+	if err != nil || m != r.appReleaseManifest || !appUpdateRequiresSetup(m.Version) || r.tag != "v"+m.Version ||
+		r.setupSize < setupbundle.MinBundle || r.setupSize > setupbundle.MaxBundle || !appUpdateSignaturePattern.MatchString(s) {
+		return nil, errors.New("не подтверждены подписанные данные установщика XProxy")
+	}
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() != r.setupSize {
+		return nil, errors.New("файл установщика не совпадает с заявленным размером выпуска")
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, errors.New("не удалось прочитать файл установщика XProxy")
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, r.setupSize+1))
+	var digest [sha256.Size]byte
+	h.Sum(digest[:0])
+	sig, _ := hex.DecodeString(s)
+	if err != nil || n != r.setupSize || !ed25519.Verify(trust.key, setupbundle.SignaturePayload(trust.repo, m.Version, n, digest), sig) {
+		return nil, errors.New("подпись полного установщика XProxy не подтверждена")
+	}
+	bundle, err := setupbundle.Read(f, n)
+	if err != nil {
+		return nil, errors.New("повреждена структура подписанного установщика XProxy")
+	}
+	raw, readManifest := io.ReadAll(bundle.Manifest)
+	proof, readSignature := io.ReadAll(bundle.Signature)
+	if readManifest != nil || readSignature != nil || !bytes.Equal(raw, r.manifest) || !bytes.Equal(proof, r.signature) || bundle.EXE.Size() != m.Size {
+		return nil, errors.New("внутренний манифест или размер XProxy не совпадает с выпуском")
+	}
+	if err := validateAppUpdateImage(bundle.EXE, m); err != nil {
+		return nil, err
+	}
+	if _, err := bundle.EXE.Seek(0, io.SeekStart); err != nil {
+		return nil, errors.New("не удалось прочитать проверенное приложение из установщика")
+	}
+	return bundle.EXE, nil
 }
 
 func validAppUpdateOrigin(u *url.URL) bool {
@@ -265,7 +424,11 @@ func (w *appUpdateProgressWriter) Write(p []byte) (int, error) {
 }
 
 func appUpdateBinaryRequest(ctx context.Context, c *http.Client, link string, w io.Writer, size int64, idle time.Duration, progress func(int64)) error {
-	if size < 1024 || size > appUpdateMaxBinary {
+	return appUpdateSizedBinaryRequest(ctx, c, link, w, size, appUpdateMaxBinary, idle, progress)
+}
+
+func appUpdateSizedBinaryRequest(ctx context.Context, c *http.Client, link string, w io.Writer, size, limit int64, idle time.Duration, progress func(int64)) error {
+	if size < 1024 || size > limit {
 		return errAppUpdateDownloadSize
 	}
 	deadline, stop := context.WithTimeoutCause(ctx, appUpdateBinaryTimeout, errAppUpdateDownloadTimeout)
@@ -301,13 +464,16 @@ func appUpdateBinaryRequest(ctx context.Context, c *http.Client, link string, w 
 	return nil
 }
 
+type appGitHubAsset struct {
+	Name string `json:"name"`
+	Size int64  `json:"size"`
+}
+
 type appGitHubRelease struct {
-	Tag        string `json:"tag_name"`
-	Draft      bool   `json:"draft"`
-	Prerelease bool   `json:"prerelease"`
-	Assets     []struct {
-		Name string `json:"name"`
-	} `json:"assets"`
+	Tag        string           `json:"tag_name"`
+	Draft      bool             `json:"draft"`
+	Prerelease bool             `json:"prerelease"`
+	Assets     []appGitHubAsset `json:"assets"`
 }
 
 func appDownloadURL(t appUpdateTrust, tag, asset string) string {
@@ -328,6 +494,7 @@ func checkAppRelease(ctx context.Context, c *http.Client, t appUpdateTrust, curr
 		return nil, errors.New("не удалось прочитать список выпусков")
 	}
 	tag, latest := "", current
+	var setupSize int64
 	for _, r := range releases {
 		v := strings.TrimPrefix(r.Tag, "v")
 		parsed, ok := parseAppReleaseVersion(v)
@@ -335,25 +502,39 @@ func checkAppRelease(ctx context.Context, c *http.Client, t appUpdateTrust, curr
 			cv[3] == 1_000_000_000 && r.Prerelease || !appIsNewer(v, latest) {
 			continue
 		}
-		has := [3]bool{}
+		wantSetup := appUpdateRequiresSetup(v)
+		if wantSetup && r.Tag != "v"+v {
+			continue
+		}
+		names := make(map[string]int, len(r.Assets))
+		var candidateSetupSize int64
 		for _, asset := range r.Assets {
-			switch asset.Name {
-			case appUpdateManifestAsset:
-				has[0] = true
-			case appUpdateSignatureAsset:
-				has[1] = true
-			case appReleaseAssetName(v):
-				has[2] = true
+			names[asset.Name]++
+			if asset.Name == appUpdateSetupAssetName(v) {
+				candidateSetupSize = asset.Size
 			}
 		}
-		if has[0] && has[1] && has[2] {
-			tag, latest = r.Tag, v
+		if names[appUpdateManifestAsset] != 1 || names[appUpdateSignatureAsset] != 1 {
+			continue
 		}
+		if wantSetup {
+			setup := appUpdateSetupAssetName(v)
+			if names[setup] != 1 || names[setup+".sig"] != 1 ||
+				candidateSetupSize < setupbundle.MinBundle || candidateSetupSize > setupbundle.MaxBundle {
+				continue
+			}
+		} else {
+			if names[appReleaseAssetName(v)] != 1 {
+				continue
+			}
+			candidateSetupSize = 0
+		}
+		tag, latest, setupSize = r.Tag, v, candidateSetupSize
 	}
 	if tag == "" {
 		return nil, nil
 	}
-	var manifest, sig bytes.Buffer
+	var manifest, sig, setupSig bytes.Buffer
 	filesCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var firstErr error
@@ -366,15 +547,26 @@ func checkAppRelease(ctx context.Context, c *http.Client, t appUpdateTrust, curr
 			})
 		}
 	}
-	manifestDone := make(chan struct{})
-	go func() {
-		defer close(manifestDone)
-		fetch(appUpdateManifestAsset, &manifest, appUpdateMaxManifest)
-	}()
-	fetch(appUpdateSignatureAsset, &sig, 256)
-	// Wait for the sibling even after cancellation. Both buffers are read
-	// only after their writers are finished.
-	<-manifestDone
+	type metadataFile struct {
+		name  string
+		bytes *bytes.Buffer
+		limit int64
+	}
+	files := []metadataFile{{appUpdateManifestAsset, &manifest, appUpdateMaxManifest}, {appUpdateSignatureAsset, &sig, 256}}
+	if setupSize > 0 {
+		files = append(files, metadataFile{appUpdateSetupAssetName(latest) + ".sig", &setupSig, 256})
+	}
+	var fetched sync.WaitGroup
+	fetched.Add(len(files))
+	for _, file := range files {
+		go func() {
+			defer fetched.Done()
+			fetch(file.name, file.bytes, file.limit)
+		}()
+	}
+	// All requests share the same deadline, but no slow metadata file delays
+	// starting its siblings. Read the separate buffers only after all exit.
+	fetched.Wait()
 	if firstErr != nil {
 		return nil, firstErr
 	}
@@ -385,5 +577,8 @@ func checkAppRelease(ctx context.Context, c *http.Client, t appUpdateTrust, curr
 	if m.Version != latest {
 		return nil, errors.New("версия тега не совпадает с подписью выпуска")
 	}
-	return &appRelease{m, tag, manifest.Bytes(), sig.Bytes()}, nil
+	if setupSize > 0 && !appUpdateSignaturePattern.MatchString(strings.TrimSpace(setupSig.String())) {
+		return nil, errors.New("неверный формат подписи установщика XProxy")
+	}
+	return &appRelease{appReleaseManifest: m, tag: tag, manifest: manifest.Bytes(), signature: sig.Bytes(), setupSize: setupSize, setupSignature: setupSig.Bytes()}, nil
 }

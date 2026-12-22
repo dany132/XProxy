@@ -171,17 +171,25 @@ func writeNew(path string, b []byte) error {
 	return nil
 }
 
-// Starting with 0.7.25, the release uses the same signed portable EXE
-// for manual use and installed updates. Existing installed copies keep
-// their updater, rollback and uninstall handlers in this executable.
+// Keep the published 0.7.25–0.7.30 artifact contract unchanged.
 func releasePortableOnly(version string) bool {
+	return releaseAtLeast(version, 25) && !releaseSetupOnly(version)
+}
+
+// The inner application remains the signed update/cleanup payload, but is
+// no longer an individually downloadable application in public releases.
+func releaseSetupOnly(version string) bool {
+	return releaseAtLeast(version, 31)
+}
+
+func releaseAtLeast(version string, patchFloor int) bool {
 	if !canonicalVersion.MatchString(version) {
 		return false
 	}
 	stable, _, _ := strings.Cut(version, "-preview.")
 	var major, minor, patch int
 	n, _ := fmt.Sscanf(stable, "%d.%d.%d", &major, &minor, &patch)
-	return n == 3 && (major > 0 || minor > 7 || minor == 7 && patch >= 25)
+	return n == 3 && (major > 0 || minor > 7 || minor == 7 && patch >= patchFloor)
 }
 
 func buildAndSign(source, outDir, repo, goTool, key string, priv ed25519.PrivateKey, out io.Writer) error {

@@ -28,6 +28,7 @@ type appUpdateResult struct {
 	startup           bool
 	portableAutomatic bool
 	portableProof     *appUpdatePortableProof
+	portableProofErr  error
 }
 
 type appUpdatePrepared struct {
@@ -114,6 +115,9 @@ func showAppUpdateDownloadProgress(kind, bytes uintptr) {
 func startAppUpdateCheck(manual bool) { startAppUpdateCheckMode(manual, !manual) }
 
 func startAppUpdateCheckMode(manual, startup bool) {
+	if appLegacyCleanupExitRequested {
+		return
+	}
 	trust, err := configuredAppUpdate()
 	if err != nil {
 		if manual {
@@ -135,17 +139,23 @@ func startAppUpdateCheckMode(manual, startup bool) {
 	}
 	appUpdateCheckPending = true
 	w := win
+	cached := appUpdateClonePortableProof(appUpdatePortableCurrentProof)
+	var launched *appUpdatePortableProofIdentity
+	if id := appUpdatePortableLaunchIdentity; id != nil {
+		launched = &appUpdatePortableProofIdentity{Size: id.Size, SHA: id.SHA}
+	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-		defer cancel()
-		r, err := checkAppRelease(ctx, appUpdateClient(), trust, appVersion)
-		var proof *appUpdatePortableProof
-		if err == nil && r != nil {
-			if base, e := appUpdateBasePath(); e == nil && appUpdateModeForExecutable(ownExe, base) == appUpdatePortableMode {
-				proof, _ = appUpdatePortableReadCurrentProof(ctx, trust)
+		var readCurrent func(context.Context) (*appUpdatePortableProof, error)
+		if base, e := appUpdateBasePath(); e == nil && appUpdateModeForExecutable(ownExe, base) == appUpdatePortableMode {
+			readCurrent = func(ctx context.Context) (*appUpdatePortableProof, error) {
+				return appUpdatePortableReadCurrentProof(ctx, trust)
 			}
 		}
-		postAppUpdate(w, appUpdateResult{release: r, err: err, startup: startup, portableProof: proof})
+		r, proof, err, proofErr := checkAppUpdateAndPortableProof(context.Background(), 25*time.Second, 25*time.Second,
+			trust, appVersion, cached, launched, func(ctx context.Context) (*appRelease, error) {
+				return checkAppRelease(ctx, appUpdateClient(), trust, appVersion)
+			}, readCurrent)
+		postAppUpdate(w, appUpdateResult{release: r, err: err, startup: startup, portableProof: proof, portableProofErr: proofErr})
 	}()
 }
 
@@ -221,10 +231,23 @@ func showAppUpdateResult(h, kind, value uintptr) {
 		return
 	}
 	mode := appUpdateModeForExecutable(ownExe, base)
+	if appUpdateRequiresSetup(version) && mode != appUpdateReplaceMode {
+		message(errAppUpdateSetupRequired.Error()+".\n\nhttps://github.com/"+trust.repo+"/releases/tag/"+r.release.tag, 0x40)
+		return
+	}
 	var origin appUpdateOrigin
 	var portable *appUpdatePortablePlan
+	var portableErr error
 	if mode == appUpdatePortableMode {
-		if candidate, e := captureAppUpdatePortablePlan(); e == nil {
+		candidate, e := captureAppUpdatePortablePlan()
+		if e == nil {
+			_, e = checkRuntimeWorkspace(false)
+		}
+		portableErr = e
+		if e == errAppPortableUpdateProof && r.portableProofErr != nil {
+			portableErr = r.portableProofErr
+		}
+		if e == nil {
 			portable = &candidate
 		}
 	}
@@ -245,7 +268,11 @@ func showAppUpdateResult(h, kind, value uintptr) {
 	if portable != nil {
 		msg = "Установить подписанную версию XProxy " + version + " в прежнюю папку? После проверки приложение сохранит резервную копию настроек, перезапустится из защищённого пакета и попробует восстановить прежнее подключение."
 	} else if mode == appUpdatePortableMode {
-		msg = "Безопасная автоматическая замена недоступна для этой папки или учётной записи Windows. Скачать подписанный переносной XProxy " + version + " для ручной замены? Перед заменой экспортируйте все настройки. Текущее соединение не изменится."
+		reason := appUpdatePortableFallbackReason(portableErr)
+		if portableErr == errRuntimeWorkspaceUnsafe {
+			reason = errRuntimeWorkspaceUnsafe.Error()
+		}
+		msg = reason + ".\n\nСкачать подписанный XProxy " + version + " для ручной замены? Перед заменой экспортируйте настройки. Текущее соединение не изменится."
 	}
 	appUpdatePromptOpen = true
 	approved := message(msg, 0x124) == 6
@@ -270,7 +297,8 @@ func showAppUpdateResult(h, kind, value uintptr) {
 	ctx, cancel := context.WithCancel(context.Background())
 	appUpdateDownloadCancel = cancel
 	appUpdateDownloadPortablePlan = portable
-	appUpdateDownloadTotal, appUpdateDownloadBytes = r.release.Size, 0
+	downloadSize := r.release.downloadSize()
+	appUpdateDownloadTotal, appUpdateDownloadBytes = downloadSize, 0
 	appUpdateDownloadVerifying = false
 	appUpdateDownloadOrigin = origin
 	log("Скачивается подписанное обновление XProxy " + version + ".")
@@ -278,7 +306,7 @@ func showAppUpdateResult(h, kind, value uintptr) {
 	go func() {
 		lastBucket := int64(-1)
 		stage, mode, err := createAppUpdateStage(ctx, trust, *r.release, func(n int64) {
-			bucket := n * 20 / r.release.Size
+			bucket := n * 20 / downloadSize
 			if bucket != lastBucket {
 				lastBucket = bucket
 				call("PostMessageW", w, wmAppUpdate, appUpdateMessageProgress, uintptr(n))

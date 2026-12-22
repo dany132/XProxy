@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,6 +26,7 @@ var state State
 var active *coreRun
 var busy bool
 var locked bool
+var settingsCheckpointBlocked bool
 var exitRequested bool
 var results = make(chan taskResult, 1)
 
@@ -297,6 +299,9 @@ func refreshWithServerRow(i int) {
 	status()
 }
 func hasJournal() bool {
+	if !runtimeWorkspaceReadable() {
+		return hasBrowserProxyJournal()
+	}
 	_, e := os.Stat(journalPath())
 	return !os.IsNotExist(e) || hasBrowserProxyJournal()
 }
@@ -316,6 +321,9 @@ func status() {
 	if active == nil {
 		startHint = dashboardConnectBlockHint(state, busy, locked, recovery)
 	}
+	if settingsCheckpointBlocked {
+		startHint = "Только просмотр · см. журнал"
+	}
 	setDashboardText(dashboardConnectHint, startHint)
 	setMainButtonVisible(controls[idStart], active == nil && !recovery)
 	setMainButtonVisible(controls[idStop], active != nil || recovery)
@@ -329,7 +337,7 @@ func status() {
 			enable = true
 		}
 		if i == idStop {
-			enable = (!busy || siteApplyCancel != nil && !siteApplyStopRequested) && (active != nil || recovery)
+			enable = !settingsCheckpointBlocked && (!busy || siteApplyCancel != nil && !siteApplyStopRequested) && (active != nil || recovery)
 		}
 		switch i {
 		case idTCP, idTest, idSpeed, idCheckAll, idServerCheckMenu:
@@ -361,7 +369,7 @@ func status() {
 	}
 }
 func task(f func() taskResult) {
-	if busy {
+	if busy || appLegacyCleanupExitRequested {
 		return
 	}
 	busy = true
@@ -475,6 +483,10 @@ func exitApp() {
 		return
 	}
 	exitRequested = false
+	if settingsCheckpointBlocked {
+		call("DestroyWindow", win)
+		return
+	}
 	if active != nil || hasJournal() {
 		finishStop(true)
 		return
@@ -533,6 +545,9 @@ func deleteServerPrompt(s State, serverID string) string {
 }
 
 func handle(id int) {
+	if appLegacyCleanupExitRequested {
+		return
+	}
 	switch id {
 	case idProgramTab, idSitesTab:
 		updateDashboardTabs(id == idSitesTab, true)
@@ -544,7 +559,10 @@ func handle(id int) {
 	if busy && id != idSettings && id != idHelp && !(id == idStop && siteApplyCancel != nil) {
 		return
 	}
-	if locked && id != idHelp && id != idStop && id != idSettings {
+	if settingsCheckpointBlocked && id != idExport && id != idSettings && id != idHelp {
+		return
+	}
+	if locked && id != idHelp && id != idStop && id != idSettings && !(settingsCheckpointBlocked && id == idExport) {
 		return
 	}
 	if active != nil || hasJournal() {
@@ -680,6 +698,18 @@ func handle(id int) {
 	case idHelp:
 		message("Добавьте ссылки, выберите сервер и добавьте EXE из файла или запущенных программ. Поиск по списку: Ctrl+F; закрыть и сбросить: Esc. Чтобы поменять сервер для всего списка, выберите его и нажмите «Выбрать». При добавлении или удалении программы XProxy сам переподключает фильтр.\n\nПункты TCP-пинг, HTTPS-пинг и «Скорость загрузки» в меню «Проверки» проверяют все серверы по очереди. «Проверить всё» запускает все проверки. Замер загрузки использует до 100 МБ на сервер. Журнал показывает адреса запросов и ошибки соединения. «Экспорт настроек» сохраняет серверы и их подключения, подписки, правила программ и сайтов, выбранный сервер и DNS в файл .xproxy. Данные доступа в этом файле не зашифрованы. «Импорт настроек» также открывает прежние .xproxy и списки JSON для восстановления правил. Открывайте только доверенные файлы.\n\nПри первом подключении XProxy подготовит Xray и сетевой фильтр. Нужные пакеты, которых нет в сборке, скачиваются с сайтов издателей с проверкой SHA-256. Для этой загрузки нужен интернет.\n\nSOCKS5: socks5://user:password@host:1080#Name\n\nПеред подключением закройте другие программы перехвата трафика. DNS и ICMP могут идти напрямую. Kill Switch отсутствует.\n\nЕсли правила сайтов работают в Edge, но не в Chrome, проверьте расширения, которые задают собственный прокси (например, SmartProxy). Они могут переопределять параметры Windows.", 0x40)
 	case idStart:
+		if err := requireRuntimeWorkspace(); err != nil {
+			err = repairRuntimeWorkspaceWithConsent(func() bool {
+				return confirm("Обнаружена штатная рабочая папка старого XProxy. Чтобы подключиться, потребуется убрать её прежнее разрешение полного доступа для текущей учётной записи. Права SYSTEM и «Администраторов» сохранятся. Файлы и профили не удаляются. Продолжить?")
+			})
+			if err != nil {
+				if !errors.Is(err, errRuntimeWorkspaceRepairCancelled) {
+					journalLine(err.Error(), true)
+					message(err.Error(), 0x30)
+				}
+				return
+			}
+		}
 		if anyFilterComponentUpdatePending() {
 			task(func() taskResult {
 				if err := recoverPendingFilterComponentUpdates(); err != nil {
@@ -744,6 +774,9 @@ func startConnectionsCore(s State, installed bool) taskResult {
 	return startConnectionsCoreMode(s, installed, false, nil)
 }
 func startConnectionsCoreMode(s State, installed, existingOnly bool, filter *appUpdateFilterBaseline) (result taskResult) {
+	if err := requireRuntimeWorkspace(); err != nil {
+		return taskResult{err: err}
+	}
 	incident := newDiagIncident()
 	failure := func(kind diagKind) { recordDiagnostic(kind, diagUnknown, diagNoTransport, incident) }
 	s = withGlobalServer(s, globalServer(s))
@@ -884,7 +917,7 @@ func wnd(h, m, w, l uintptr) uintptr {
 	case wmStartupState:
 		v := <-startupStatusResults
 		if !startupStatusKnown {
-			startupOn, startupStatusKnown = v, true
+			startupOn, startupPreviousTarget, startupStatusKnown = v.enabled, v.previousTarget, true
 		}
 		return 0
 	case 0x2c: // WM_MEASUREITEM
@@ -894,10 +927,20 @@ func wnd(h, m, w, l uintptr) uintptr {
 
 			return 1
 		}
+	case wmLegacyCleanupExit:
+		return appLegacyCleanupBeginExit(h, w)
+	case wmLegacyCleanupFinish:
+		if appLegacyCleanupExitRequested && appLegacyCleanupExitQuiescent && h == win {
+			call("DestroyWindow", h)
+		}
+		return 0
 	case wmRestoreXProxy:
 		showMainWindow()
 		return 0
 	case wmTray:
+		if appLegacyCleanupExitRequested {
+			return 0
+		}
 		switch l & 0xffff {
 		case 0x202, 0x203, 0x400, 0x401:
 			showMainWindow()
@@ -989,6 +1032,10 @@ func wnd(h, m, w, l uintptr) uintptr {
 		return 0
 	case wmResult:
 		r := <-results
+		if appLegacyCleanupExitRequested {
+			appLegacyCleanupFinishOwnStop(h, r)
+			return 0
+		}
 		stopAfterSiteApply := siteApplyStopRequested
 		siteApplyStopRequested = false
 		if siteApplyCancel != nil {
@@ -1021,7 +1068,7 @@ func wnd(h, m, w, l uintptr) uintptr {
 			activeProgramPathWatch = nil
 		}
 		if r.startup != nil {
-			startupOn, startupStatusKnown = *r.startup, true
+			startupOn, startupPreviousTarget, startupStatusKnown = *r.startup, false, true
 		}
 		componentResultShown := finishComponentInstallUI(r)
 		if appUpdateStopped(h, r) {
@@ -1059,6 +1106,9 @@ func wnd(h, m, w, l uintptr) uintptr {
 		}
 		return 0
 	case 0x113:
+		if appLegacyCleanupExitRequested {
+			return 0
+		}
 		if w == placementTimerID {
 			flushMainPlacement(h)
 			return 0
@@ -1067,6 +1117,9 @@ func wnd(h, m, w, l uintptr) uintptr {
 			return 0
 		}
 		retryTray()
+		if settingsCheckpointBlocked {
+			return 0
+		}
 		pollActivity(active)
 		recoverLostBrowserProxy()
 		watchFilter()
@@ -1080,7 +1133,7 @@ func wnd(h, m, w, l uintptr) uintptr {
 		}
 		return 0
 	case 0x16: // WM_ENDSESSION
-		if w != 0 {
+		if w != 0 && !settingsCheckpointBlocked {
 			activeRouteProbe.bind(routeProbeKey{})
 			browserProxyEndSession()
 		} // The journal remains if Windows prevents restoration.
@@ -1157,6 +1210,8 @@ func main() {
 		return
 	}
 	defer identityRelease()
+	releaseWorkspace := bindGUIRuntimeWorkspace()
+	defer releaseWorkspace()
 	initializeAppUpdatePortableLaunchIdentity()
 	if startup && forwardAppUpdateStartup() {
 		return
@@ -1177,18 +1232,17 @@ func main() {
 			return
 		}
 	}
-	// Restore only this verified user's prior browser lease before opening settings.
+	// Inspect recovery before readiness; restore the verified browser lease only after confirming settings and displaying the ordinary GUI.
 	pendingBrowserRecovery := hasBrowserProxyJournal()
 	var browserRestoreError error
 	if updateReady != 0 {
 		// An update must start from a cleanly stopped session. Do not recover
 		// or modify network state before the outgoing helper can roll back.
-		if pendingBrowserRecovery || hasJournal() || anyFilterComponentUpdatePending() {
+		ready, rootErr := checkRuntimeWorkspace(false)
+		if rootErr != nil || updateResumeIntended && !ready || pendingBrowserRecovery || hasJournal() || anyFilterComponentUpdatePending() {
 			syscall.CloseHandle(updateReady)
 			return
 		}
-	} else {
-		browserRestoreError = restoreBrowserProxy()
 	}
 	if err := initializeSettingsGuard(); err != nil {
 		if updateReady != 0 {
@@ -1204,15 +1258,25 @@ func main() {
 			return
 		}
 	}
+	var readOnlySettings *settingsReadOnlySnapshot
+	var readOnlyReason string
 	if updateReady == 0 {
-		if err := checkpointSettingsOnLaunch(); err != nil {
-			message("Не удалось создать защищённую копию настроек: "+err.Error(), 0x10)
-			return
+		var checkpointErr error
+		readOnlySettings, checkpointErr = checkpointSettingsOnLaunchMode(true)
+		if checkpointErr != nil {
+			if readOnlySettings == nil {
+				message("Не удалось создать защищённую копию настроек: "+checkpointErr.Error(), 0x10)
+				return
+			}
+			settingsCheckpointBlocked, locked = true, true
+			readOnlyReason = checkpointErr.Error()
 		}
 	}
-	defer appDiagnostics.flush()
-	if updateReady == 0 {
-		defer restoreBrowserProxy()
+	if !settingsCheckpointBlocked {
+		defer appDiagnostics.flush()
+		if updateReady == 0 {
+			defer restoreBrowserProxy()
+		}
 	}
 	instance := moduleHandle()
 	name := utf(mainWindowClass)
@@ -1245,52 +1309,42 @@ func main() {
 	makeUI()
 	placementReady = true
 	firstMainShow = true
-	if err := initProtected(); err != nil {
-		if updateReady != 0 {
-			syscall.CloseHandle(updateReady)
-			return
-		}
-		locked = true
-		message("Не удалось защитить рабочую папку. Операции заблокированы: "+err.Error(), 0x10)
-	}
-	state, e = loadState()
-	if e != nil {
-		if updateReady != 0 {
-			syscall.CloseHandle(updateReady)
-			return
-		}
-		locked = true
-		message("Не удалось открыть сохранённые профили. Файл не перезаписывается.\n"+e.Error(), 0x10)
-	} else if !locked && updateReady == 0 {
-		// Best-effort migration on a normal launch, never while an older
-		// release's update handoff is checking the saved state snapshot.
-		if next, changed := windowsProgramRuleResolver().withConfirmedPackageIdentities(state); changed {
-			if err := saveState(next); err == nil {
-				state = next
-			} else {
-				log("Не удалось сохранить подтверждённые идентификаторы приложений Windows. Прежние правила сохранены.")
+	if readOnlySettings != nil {
+		state, prefs = readOnlySettings.profile, readOnlySettings.prefs
+	} else {
+		state, e = loadState()
+		if e != nil {
+			if updateReady != 0 {
+				syscall.CloseHandle(updateReady)
+				return
+			}
+			locked = true
+			message("Не удалось открыть сохранённые профили. Файл не перезаписывается.\n"+e.Error(), 0x10)
+		} else if !locked && updateReady == 0 {
+			// Best-effort migration on a normal launch, never while an older
+			// release's update handoff is checking the saved state snapshot.
+			if next, changed := windowsProgramRuleResolver().withConfirmedPackageIdentities(state); changed {
+				if err := saveState(next); err == nil {
+					state = next
+				} else {
+					log("Не удалось сохранить подтверждённые идентификаторы приложений Windows. Прежние правила сохранены.")
+				}
 			}
 		}
 	}
 	state = withGlobalServer(state, globalServer(state))
 	refresh()
-	if e := readPreferences(); e != nil {
-		if updateReady != 0 {
-			syscall.CloseHandle(updateReady)
-			return
+	if readOnlySettings == nil {
+		if e := readPreferences(); e != nil {
+			if updateReady != 0 {
+				syscall.CloseHandle(updateReady)
+				return
+			}
+			locked = true
+			log("Не удалось прочитать параметры запуска: " + e.Error())
 		}
-		locked = true
-		log("Не удалось прочитать параметры запуска: " + e.Error())
 	}
 	prepareTray()
-	if updateReady == 0 {
-		startStartupUpdateChecks()
-	}
-	if !locked && !startup && updateReady == 0 {
-		beginStartupCopyRefresh(win)
-	} else if updateReady == 0 || locked {
-		go queryStartupStatus()
-	}
 	if startup && prefs.StartInTray && !locked {
 		if !trayReady {
 			trayStartupDeadline = time.Now().Add(8 * time.Second)
@@ -1301,20 +1355,47 @@ func main() {
 	}
 	call("SetTimer", win, 1, 1000, 0)
 
-	log("Готово к настройке.")
+	var workspaceReady bool
+	var workspaceErr error
+	if !settingsCheckpointBlocked {
+		workspaceReady, workspaceErr = checkRuntimeWorkspace(false)
+		if workspaceErr != nil {
+			if startup && prefs.StartInTray && !locked {
+				showRememberedMainWindow(win)
+				call("UpdateWindow", win)
+			}
+			journalLine(workspaceErr.Error(), true)
+		}
+		if updateReady == 0 {
+			browserRestoreError = restoreBrowserProxy()
+			startStartupUpdateChecks()
+		}
+		if !locked && !startup && updateReady == 0 {
+			beginStartupCopyRefresh(win)
+		} else if updateReady == 0 || locked {
+			go queryStartupStatus()
+		}
+		status()
+	}
+	if settingsCheckpointBlocked {
+		journalLine("Открыты проверенные настройки в режиме просмотра. Резервирование не завершено: "+readOnlyReason+
+			". Доступен «Экспорт настроек». Запись, подключения и обновления отключены.", true)
+	} else {
+		log("Готово к настройке.")
+	}
 	if startupPortableOriginConflict {
 		journalLine("Автозапуск: путь исходного EXE не подтверждён. Запустите XProxy из своей папки для обновления. Старую установку не запускаем.", true)
 	}
 	if browserRestoreError != nil {
 		journalLine("Ошибка восстановления прокси Windows: "+browserRestoreError.Error(), true)
 	}
-	if updateReady == 0 {
+	if updateReady == 0 && workspaceReady && !settingsCheckpointBlocked {
 		checkComponentsInJournal()
 	}
 	// Snapshot unresolved recovery before starting any asynchronous work.
 	filterRecoveryPending := anyFilterComponentUpdatePending()
-	resumeAllowed := updateResumeIntended && !locked && browserRestoreError == nil && !pendingBrowserRecovery && !hasJournal() && !filterRecoveryPending
-	if !locked && updateReady == 0 {
+	resumeAllowed := updateResumeIntended && workspaceReady && !locked && browserRestoreError == nil && !pendingBrowserRecovery && !hasJournal() && !filterRecoveryPending
+	if !locked && updateReady == 0 && workspaceErr == nil {
 		saved := cloneState()
 		auto := startup && prefs.AutoConnect && saved.hasRoutes() && globalServer(saved) != ""
 		if hasJournal() || auto || filterRecoveryPending {
@@ -1327,8 +1408,10 @@ func main() {
 						return taskResult{err: fmt.Errorf("Не удалось восстановить обновление ProxiFyre: %w", err)}
 					}
 				}
-				cleanupRuntime()
 				if auto {
+					if err := requireRuntimeWorkspace(); err != nil {
+						return taskResult{err: err}
+					}
 					if len(saved.Rules) == 0 {
 						return startConnections(saved, false)
 					}
@@ -1343,8 +1426,6 @@ func main() {
 				}
 				return taskResult{msg: "Прежний сеанс восстановлен автоматически"}
 			})
-		} else {
-			cleanupRuntime()
 		}
 	}
 	if updateReady != 0 {
@@ -1371,9 +1452,10 @@ func main() {
 				return
 			}
 			defer restoreBrowserProxy()
-			cleanupRuntime()
 			startStartupUpdateChecks()
-			checkComponentsInJournal()
+			if workspaceReady {
+				checkComponentsInJournal()
+			}
 			log("Обновление XProxy установлено: " + appVersion)
 			// Handshake proves the application launched, not that a remote
 			// server works. Never roll back a working EXE on a network error.
@@ -1395,7 +1477,7 @@ func main() {
 		if r <= 0 {
 			break
 		}
-		if dashboardShortcut(m, call("GetKeyState", 0x11)&0x8000 != 0) {
+		if !appLegacyCleanupExitRequested && dashboardShortcut(m, call("GetKeyState", 0x11)&0x8000 != 0) {
 			continue
 		}
 		if call("IsDialogMessageW", win, uintptr(unsafe.Pointer(&m))) == 0 {

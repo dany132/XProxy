@@ -20,6 +20,7 @@ $otherSid = 'S-1-5-21-111-222-333-1002'
 $taskName = 'XProxy Logon ' + $expectedSid
 $exe = 'C:\Program Files\XProxy\startup\XProxy.exe'
 $portableExe = 'C:\Program Files\XProxyStartup\startup\XProxy.exe'
+$installedExe = 'C:\Program Files\XProxyApp\XProxy.exe'
 function NewFixtureTask([string]$command, [string]$arguments, [string]$principal, [string]$trigger) {
     $xml = @"
 <Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -32,7 +33,7 @@ function NewFixtureTask([string]$command, [string]$arguments, [string]$principal
 }
 `
 
-func TestStartupMigrationUsesTwoExactOwnedTaskActions(t *testing.T) {
+func TestStartupMigrationUsesThreeExactOwnedTaskActions(t *testing.T) {
 	// Check the explicit action classification as well as fail-closed stage
 	// identifiers. The SID is fabricated and used only in in-memory task XML.
 	for _, tc := range []struct {
@@ -41,6 +42,7 @@ func TestStartupMigrationUsesTwoExactOwnedTaskActions(t *testing.T) {
 		{"missing-task", "$task = $null", "none"},
 		{"stock-legacy-action", "$task = NewFixtureTask $exe '--startup' $expectedSid $expectedSid", "legacy"},
 		{"stock-portable-action", "$task = NewFixtureTask $portableExe '--startup' $expectedSid $expectedSid", "portable"},
+		{"stock-installed-action", "$task = NewFixtureTask $installedExe '--startup' $expectedSid $expectedSid", "installed"},
 		{"similarly-named-directory", `$task = NewFixtureTask 'C:\Program Files\XProxyStartup Old\startup\XProxy.exe' '--startup' $expectedSid $expectedSid`, "refused:action-path"},
 		{"portable-copy-outside-protected-root", `$task = NewFixtureTask 'C:\Users\fixture\Desktop\XProxy.exe' '--startup' $expectedSid $expectedSid`, "refused:action-path"},
 		{"wrong-arguments", "$task = NewFixtureTask $portableExe '--not-startup' $expectedSid $expectedSid", "refused:arguments"},
@@ -79,6 +81,10 @@ $taskSDDL = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;AU)'
 $stockSDDL = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;CI;0x00120116;;;AU)(A;CI;0x00120116;;;LS)(A;CI;0x00120116;;;NS)(A;OICIIO;FA;;;CO)'
 $identity = [pscustomobject] @{ Name = 'fixture' }
 $requestedStartupAction = 'portable'
+function ExpectedFixtureTarget {
+    if ($requestedStartupAction -ceq 'installed') { return $installedExe }
+    return $portableExe
+}
 $root = [pscustomobject] @{ SDDL = $stockSDDL }
 $root | Add-Member ScriptMethod GetSecurityDescriptor {
     param([int]$flags)
@@ -87,13 +93,30 @@ $root | Add-Member ScriptMethod GetSecurityDescriptor {
 $root | Add-Member ScriptMethod RegisterTaskDefinition {
     param($name, $definition, $flags, $uid, $password, $type, $sddl)
     if ($name -cne $taskName -or $flags -ne 60 -or $uid -cne $expectedSid -or $null -ne $password -or $type -ne 3 -or $null -ne $sddl -or
-        $definition.Settings.Enabled -or $definition.Actions.Next.Path -cne $portableExe -or $definition.Actions.Next.Arguments -cne '--startup') {
+        $definition.Settings.Enabled -or $definition.Actions.Next.Path -cne (ExpectedFixtureTarget) -or $definition.Actions.Next.Arguments -cne '--startup') {
         throw 'Fixture requires a disabled, update-only portable action without ACL rewrite.'
     }
     $script:fixtureUpdates++
-    $script:fixtureCurrent = NewMigratingFixtureTask $portableExe
+    $script:fixtureCurrent = NewMigratingFixtureTask (ExpectedFixtureTarget)
     if ($script:fixtureMode -eq 'changed-after') { $script:fixtureCurrent.SDDL += '(A;;FW;;;AU)' }
 }
+$root | Add-Member ScriptMethod RegisterTask {
+    param($name, $definition, $flags, $uid, $password, $type, $sddl)
+    if ($name -cne $taskName -or $flags -ne 58 -or $uid -cne $expectedSid -or $null -ne $password -or $type -ne 3 -or
+        $script:fixtureCurrent -or $sddl -cne 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)') {
+        throw 'Creation must be disabled and create-only, with exact SYSTEM/admin ACL.'
+    }
+    $doc = [xml] $definition
+    if ($doc.Task.Settings.Enabled -cne 'false' -or $doc.Task.Actions.Exec.Command -cne $installedExe -or
+        $doc.Task.Principals.Principal.UserId -cne $expectedSid -or $doc.Task.Triggers.LogonTrigger.UserId -cne $expectedSid) {
+        throw 'Wrong disabled configuration or direct installation target.'
+    }
+    $script:fixtureCreates++
+    $script:fixtureCurrent = NewMigratingFixtureTask $installedExe
+    $script:fixtureCurrent.SDDL = $sddl
+    if ($script:fixtureMode -ceq 'new-dacl-modified') { $script:fixtureCurrent.SDDL += '(A;;FW;;;AU)' }
+}
+
 function NewMigratingFixtureTask([string]$command) {
     $fixture = NewFixtureTask $command '--startup' $expectedSid $expectedSid
     $actions = [pscustomobject] @{ Next = $null }
@@ -150,6 +173,11 @@ func TestStartupMigrationSchedulerMutationIsBounded(t *testing.T) {
 		{"fresh-create-only", "$script:fixtureCurrent = $null", "portable:true:0:1"},
 		{"disabled-legacy-update-only", "", "portable:true:1:0"},
 		{"existing-portable-enable-only", "$script:fixtureCurrent = NewMigratingFixtureTask $portableExe", "portable:true:0:0"},
+		{"new-installed-create-disabled-first", "$requestedStartupAction = 'installed'; $script:fixtureCurrent = $null", "installed:true:0:1"},
+		{"new-installed-dacl-modified-stays-disabled", "$requestedStartupAction = 'installed'; $script:fixtureCurrent = $null; $script:fixtureMode = 'new-dacl-modified'", "refused:task-security:false:0:1"},
+		{"disabled-legacy-to-installed", "$requestedStartupAction = 'installed'", "installed:true:1:0"},
+		{"disabled-portable-to-installed", "$requestedStartupAction = 'installed'; $script:fixtureCurrent = NewMigratingFixtureTask $portableExe", "installed:true:1:0"},
+		{"enabled-legacy-not-migrated-implicitly", "$requestedStartupAction = 'installed'; $script:fixtureCurrent.Enabled = $true", "refused:legacy-enabled:true:0:0"},
 		{"legacy-still-enabled", "$script:fixtureCurrent.Enabled = $true", "refused:legacy-enabled:true:0:0"},
 		{"legacy-still-running", "$script:fixtureCurrent.Instances = 1", "refused:legacy-enabled:false:0:0"},
 		{"legacy-leaf-untrusted", "$script:fixtureCurrent.SDDL += '(A;;FW;;;AU)'", "refused:task-security:false:0:0"},

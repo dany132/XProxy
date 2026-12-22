@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -51,9 +53,429 @@ func localDir() string {
 	}
 	return filepath.Join(os.Getenv("LOCALAPPDATA"), "XProxy")
 }
-func protectedDir() string { return filepath.Join(os.Getenv("ProgramFiles"), "XProxy") }
-func coreExe() string      { return filepath.Join(protectedDir(), "core-v26.11.9", "xray.exe") }
-func journalPath() string  { return filepath.Join(protectedDir(), "session.json") }
+
+// The app window binds this once from the native Program Files known
+// folder. Test harnesses and separately authenticated worker entry points
+// that do not start a normal GUI keep their own existing path setup.
+type runtimeWorkspace struct {
+	mu      sync.Mutex
+	base    string
+	root    string
+	release func()
+}
+
+var guiRuntimeWorkspace *runtimeWorkspace
+
+var errRuntimeWorkspaceUnsafe = errors.New("Защита рабочей папки XProxy не подтверждена. Профиль и настройки доступны, но подключение и изменения компонентов остановлены. Существующие файлы не изменены")
+
+func bindGUIRuntimeWorkspace() func() {
+	w := &runtimeWorkspace{}
+	if base, err := appUpdateBasePath(); err == nil {
+		w.base = base
+		w.root = filepath.Join(filepath.Dir(base), "XProxy")
+	}
+	guiRuntimeWorkspace = w
+	return func() {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.release != nil {
+			w.release()
+			w.release = nil
+		}
+	}
+}
+
+func runtimeProgramFiles() string {
+	if w := guiRuntimeWorkspace; w != nil {
+		if w.base == "" {
+			return ""
+		}
+		return filepath.Dir(w.base)
+	}
+	return os.Getenv("ProgramFiles")
+}
+
+func protectedDir() string {
+	if w := guiRuntimeWorkspace; w != nil {
+		if w.root == "" {
+			// A failed native lookup must not fall through to a relative
+			// path or to the inherited ProgramFiles environment override.
+			return "\x00"
+		}
+		return w.root
+	}
+	return filepath.Join(runtimeProgramFiles(), "XProxy")
+}
+
+func (w *runtimeWorkspace) available() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.release != nil
+}
+
+func runtimeWorkspaceReadable() bool {
+	return guiRuntimeWorkspace == nil || guiRuntimeWorkspace.available()
+}
+
+// Unlike binaries and update helpers, the workspace contains live Xray
+// credentials and recovery data. Read/list grants to ordinary accounts
+// make an object unsuitable even when it is protected against writes.
+func runtimeConfidentialACL(acl []byte) bool {
+	if len(acl) < 8 {
+		return false
+	}
+	n := int(binary.LittleEndian.Uint16(acl[4:6]))
+	for off, i := 8, 0; i < n; i++ {
+		if off > len(acl)-8 {
+			return false
+		}
+		sz := int(binary.LittleEndian.Uint16(acl[off+2 : off+4]))
+		if sz < 16 || off+sz > len(acl) || acl[off] > 1 {
+			return false
+		}
+		if acl[off] == 0 && binary.LittleEndian.Uint32(acl[off+4:off+8]) != 0 &&
+			!bootstrapTrustedSID(acl[off+8:off+sz]) {
+			return false
+		}
+		off += sz
+	}
+	return true
+}
+
+func runtimeConfidentialObject(path string, dir bool, requireProtected bool) bool {
+	h, _, release, err := appFullUninstallCoreOpenAccess(path, dir, false, true, false)
+	if err != nil {
+		return false
+	}
+	defer release()
+	sd, err := bootstrapRootSecurity(h)
+	if err != nil {
+		return false
+	}
+	defer kernel.NewProc("LocalFree").Call(sd)
+	owner, acl, protected := appUpdateACLParts(sd)
+	return (!requireProtected || protected) && bootstrapOwnerTrusted(owner) && runtimeConfidentialACL(acl)
+}
+
+// Inspect without creating/migrating any existing folder. When a user has
+// actually requested Connect/installation, create only the missing canonical
+// directory under the verified parent with its final protected permissions.
+func checkRuntimeWorkspace(create bool) (bool, error) {
+	w := guiRuntimeWorkspace
+	if w == nil {
+		return true, nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.release != nil {
+		return true, nil
+	}
+	if w.base == "" || w.root != filepath.Join(filepath.Dir(w.base), "XProxy") {
+		return false, errRuntimeWorkspaceUnsafe
+	}
+	if _, err := os.Lstat(w.root); os.IsNotExist(err) && !create {
+		// A missing root is harmless for GUI and settings; no journal has
+		// been trusted or modified. Return an error for an untrusted parent.
+		unlock, err := holdProtectedStartupParents(w.base)
+		if err != nil {
+			return false, errRuntimeWorkspaceUnsafe
+		}
+		unlock()
+		return false, nil
+	}
+	parentUnlock, err := profileOpenDirectoryChain(filepath.Dir(w.base))
+	if err != nil {
+		return false, errRuntimeWorkspaceUnsafe
+	}
+	defer parentUnlock()
+	parentTrust, err := holdProtectedStartupParents(w.base)
+	if err != nil {
+		return false, errRuntimeWorkspaceUnsafe
+	}
+	defer parentTrust()
+	if _, err := os.Lstat(w.root); os.IsNotExist(err) && create {
+		if err = filterUpdatePrivateDir(w.root, true); err != nil {
+			return false, errRuntimeWorkspaceUnsafe
+		}
+	}
+	release, err := profileOpenDirectoryChain(w.root)
+	if err != nil {
+		return false, errRuntimeWorkspaceUnsafe
+	}
+	if !runtimeConfidentialObject(w.root, true, true) {
+		release()
+		return false, errRuntimeWorkspaceUnsafe
+	}
+	w.release = release
+	return true, nil
+}
+
+func requireRuntimeWorkspace() error {
+	_, err := checkRuntimeWorkspace(true)
+	return err
+}
+
+var errRuntimeWorkspaceRepairCancelled = errors.New("Исправление рабочей папки отменено")
+var errRuntimeWorkspaceRepairPending = errors.New("Сначала отключите прежнее соединение и завершите восстановление XProxy. Права и файлы рабочей папки не изменены")
+var errRuntimeWorkspaceLegacyCore = errors.New("Не подтверждён целый штатный пакет Xray. Прежняя рабочая папка и её файлы сохранены")
+
+func runtimeNetworkProcessPresent() (bool, error) {
+	snapshot, _, err := kernel.NewProc("CreateToolhelp32Snapshot").Call(2, 0)
+	if snapshot == ^uintptr(0) {
+		return false, err
+	}
+	defer kernel.NewProc("CloseHandle").Call(snapshot)
+	entry := processEntry{size: uint32(unsafe.Sizeof(processEntry{}))}
+	first, next := kernel.NewProc("Process32FirstW"), kernel.NewProc("Process32NextW")
+	ok, _, err := first.Call(snapshot, uintptr(unsafe.Pointer(&entry)))
+	if ok == 0 {
+		return false, err
+	}
+	for ok != 0 {
+		name := syscall.UTF16ToString(entry.name[:])
+		if strings.EqualFold(name, "xray.exe") || strings.EqualFold(name, "ProxiFyre.exe") {
+			return true, nil
+		}
+		ok, _, err = next.Call(snapshot, uintptr(unsafe.Pointer(&entry)))
+	}
+	if !errors.Is(err, syscall.Errno(18)) { // ERROR_NO_MORE_FILES
+		return false, err
+	}
+	return false, nil
+}
+
+func runtimeLegacyRepairIdle(w *runtimeWorkspace, sid string) error {
+	actual, err := startupUser()
+	if err != nil || actual != sid {
+		return errRuntimeWorkspaceRepairPending
+	}
+	status := appFullUninstallCoreReadStartup(sid)
+	if status.unknown || status.other {
+		return errRuntimeWorkspaceRepairPending
+	}
+	if err := appFullUninstallCoreBlockJournal(filepath.Join(localDir(), "browser-proxy-recovery.dpapi"),
+		filepath.Join(w.root, "session.json"), filterUpdateJournalPath(w.root), externalFilterJournal(w.root),
+		filepath.Join(w.root, componentCoreSelection)); err != nil {
+		return errRuntimeWorkspaceRepairPending
+	}
+	s, present, err := inspectService(svcName)
+	if err != nil || present && s.State != "Stopped" {
+		return errRuntimeWorkspaceRepairPending
+	}
+	if active, err := runtimeNetworkProcessPresent(); err != nil || active {
+		return errRuntimeWorkspaceRepairPending
+	}
+	return nil
+}
+
+// Keep the entire old embedded Xray package open and verify its ordinary
+// native files, exact ownership and pinned official bytes. A different core,
+// partial package, or unexpected file is never blessed by an ACL repair.
+func holdRuntimeLegacyCore(root, sid string) (func(), func(bool) bool, error) {
+	dir := filepath.Join(root, "core-v"+embeddedXrayVersion)
+	unlockDir, err := profileOpenDirectoryChain(dir)
+	if os.IsNotExist(err) {
+		return func() {}, func(bool) bool {
+			_, err := os.Lstat(dir)
+			return os.IsNotExist(err)
+		}, nil
+	}
+	if err != nil {
+		return nil, nil, errRuntimeWorkspaceLegacyCore
+	}
+	type member struct {
+		h   syscall.Handle
+		pin appFullUninstallCorePin
+	}
+	var files []member
+	releases := []func(){unlockDir}
+	closeAll := func() {
+		for i := len(releases) - 1; i >= 0; i-- {
+			releases[i]()
+		}
+	}
+	fail := func() (func(), func(bool) bool, error) {
+		closeAll()
+		return nil, nil, errRuntimeWorkspaceLegacyCore
+	}
+	if appLegacyCleanupCheckProfileOwner(dir, true, sid) != nil {
+		return fail()
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != len(appFullUninstallCorePins) {
+		return fail()
+	}
+	for _, entry := range entries {
+		pin, known := appFullUninstallCorePins[entry.Name()]
+		if !known {
+			return fail()
+		}
+		h, info, release, err := appFullUninstallCoreOpenAccess(filepath.Join(dir, entry.Name()), false, false, true, true)
+		if err != nil {
+			return fail()
+		}
+		releases = append(releases, release)
+		if uint64(info.FileSizeHigh)<<32|uint64(info.FileSizeLow) != pin.size || appLegacyCleanupProfileOwner(h, sid) != nil {
+			return fail()
+		}
+		files = append(files, member{h, pin})
+	}
+	// The initial proof may run on known legacy ACLs. The postcondition
+	// refuses to start any executable whose children still grant writes.
+	verify := func(private bool) bool {
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != len(files) ||
+			(private && !appFullUninstallCorePrivate(dir, true)) {
+			return false
+		}
+		for _, x := range files {
+			if private && !appFullUninstallCorePrivateHandle(x.h) {
+				return false
+			}
+			if _, err := syscall.Seek(x.h, 0, 0); err != nil || !appFullUninstallCoreMatchBytes(x.h, x.pin) {
+				return false
+			}
+		}
+		return true
+	}
+	if !verify(false) {
+		return fail()
+	}
+	return closeAll, verify, nil
+}
+
+// Called solely from an explicit Connect action. The strict startup/mutation
+// guards never repair a folder, the installer never adopts a writable folder,
+// and an unexpected owner or DACL is retained without changes.
+func repairRuntimeWorkspaceWithConsent(approve func() bool) error {
+	w := guiRuntimeWorkspace
+	if w == nil || w.root == "" {
+		return errRuntimeWorkspaceUnsafe
+	}
+	parentUnlock, err := profileOpenDirectoryChain(filepath.Dir(w.base))
+	if err != nil {
+		return errRuntimeWorkspaceUnsafe
+	}
+	defer parentUnlock()
+	parentTrust, err := holdProtectedStartupParents(w.base)
+	if err != nil {
+		return errRuntimeWorkspaceUnsafe
+	}
+	defer parentTrust()
+	release, err := profileOpenDirectoryChain(w.root)
+	if err != nil {
+		return errRuntimeWorkspaceUnsafe
+	}
+	defer release()
+	h, err := openBootstrapRootForACL(w.root)
+	if err != nil {
+		return errRuntimeWorkspaceUnsafe
+	}
+	defer syscall.CloseHandle(h)
+	userSID, err := currentBootstrapUserSID()
+	if err != nil {
+		return errRuntimeWorkspaceUnsafe
+	}
+	sd, err := bootstrapRootSecurity(h)
+	if err != nil {
+		return errRuntimeWorkspaceUnsafe
+	}
+	owner, acl, protected := appUpdateACLParts(sd)
+	safeLegacy := protected && bootstrapOwnerTrusted(owner) && legacyBootstrapACL(acl, userSID)
+	kernel.NewProc("LocalFree").Call(sd)
+	if !safeLegacy {
+		return errRuntimeWorkspaceUnsafe
+	}
+	sid, err := startupUser()
+	if err != nil {
+		return errRuntimeWorkspaceUnsafe
+	}
+	if err := runtimeLegacyRepairIdle(w, sid); err != nil {
+		return err
+	}
+	if !approve() {
+		return errRuntimeWorkspaceRepairCancelled
+	}
+	closePackage, verifyPackage, err := holdRuntimeLegacyCore(w.root, sid)
+	if err != nil {
+		return err
+	}
+	defer closePackage()
+	if err := runtimeLegacyRepairIdle(w, sid); err != nil {
+		return err
+	}
+	if err := tightenLegacyBootstrapACL(h, userSID); err != nil {
+		return errRuntimeWorkspaceUnsafe
+	}
+	if !verifyPackage(true) {
+		return errors.New("Права рабочей папки исправлены, но проверка установленного Xray не завершилась. Запуск ядра остановлен; файлы не удалены")
+	}
+	if err := runtimeLegacyRepairIdle(w, sid); err != nil {
+		return err
+	}
+	return requireRuntimeWorkspace()
+}
+
+func openRuntimeChildDir(path string) (func(), error) {
+	if guiRuntimeWorkspace == nil {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			return nil, err
+		}
+		return func() {}, nil
+	}
+	if err := requireRuntimeWorkspace(); err != nil || filepath.Dir(path) != protectedDir() {
+		return nil, errRuntimeWorkspaceUnsafe
+	}
+	if _, err := os.Lstat(path); os.IsNotExist(err) {
+		if err = filterUpdatePrivateDir(path, true); err != nil {
+			return nil, errRuntimeWorkspaceUnsafe
+		}
+	}
+	release, err := profileOpenDirectoryChain(path)
+	if err != nil {
+		return nil, errRuntimeWorkspaceUnsafe
+	}
+	if !runtimeConfidentialObject(path, true, false) {
+		release()
+		return nil, errRuntimeWorkspaceUnsafe
+	}
+	return release, nil
+}
+
+// An existing component can outlive a folder migration. Do not execute it
+// merely because its parent workspace is trusted: hold the precise ordinary
+// executable and verify its own and its package directory's permissions.
+func holdRuntimeCoreExecutable(binary string) (func(), error) {
+	if guiRuntimeWorkspace == nil {
+		return func() {}, nil
+	}
+	if err := requireRuntimeWorkspace(); err != nil || !strings.EqualFold(filepath.Base(binary), "xray.exe") ||
+		!strings.EqualFold(filepath.Dir(filepath.Dir(binary)), protectedDir()) {
+		return nil, errRuntimeWorkspaceUnsafe
+	}
+	h, info, release, err := appFullUninstallCoreOpenAccess(binary, false, false, true, true)
+	if err != nil {
+		return nil, errRuntimeWorkspaceUnsafe
+	}
+	if !appFullUninstallCorePrivateHandle(h) || !appFullUninstallCorePrivate(filepath.Dir(binary), true) {
+		release()
+		return nil, errRuntimeWorkspaceUnsafe
+	}
+	if strings.EqualFold(binary, coreExe()) {
+		pin := appFullUninstallCorePins["xray.exe"]
+		if uint64(info.FileSizeHigh)<<32|uint64(info.FileSizeLow) != pin.size || !appFullUninstallCoreMatchBytes(h, pin) {
+			release()
+			return nil, errRuntimeWorkspaceLegacyCore
+		}
+	}
+	return release, nil
+}
+
+func coreExe() string     { return filepath.Join(protectedDir(), "core-v26.11.9", "xray.exe") }
+func journalPath() string { return filepath.Join(protectedDir(), "session.json") }
+
+var errXProxyAlreadyRunning = errors.New("XProxy уже запущен")
+
 func mutex() (uintptr, error) {
 	h, _, e := kernel.NewProc("CreateMutexW").Call(0, 1, uintptr(unsafe.Pointer(utf(`Global\XProxy-Selective-Preview-v1`))))
 	if h == 0 {
@@ -61,7 +483,7 @@ func mutex() (uintptr, error) {
 	}
 	if e == syscall.Errno(183) {
 		kernel.NewProc("CloseHandle").Call(h)
-		return 0, fmt.Errorf("XProxy уже запущен")
+		return 0, errXProxyAlreadyRunning
 	}
 	return h, nil
 }
@@ -148,7 +570,23 @@ func hidden(ctx context.Context, p string, args ...string) *exec.Cmd {
 func ps(script string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	return hidden(ctx, systemExe(`WindowsPowerShell\v1.0\powershell.exe`), "-NoProfile", "-NonInteractive", "-Command", script).Output()
+	if guiRuntimeWorkspace == nil {
+		return hidden(ctx, systemExe(`WindowsPowerShell\v1.0\powershell.exe`), "-NoProfile", "-NonInteractive", "-Command", script).Output()
+	}
+	programFiles := runtimeProgramFiles()
+	system, err := externalFilterSystemDir()
+	if err != nil || programFiles == "" {
+		return nil, errRuntimeWorkspaceUnsafe
+	}
+	engine := filepath.Join(system, "WindowsPowerShell", "v1.0", "powershell.exe")
+	if err := appUpdatePathCheck(engine, false); err != nil {
+		return nil, errRuntimeWorkspaceUnsafe
+	}
+	cmd := hidden(ctx, engine, "-NoProfile", "-NonInteractive", "-Command", script)
+	cmd.Dir = system
+	cmd.Env = append(os.Environ(), "ProgramFiles="+programFiles, "SystemRoot="+filepath.Dir(system),
+		"PSModulePath="+filepath.Join(filepath.Dir(engine), "Modules"))
+	return cmd.Output()
 }
 
 type service struct {
@@ -184,7 +622,7 @@ func serviceExecutablePath(s service) (string, error) {
 	if !strings.EqualFold(filepath.Base(p), "ProxiFyre.exe") {
 		return "", fmt.Errorf("Неожиданный исполняемый файл службы")
 	}
-	root := filepath.Clean(os.Getenv("ProgramFiles"))
+	root := filepath.Clean(runtimeProgramFiles())
 	clean := filepath.Clean(p)
 	if !filepath.IsAbs(root) || !filepath.IsAbs(p) ||
 		!strings.HasPrefix(strings.ToLower(clean), strings.ToLower(root)+`\`) {
@@ -402,6 +840,16 @@ func recoverSessionParts(browser, filter func() error) error {
 }
 
 func restoreFilterSession() error {
+	if guiRuntimeWorkspace != nil {
+		ready, err := checkRuntimeWorkspace(false)
+		if err != nil || !ready {
+			return err
+		}
+		if _, e := os.Lstat(journalPath()); !os.IsNotExist(e) &&
+			(e != nil || !runtimeConfidentialObject(journalPath(), false, false)) {
+			return errRuntimeWorkspaceUnsafe
+		}
+	}
 	b, e := os.ReadFile(journalPath())
 	if os.IsNotExist(e) {
 		return nil
@@ -639,6 +1087,9 @@ func startCoreWithDiagnostics(s State, ids []string, incident [8]byte) (*coreRun
 }
 
 func startCoreWithMode(s State, ids []string, incident [8]byte, existingOnly bool) (*coreRun, obj, error) {
+	if err := requireRuntimeWorkspace(); err != nil {
+		return nil, nil, err
+	}
 	if trial := componentCoreOverride.Load(); trial != nil {
 		// A trial connection must either use exactly the prepared candidate
 		// or fail; its owner restores the previous selection and reconnects.
@@ -679,6 +1130,11 @@ func startCoreWithMode(s State, ids []string, incident [8]byte, existingOnly boo
 	return startCoreBinary(s, ids, incident, coreExe())
 }
 func startCoreBinary(s State, ids []string, incident [8]byte, binary string) (*coreRun, obj, error) {
+	unlock, err := holdRuntimeCoreExecutable(binary)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer unlock()
 	activity := map[string]activityRoute{}
 	for _, rule := range s.Rules {
 		key := activityKey(rule.Path)
@@ -734,9 +1190,11 @@ func startCoreBinary(s State, ids []string, incident [8]byte, binary string) (*c
 		return nil, nil, e
 	}
 	base := filepath.Join(protectedDir(), "runtime")
-	if e = os.MkdirAll(base, 0700); e != nil {
+	releaseRuntime, e := openRuntimeChildDir(base)
+	if e != nil {
 		return nil, nil, e
 	}
+	defer releaseRuntime()
 	dir, e := os.MkdirTemp(base, "run-")
 	if e != nil {
 		return nil, nil, e
@@ -986,6 +1444,9 @@ func ensureXrayContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := requireRuntimeWorkspace(); err != nil {
+		return err
+	}
 	if _, err := os.Stat(coreExe()); err == nil {
 		return nil
 	} else if !os.IsNotExist(err) {
@@ -1181,20 +1642,10 @@ func stageFilter(dir string) error {
 	}
 	return nil
 }
-func initProtected() error {
-	root := protectedDir()
-	if os.Getenv("ProgramFiles") == "" {
-		return fmt.Errorf("ProgramFiles не определена")
+func cleanupRuntime() {
+	// Production only removes the run directory it created and owns.
+	// An unrelated or stale directory tree must not be swept on launch.
+	if guiRuntimeWorkspace == nil {
+		_ = os.RemoveAll(filepath.Join(protectedDir(), "runtime"))
 	}
-	if e := os.MkdirAll(root, 0700); e != nil {
-		return e
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	c := hidden(ctx, systemExe("icacls.exe"), root, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F")
-	if e := c.Run(); e != nil {
-		return fmt.Errorf("Не удалось ограничить ACL рабочей папки")
-	}
-	return nil
 }
-func cleanupRuntime() { _ = os.RemoveAll(filepath.Join(protectedDir(), "runtime")) }

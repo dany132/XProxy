@@ -313,3 +313,39 @@ func TestAppSetupNativeRemovalHandoff(t *testing.T) {
 		})
 	}
 }
+
+func TestAppSetupPriorWaitUsesOnlyStopAndExplicitExit(t *testing.T) {
+	failure := errors.New("fixture operation still running")
+	for _, tt := range []struct {
+		name                 string
+		idleAfter, exitAfter time.Duration
+		stop                 bool
+		want                 error
+	}{
+		{"already-exited", 0, 1, false, nil},
+		{"ready-but-tray-exit-required", 0, 0, false, errAppSetupPriorOpen},
+		{"stop-then-manual-exit", 2 * time.Second, 3 * time.Second, true, nil},
+		{"incomplete-recovery-bounded", 40 * time.Second, 0, true, failure},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			now := time.Unix(1, 0)
+			var elapsed time.Duration
+			stops := 0
+			err := appSetupWaitVerifiedPriorExit(appSetupPriorWaitOps{
+				stop:   func() { stops++ },
+				exited: func() bool { return tt.exitAfter > 0 && elapsed+1 >= tt.exitAfter },
+				ready: func() error {
+					if elapsed < tt.idleAfter {
+						return failure
+					}
+					return nil
+				},
+				now:  func() time.Time { return now.Add(elapsed) },
+				wait: func(d time.Duration) { elapsed += d },
+			})
+			if !errors.Is(err, tt.want) || (stops > 0) != tt.stop || stops > 1 || elapsed > 27*time.Second {
+				t.Fatalf("stop=%d elapsed=%s err=%v", stops, elapsed, err)
+			}
+		})
+	}
+}

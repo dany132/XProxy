@@ -421,3 +421,20 @@ func TestStartupRecoveryCreatesMissingCopyOnlyForConfirmedTask(t *testing.T) {
 		})
 	}
 }
+
+func TestInstalledStartupMenuDistinguishesPreviousEnabledTask(t *testing.T) {
+	for _, tc := range []struct {
+		enabled, previous bool
+		wantLabel         string
+		wantChecked       bool
+	}{
+		{false, false, "Запускать при входе в Windows", false},
+		{true, false, "Запускать при входе в Windows", true},
+		{true, true, "Отключить старый автозапуск XProxy", false},
+	} {
+		got := startupSettingsMenuItem(tc.enabled, tc.previous)
+		if got.id != idAutoStart || got.label != tc.wantLabel || (got.flags&8 != 0) != tc.wantChecked {
+			t.Fatalf("misleading startup item: %#v; want %q checked=%v", got, tc.wantLabel, tc.wantChecked)
+		}
+	}
+}

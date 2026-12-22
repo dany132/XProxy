@@ -100,3 +100,33 @@ $stage = 'verify'
 if (ReadExactTask) { throw 'Task was not removed' }
 'absent'
 `
+
+// An ordinary uninstall only removes this Windows account's exact new,
+// direct installed task. Leave independent portable/legacy tasks unchanged.
+func appSetupRemoveOwnDirectStartup() error {
+	sid, err := startupUser()
+	if err != nil {
+		return err
+	}
+	out, err := appFullUninstallCoreStartupPS(sid, appLegacyCleanupStartupProofPS+appSetupDirectStartupPreRemovePS+appLegacyCleanupStartupRemovePS)
+	if err != nil || (strings.TrimSpace(string(out)) != "absent" && strings.TrimSpace(string(out)) != "not-installed") {
+		return errors.New("Не удалось безопасно удалить задачу автозапуска установленного XProxy. Программа не удалена")
+	}
+	return nil
+}
+
+const appSetupDirectStartupPreRemovePS = `
+$stage = 'validate'
+foreach ($candidate in $root.GetTasks(1)) {
+    if (($candidate.Name -like 'XProxy Logon*') -and ($candidate.Name -ine $taskName)) {
+        throw 'An independent XProxy startup task is present.'
+    }
+}
+if (!$task -or $script:startupActionKind -cne 'installed') { 'not-installed'; exit 0 }
+$approved = LegacyStartupFingerprint $task
+if ($approved -cnotmatch '^[a-f0-9]{64}$' -or $task.GetInstances(0).Count -ne 0) {
+    throw 'The installed task is not immutable or is in use.'
+}
+if ($task.Enabled) { $task.Enabled = $false }
+$task = ReadExactTask
+`
