@@ -50,6 +50,7 @@ app_special_ndis_windows.go
 app_special_ndis_windows_test.go
 app_update.go
 app_update_0725_compat_windows_test.go
+app_update_github_portable_test.go
 app_update_install_windows.go
 app_update_install_windows_test.go
 app_update_periodic_windows.go
@@ -63,6 +64,9 @@ app_update_portable_windows.go
 app_update_portable_windows_test.go
 app_update_profile_integrity_windows.go
 app_update_profile_integrity_windows_test.go
+app_update_progress.go
+app_update_progress_test.go
+app_update_progress_windows.go
 app_update_reconnect_windows.go
 app_update_reconnect_windows_test.go
 app_update_test.go
@@ -130,6 +134,8 @@ gui_root_startup_entry_qa_test.go
 gui_root_startup_native_qa_windows_test.go
 internal/setupbundle/bundle.go
 internal/setupbundle/bundle_test.go
+journal_live_windows.go
+journal_live_windows_test.go
 journal_surface_windows.go
 journal_surface_windows_test.go
 journal_table_windows.go
@@ -163,6 +169,7 @@ program_path_watch_windows.go
 program_path_watch_windows_test.go
 program_rows_windows.go
 program_search_windows.go
+release_notices_windows.go
 reorder_windows.go
 route_health_windows.go
 route_health_windows_test.go
@@ -216,6 +223,8 @@ tools/release/key_other.go
 tools/release/key_windows.go
 tools/release/main.go
 tools/release/main_test.go
+tools/release/portable.go
+tools/release/portable_test.go
 tools/release/publish.go
 tools/release/publish_test.go
 tools/release/publisher_cred_other.go
