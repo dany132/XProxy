@@ -10,13 +10,15 @@ import (
 	"unsafe"
 )
 
-var addWindow, addInput, dnsMode uintptr
+var addWindow, addInput, dnsMode, dnsSitesMode uintptr
 var editingDNS, editingSOCKS, openSOCKSAfter, openSubscriptionsAfter bool
 var socksEditing *Profile
 var socksReveal uintptr
 var socksName, socksHost, socksPort, socksAuth, socksUser, socksPass uintptr
 
 const idDNSMode = 227
+const idDNSSitesMode = 228
+const dnsSettingsTitle = "DNS через выбранное соединение"
 const idSOCKSForm = 230
 const idSOCKSAuth = 231
 const idSOCKSCheck = 232
@@ -96,10 +98,11 @@ func showSOCKSResults() {
 
 func saveDNSSettings() error {
 	next := cloneState()
-	next.DNS = DNSSettings{Enabled: send(dnsMode, 0xf0, 0, 0) == 1, DoHURL: strings.TrimSpace(textOf(addInput))}
-	if err := next.DNS.validate(); err != nil {
+	dns, err := dnsSettingsFromEditor(send(dnsMode, 0xf0, 0, 0) == 1, send(dnsSitesMode, 0xf0, 0, 0) == 1, textOf(addInput))
+	if err != nil {
 		return err
 	}
+	next.DNS = dns
 	if err := saveState(next); err != nil {
 		return fmt.Errorf("Не удалось сохранить DNS: %w", err)
 	}
@@ -242,7 +245,7 @@ func addServerWnd(h, m, w, l uintptr) uintptr {
 			var err error
 			title := "Добавить сервер"
 			if editingDNS {
-				title = "Настройки DNS"
+				title = dnsSettingsTitle
 				err = saveDNSSettings()
 			} else if editingSOCKS {
 				title = "Настроить SOCKS5"
@@ -263,7 +266,7 @@ func addServerWnd(h, m, w, l uintptr) uintptr {
 		call("DestroyWindow", h)
 		return 0
 	case 2:
-		addWindow = 0
+		addWindow, dnsMode, dnsSitesMode = 0, 0, 0
 		return 0
 	}
 	return call("DefWindowProcW", h, m, w, l)
@@ -294,7 +297,7 @@ func openEditorMode(dns, socks bool) {
 	editingDNS = dns
 	title := "Добавить сервер"
 	if dns {
-		title = "Настройки DNS"
+		title = dnsSettingsTitle
 	}
 	if socks {
 		title = "Настроить SOCKS5"
@@ -312,6 +315,9 @@ func openEditorMode(dns, socks bool) {
 	var bounds windowRect
 	call("GetWindowRect", win, uintptr(unsafe.Pointer(&bounds)))
 	height := uintptr(300)
+	if dns {
+		height = 352
+	}
 	if socks {
 		height = 385
 	}
@@ -329,16 +335,25 @@ func openEditorMode(dns, socks bool) {
 		return h
 	}
 	if dns {
-		dnsMode = add("BUTTON", "Использовать DNS-over-HTTPS через выбранный прокси", 0x10003, 0, 22, 16, 620, 28, idDNSMode)
+		dnsMode = add("BUTTON", "DNS через выбранное соединение для программ", 0x10003, 0, 22, 16, 620, 28, idDNSMode)
+		dnsSitesMode = add("BUTTON", "DNS через выбранное соединение для сайтов", 0x10003, 0, 22, 49, 620, 28, idDNSSitesMode)
 		if state.DNS.Enabled {
 			send(dnsMode, 0xf1, 1, 0)
 		}
-		add("STATIC", "HTTPS-адрес DNS-сервера", 0, 0, 22, 51, 620, 22, 0)
-		addInput = add("EDIT", state.DNS.endpoint(), 0x10080, 0x200, 22, 76, 623, 30, idLink)
+		if state.DNS.SitesEnabled {
+			send(dnsSitesMode, 0xf1, 1, 0)
+		}
+		add("STATIC", "HTTPS-адрес DNS (по умолчанию Cloudflare)", 0, 0, 22, 88, 623, 23, 0)
+		addInput = add("EDIT", state.DNS.endpoint(), 0x10080, 0x200, 22, 113, 623, 30, idLink)
 		send(addInput, 0xc5, 2048, 0)
-		add("STATIC", "Для доменов, которые XProxy видит в запросах выбранных программ. Системный DNS Windows работает как обычно.", 0, 0, 22, 121, 623, 52, 0)
-		add("STATIC", "Изменения вступают в силу при следующем подключении.", 0, 0, 22, 175, 623, 23, 0)
-		add("BUTTON", "Сохранить", 0x1000b, 0, 526, 206, 119, 36, idAdd)
+		siteNote := "Для сайтов: только домены, совпавшие с правилами сайтов по имени. Прямые подключения и системный DNS Windows не меняются."
+		if !state.Sites.Enabled || len(state.Sites.Domains)+len(state.Sites.Categories) == 0 {
+			siteNote += "\r\nСейчас нет включённых правил сайтов по имени."
+		}
+		add("STATIC", siteNote, 0, 0, 22, 160, 623, 56, 0)
+		add("STATIC", "Для программ: только когда имя разрешает сам XProxy.", 0, 0, 22, 223, 623, 23, 0)
+		add("STATIC", "Применится при следующем подключении.", 0, 0, 22, 276, 367, 28, 0)
+		add("BUTTON", "Сохранить", 0x1000b, 0, 526, 266, 119, 36, idAdd)
 	} else if socks {
 		field := func(label string, y int, style, max uintptr) uintptr {
 			add("STATIC", label, 0, 0, 22, y+5, 226, 23, 0)
@@ -382,13 +397,20 @@ func openEditorMode(dns, socks bool) {
 		add("BUTTON", "Добавить", 0x1000b, 0, 526, 206, 119, 36, idAdd)
 	}
 	cancelY := 206
+	if dns {
+		cancelY = 266
+	}
 	if socks {
 		cancelY = 294
 	}
 	add("BUTTON", "Отмена", 0x1000b, 0, 404, cancelY, 112, 36, pickerCancel)
 	call("EnableWindow", win, 0)
 	call("ShowWindow", addWindow, 1)
-	call("SetFocus", addInput)
+	if dns {
+		call("SetFocus", dnsMode)
+	} else {
+		call("SetFocus", addInput)
+	}
 	var m msg
 	for addWindow != 0 {
 		r := int32(call("GetMessageW", uintptr(unsafe.Pointer(&m)), 0, 0, 0))

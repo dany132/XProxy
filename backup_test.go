@@ -312,3 +312,83 @@ func TestFullBackupRejectsMachineLocalAndEmptyEnabledSites(t *testing.T) {
 		t.Fatal("legacy portable format accepted fields of the new format")
 	}
 }
+
+func TestWebsiteDNSNewBackupMaintainsLegacyReadAndWriteContracts(t *testing.T) {
+	s := State{
+		DNS:   DNSSettings{Enabled: true, DoHURL: "https://resolver.example.invalid/dns-query"},
+		Sites: SiteRules{Enabled: true, AutoBrowser: true, Domains: []string{"fixture.example"}},
+	}
+	v2, err := encodeBackup(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v3, err := encodeFullBackup(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fixture := range []struct {
+		header string
+		raw    []byte
+		full   bool
+	}{
+		{backupHeader, v2, false}, {fullBackupHeader, v3, true},
+	} {
+		if !bytes.HasPrefix(fixture.raw, []byte(fixture.header)) || isFullSettingsBackup(fixture.raw) != fixture.full ||
+			bytes.Contains(fixture.raw, []byte("SitesEnabled")) || bytes.Contains(fixture.raw, []byte("SiteDNSEnabled")) {
+			t.Fatalf("changed portable format for app-only legacy mode: %s", fixture.header)
+		}
+		old, err := openBackup(fixture.raw)
+		if err != nil || old.DNS != s.DNS || old.Sites.Enabled != fixture.full {
+			t.Fatalf("legacy backup changed opt-in or resolver: %+v %v", old.DNS, err)
+		}
+		edited := bytes.Replace(fixture.raw, []byte(`"DoHURL":`), []byte(`"SitesEnabled":false,"DoHURL":`), 1)
+		if _, err := openBackup(edited); err == nil {
+			t.Fatalf("accepted non-legacy flag with %s", fixture.header)
+		}
+	}
+	for _, appEnabled := range []bool{false, true} {
+		s.DNS.Enabled, s.DNS.SitesEnabled = appEnabled, true
+		if _, err := encodeBackup(s); err == nil {
+			t.Fatal("v2 silently dropped enabled site DNS")
+		}
+		raw, err := encodeFullBackup(s)
+		if err != nil || !bytes.HasPrefix(raw, []byte(siteDNSBackupHeader)) || !isFullSettingsBackup(raw) ||
+			!bytes.Contains(raw, []byte(`"SiteDNSEnabled":true`)) {
+			t.Fatalf("site DNS lacks explicit v4 format: %v", err)
+		}
+		restored, err := openBackup(raw)
+		if err != nil || restored.DNS != s.DNS || !restored.Sites.Enabled || !restored.Sites.AutoBrowser ||
+			len(restored.Sites.Domains) != 1 || restored.Sites.Domains[0] != s.Sites.Domains[0] {
+			t.Fatalf("v4 settings or site scope lost: %+v %v", restored, err)
+		}
+		for _, bad := range [][]byte{
+			bytes.Replace(raw, []byte(siteDNSBackupHeader), []byte(fullBackupHeader), 1),
+			bytes.Replace(raw, []byte(`"SiteDNSEnabled":true`), []byte(`"SiteDNSEnabled":false`), 1),
+			bytes.Replace(raw, []byte(`"SiteDNSEnabled":true`), []byte(`"SiteDNSEnabled":"true"`), 1),
+			append(append([]byte(nil), raw...), []byte("{}")...),
+		} {
+			if _, err := openBackup(bad); err == nil {
+				t.Fatal("accepted ambiguous or mislabelled DNS backup")
+			}
+		}
+	}
+}
+
+func TestDNSSettingsEditorKeepsIndependentScopesAndResolver(t *testing.T) {
+	for _, programs := range []bool{false, true} {
+		for _, sites := range []bool{false, true} {
+			d, err := dnsSettingsFromEditor(programs, sites, "  https://resolver.example.invalid/dns-query  ")
+			if err != nil || d.Enabled != programs || d.SitesEnabled != sites || d.anyEnabled() != (programs || sites) ||
+				d.endpoint() != "https://resolver.example.invalid/dns-query" {
+				t.Fatalf("editor rewrote DNS settings: %+v %v", d, err)
+			}
+		}
+	}
+	d, err := dnsSettingsFromEditor(false, false, "  ")
+	if err != nil || d.anyEnabled() || d.DoHURL != defaultDoH || d == (DNSSettings{}) {
+		t.Fatalf("explicit off must retain the default service without becoming never configured: %+v %v", d, err)
+	}
+	if _, err := dnsSettingsFromEditor(false, true, "http://resolver.example.invalid/dns-query"); err == nil {
+		t.Fatal("enabled site DNS accepted a non-HTTPS resolver")
+	}
+}

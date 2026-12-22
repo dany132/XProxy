@@ -223,7 +223,7 @@ func settingsMenuItems() []menuItem {
 		importer.flags |= 3
 	}
 	exporter := item(idExport, "Экспорт настроек")
-	dns := checked(idDNSSettings, "DNS через прокси…", state.DNS.Enabled)
+	dns := checked(idDNSSettings, dnsSettingsTitle, state.DNS.anyEnabled())
 	route := checked(idCheckRoute, "Проверять маршрут в фоне…", prefs.CheckRoute)
 	subscriptions := item(idSubscriptionsDialog, "Подписки…")
 	sites := checked(idSiteRules, "Правила сайтов (GeoSite)…", state.Sites.Enabled)

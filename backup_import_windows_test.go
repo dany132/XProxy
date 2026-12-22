@@ -254,3 +254,66 @@ func TestFullTransferRebasesPathsAndRegeneratesLocalPassword(t *testing.T) {
 		t.Fatalf("full reimport was not idempotent: %v", again.err)
 	}
 }
+
+func TestWebsiteDNSSettingsTransferralPreservesScopeAndWarnsOldReaders(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("LOCALAPPDATA", filepath.Join(dir, "Primary"))
+	p, err := parseProfile("socks5://backup-fixture.invalid:1080#Site-DNS")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := State{
+		DNS:      DNSSettings{SitesEnabled: true, DoHURL: "https://dns-fixture.invalid/dns-query"},
+		Profiles: []Profile{p}, SelectedProfileID: p.ID,
+		Sites: SiteRules{Enabled: true, AutoBrowser: true, Domains: []string{"site-fixture.invalid"}},
+	}
+	file := filepath.Join(dir, "dns-transfer-v4.xproxy")
+	var result taskResult
+	transferSettingsWith(true, func(warning string, flags uintptr) uintptr {
+		if flags != 0x134 || !strings.Contains(warning, "0.7.28") || !strings.Contains(warning, "без шифрования") {
+			t.Fatal("version or privacy notice missing")
+		}
+		return 6
+	}, func(saving bool) string {
+		if !saving {
+			t.Fatal("wrong dialog mode")
+		}
+		return file
+	}, func() State { return s }, func(run func() taskResult) { result = run() })
+	if result.err != nil || !strings.Contains(result.msg, "0.7.28") {
+		t.Fatalf("v4 export failed: %v", result.err)
+	}
+	raw, err := os.ReadFile(file)
+	if err != nil || !bytes.HasPrefix(raw, []byte(siteDNSBackupHeader)) {
+		t.Fatalf("wrong archive format: %v", err)
+	}
+
+	t.Setenv("LOCALAPPDATA", filepath.Join(dir, "Destination"))
+	result = importSettingsFile(file, State{})
+	if result.err != nil || result.newState == nil || result.run != nil || !strings.Contains(result.msg, "при следующем подключении") {
+		t.Fatalf("v4 import or pending state failed: %v", result.err)
+	}
+	disk, err := loadState()
+	if err != nil || disk.DNS != s.DNS || !disk.Sites.Enabled || !disk.Sites.AutoBrowser || globalServer(disk) == "" {
+		t.Fatalf("restored DNS scope, server or site settings lost: %v", err)
+	}
+
+	local := State{DNS: DNSSettings{Enabled: true, DoHURL: "https://existing-dns-fixture.invalid/other-query"}}
+	result = importSettingsFile(file, local)
+	if result.err != nil || result.newState == nil || result.newState.DNS != local.DNS || !strings.Contains(result.msg, "Существующие настройки DNS") {
+		t.Fatal("v4 import overwrote current DNS policy or failed to report preservation")
+	}
+
+	t.Setenv("LOCALAPPDATA", filepath.Join(dir, "Rejected"))
+	mislabeled := filepath.Join(dir, "mislabelled-v3.xproxy")
+	if err := os.WriteFile(mislabeled, bytes.Replace(raw, []byte(siteDNSBackupHeader), []byte(fullBackupHeader), 1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result = importSettingsFile(mislabeled, State{})
+	if result.err == nil || result.newState != nil {
+		t.Fatal("accepted a v4 file disguised as v3")
+	}
+	if _, err := os.Stat(filepath.Join(localDir(), "profiles.dpapi")); !os.IsNotExist(err) {
+		t.Fatal("invalid import touched local state")
+	}
+}

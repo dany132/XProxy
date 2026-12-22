@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 )
 
+const siteDNSBackupHeader = "XPROXY-BACKUP-4\n"
 const fullBackupHeader = "XPROXY-BACKUP-3\n"
 const backupHeader = "XPROXY-BACKUP-2\n"
 const legacyBackupHeader = "XPROXY-BACKUP-1\n"
@@ -36,11 +37,17 @@ type portableSiteRules struct {
 	IPGroups   []string
 }
 
+// The strict portable v2/v3 DNS layout cannot silently grow new fields.
+type portableDNSSettings struct {
+	Enabled bool
+	DoHURL  string
+}
+
 type portableBackup struct {
 	Profiles          []Profile
 	Rules             []Rule
 	SelectedProfileID string
-	DNS               DNSSettings
+	DNS               portableDNSSettings
 	Subscriptions     []Subscription
 	Sites             portableSiteRules
 }
@@ -49,6 +56,15 @@ type portableFullBackup struct {
 	portableBackup
 	SiteEnabled     bool
 	SiteAutoBrowser bool
+}
+
+type portableSiteDNSBackup struct {
+	portableFullBackup
+	SiteDNSEnabled bool
+}
+
+func isFullSettingsBackup(b []byte) bool {
+	return bytes.HasPrefix(b, []byte(fullBackupHeader)) || bytes.HasPrefix(b, []byte(siteDNSBackupHeader))
 }
 
 func encodeBackup(s State) ([]byte, error) {
@@ -60,19 +76,29 @@ func encodeFullBackup(s State) ([]byte, error) {
 }
 
 func encodePortableBackup(s State, full bool) ([]byte, error) {
+	if s.DNS.SitesEnabled && !full {
+		return nil, errors.New("Для переноса DNS сайтов используйте полный экспорт настроек XProxy")
+	}
 	if len(s.Profiles) > backupMaxEntries || len(s.Rules) > backupMaxEntries {
 		return nil, fmt.Errorf("Слишком много подключений или правил для одного файла")
 	}
 	out := portableBackup{
 		Profiles: s.Profiles, Rules: s.Rules, SelectedProfileID: s.SelectedProfileID,
-		DNS: s.DNS, Subscriptions: s.Subscriptions,
+		DNS: portableDNSSettings{Enabled: s.DNS.Enabled, DoHURL: s.DNS.DoHURL}, Subscriptions: s.Subscriptions,
 		Sites: portableSiteRules{Categories: s.Sites.Categories, Domains: s.Sites.Domains, IPGroups: s.Sites.IPGroups},
 	}
 	var payload any = out
 	header := backupHeader
 	if full {
 		header = fullBackupHeader
-		payload = portableFullBackup{portableBackup: out, SiteEnabled: s.Sites.Enabled, SiteAutoBrowser: s.Sites.AutoBrowser}
+		v3 := portableFullBackup{portableBackup: out, SiteEnabled: s.Sites.Enabled, SiteAutoBrowser: s.Sites.AutoBrowser}
+		payload = v3
+		// Existing users keep writing v3. Only explicitly opted-in website
+		// DNS needs v4, because earlier readers reject unknown fields.
+		if s.DNS.SitesEnabled {
+			header = siteDNSBackupHeader
+			payload = portableSiteDNSBackup{portableFullBackup: v3, SiteDNSEnabled: true}
+		}
 	}
 	b, err := json.Marshal(payload)
 	if err != nil {
@@ -100,32 +126,45 @@ func openBackup(b []byte) (State, error) {
 	if bytes.HasPrefix(b, []byte(legacyBackupHeader)) {
 		return State{}, errLegacyBackup
 	}
-	full := bytes.HasPrefix(b, []byte(fullBackupHeader))
-	header := backupHeader
-	if full {
+	var header string
+	switch {
+	case bytes.HasPrefix(b, []byte(siteDNSBackupHeader)):
+		header = siteDNSBackupHeader
+	case bytes.HasPrefix(b, []byte(fullBackupHeader)):
 		header = fullBackupHeader
-	} else if !bytes.HasPrefix(b, []byte(header)) {
+	case bytes.HasPrefix(b, []byte(backupHeader)):
+		header = backupHeader
+	default:
 		return State{}, errInvalidBackup
 	}
 	dec := json.NewDecoder(bytes.NewReader(b[len(header):]))
 	dec.DisallowUnknownFields()
 	var in *portableBackup
-	var enabled, autoBrowser bool
-	if full {
+	var enabled, autoBrowser, siteDNS bool
+	switch header {
+	case siteDNSBackupHeader:
+		var v4 *portableSiteDNSBackup
+		if err := dec.Decode(&v4); err != nil || v4 == nil || !v4.SiteDNSEnabled {
+			return State{}, errInvalidBackup
+		}
+		in, enabled, autoBrowser, siteDNS = &v4.portableBackup, v4.SiteEnabled, v4.SiteAutoBrowser, true
+	case fullBackupHeader:
 		var v3 *portableFullBackup
 		if err := dec.Decode(&v3); err != nil || v3 == nil {
 			return State{}, errInvalidBackup
 		}
 		in, enabled, autoBrowser = &v3.portableBackup, v3.SiteEnabled, v3.SiteAutoBrowser
-	} else if err := dec.Decode(&in); err != nil || in == nil {
-		return State{}, errInvalidBackup
+	default:
+		if err := dec.Decode(&in); err != nil || in == nil {
+			return State{}, errInvalidBackup
+		}
 	}
 	if dec.Decode(new(any)) != io.EOF {
 		return State{}, errInvalidBackup
 	}
 	s := State{
 		Profiles: in.Profiles, Rules: in.Rules, SelectedProfileID: in.SelectedProfileID,
-		DNS: in.DNS, Subscriptions: in.Subscriptions,
+		DNS: DNSSettings{Enabled: in.DNS.Enabled, DoHURL: in.DNS.DoHURL, SitesEnabled: siteDNS}, Subscriptions: in.Subscriptions,
 		Sites: SiteRules{Categories: in.Sites.Categories, Domains: in.Sites.Domains, IPGroups: in.Sites.IPGroups},
 	}
 	if err := validateBackup(s); err != nil {

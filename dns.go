@@ -10,8 +10,21 @@ import (
 const defaultDoH = "https://1.1.1.1/dns-query"
 
 type DNSSettings struct {
-	Enabled bool
-	DoHURL  string
+	Enabled      bool // DNS for the existing program rules.
+	DoHURL       string
+	SitesEnabled bool `json:",omitempty"` // Independent opt-in for matched website rules.
+}
+
+func (d DNSSettings) anyEnabled() bool {
+	return d.Enabled || d.SitesEnabled
+}
+
+func dnsSettingsFromEditor(programs, sites bool, raw string) (DNSSettings, error) {
+	d := DNSSettings{Enabled: programs, SitesEnabled: sites, DoHURL: strings.TrimSpace(raw)}
+	// A blank edit means the default service, and recording it distinguishes
+	// an explicitly saved off switch from a never configured zero value.
+	d.DoHURL = d.endpoint()
+	return d, d.validate()
 }
 
 func (d DNSSettings) endpoint() string {
