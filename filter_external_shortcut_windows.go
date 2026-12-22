@@ -161,7 +161,7 @@ func (s vendorDesktopShortcut) removeNewAt(dir, appDir string) bool {
 	if err != nil || len(b) != int(info.FileSizeLow) || !matchesVendorDesktopLink(b, dir, appDir) {
 		return false
 	}
-	var remove uint32 = 1 // FILE_DISPOSITION_INFO.DeleteFile
+	var remove byte = 1 // FILE_DISPOSITION_INFO.DeleteFile is a Win32 BOOLEAN.
 	rc, _, _ := kernel.NewProc("SetFileInformationByHandle").Call(
 		uintptr(h), 4 /* FileDispositionInfo */, uintptr(unsafe.Pointer(&remove)), unsafe.Sizeof(remove))
 	return rc != 0

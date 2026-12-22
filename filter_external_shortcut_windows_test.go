@@ -5,9 +5,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -36,7 +39,21 @@ func vendorShortcutFixture(t *testing.T, desktop, target, appDir, args string) {
 func vendorShortcutDirs(t *testing.T) (desktop, app, exe string) {
 	t.Helper()
 	root := t.TempDir()
-	desktop, app = filepath.Join(root, "Desktop"), filepath.Join(root, "ProxiFyre")
+	// %TEMP% on a Windows runner can be a short-name alias. The production
+	// guard intentionally requires a canonical known-folder path, so make
+	// both fixture paths canonical before writing or testing Shell Links.
+	h, err := syscall.CreateFile(utf(root), 0x80, /* FILE_READ_ATTRIBUTES */
+		syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+		nil, syscall.OPEN_EXISTING, 0x02000000|0x00200000, 0)
+	if err != nil {
+		t.Fatalf("cannot open temporary fixture root: %v", err)
+	}
+	canonical := vendorShortcutHandlePath(h)
+	_ = syscall.CloseHandle(h)
+	if !filepath.IsAbs(canonical) {
+		t.Fatal("cannot canonicalize temporary fixture root")
+	}
+	desktop, app = filepath.Join(canonical, "Desktop"), filepath.Join(canonical, "ProxiFyre")
 	for _, d := range []string{desktop, app} {
 		if err := os.Mkdir(d, 0700); err != nil {
 			t.Fatal(err)
@@ -145,6 +162,38 @@ func TestVendorDesktopShortcutRejectsDifferentArgumentsAndHardLinks(t *testing.T
 	})
 }
 
+func logVendorShortcutFixtureProof(t *testing.T, guard vendorDesktopShortcut, desktop, app, path string, raw []byte) {
+	t.Helper()
+	var flags uint32
+	if len(raw) >= 24 {
+		flags = binary.LittleEndian.Uint32(raw[20:])
+	}
+	parent, parentInfo, parentOK := openVendorDesktop(desktop)
+	if parentOK {
+		_ = syscall.CloseHandle(parent)
+	}
+	parentMatch := parentOK && parentInfo.VolumeSerialNumber == guard.volume &&
+		parentInfo.FileIndexHigh == guard.indexHi && parentInfo.FileIndexLow == guard.indexLo
+	t.Logf("fixture snapshot=%t parent=%t parentIdentity=%t exactLink=%t flags=%#x bytes=%d",
+		!guard.snapshotUTC.IsZero(), parentOK, parentMatch, matchesVendorDesktopLink(raw, desktop, app), flags, len(raw))
+	h, err := syscall.CreateFile(utf(path), syscall.GENERIC_READ|0x10000 /* DELETE */, syscall.FILE_SHARE_READ,
+		nil, syscall.OPEN_EXISTING, 0x00200000 /* OPEN_REPARSE_POINT */, 0)
+	if err != nil {
+		t.Logf("fixture Delete+Read handle rejected: %v", err)
+		return
+	}
+	defer syscall.CloseHandle(h)
+	var info syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(h, &info); err != nil {
+		t.Logf("fixture handle information rejected: %v", err)
+		return
+	}
+	createdAfter := time.Unix(0, info.CreationTime.Nanoseconds()).UTC().Sub(guard.snapshotUTC)
+	t.Logf("fixture canonicalLeaf=%t attributes=%#x count=%d sameVolume=%t createdAfterSnapshot=%v",
+		strings.EqualFold(vendorShortcutHandlePath(h), path), info.FileAttributes, info.NumberOfLinks,
+		info.VolumeSerialNumber == guard.volume, createdAfter)
+}
+
 func TestExternalFilterCleansOnlyFreshShortcutWhenVendorReturns(t *testing.T) {
 	for _, tt := range []struct {
 		name, action              string
@@ -170,13 +219,22 @@ func TestExternalFilterCleansOnlyFreshShortcutWhenVendorReturns(t *testing.T) {
 				t.Fatal(err)
 			}
 			tx := &externalFilterComponentUpdate{}
+			var called, removed bool
 			if err := tx.finishBundleRun(tt.action, errors.New("fixture failure before reconnect"), tt.exited,
-				externalFilterRecord{}, func() { guard.removeNewAt(desktop, app) }); err == nil {
+				externalFilterRecord{}, func() {
+					called = true
+					removed = guard.removeNewAt(desktop, app)
+				}); err == nil {
 				t.Fatal("shortcut handling swallowed vendor failure")
 			}
 			now, err := os.ReadFile(file)
-			if tt.keep && (err != nil || !bytes.Equal(old, now)) || !tt.keep && !os.IsNotExist(err) {
-				t.Fatalf("shortcut preservation=%v, got %v", tt.keep, err)
+			wantCalled := tt.action == "/package" && tt.exited
+			if called != wantCalled || removed == tt.keep ||
+				tt.keep && (err != nil || !bytes.Equal(old, now)) || !tt.keep && !os.IsNotExist(err) {
+				if err == nil {
+					logVendorShortcutFixtureProof(t, guard, desktop, app, file, now)
+				}
+				t.Fatalf("shortcut preservation=%v, callback=%t (expected %t), handle deletion=%t, read error=%v", tt.keep, called, wantCalled, removed, err)
 			}
 		})
 	}
