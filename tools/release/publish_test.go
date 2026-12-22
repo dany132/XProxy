@@ -587,8 +587,8 @@ func TestPublisherDraftURLRejectsForeignOrMalformedValues(t *testing.T) {
 
 func TestPublisherRequiresCurrentSignedCleanup(t *testing.T) {
 	current := mockPlanForTag("v" + cleanupVersion)
-	if cleanupVersion != "0.7.27" || !requiresReleaseCleanup(current) ||
-		requiresReleaseCleanup(mockPlanForTag("v0.7.26")) ||
+	if cleanupVersion != "0.7.28" || !requiresReleaseCleanup(current) ||
+		requiresReleaseCleanup(mockPlanForTag("v0.7.27")) ||
 		requiresReleaseCleanup(mockPlanForTag("v"+cleanupVersion+"-preview.1")) {
 		t.Fatalf("manual cleanup release gate does not match the current stable version %q", cleanupVersion)
 	}
@@ -596,7 +596,7 @@ func TestPublisherRequiresCurrentSignedCleanup(t *testing.T) {
 	for _, d := range releasePrimaryDownloads(current) {
 		if d.name == cleanupBatName() {
 			found = true
-			if !strings.HasSuffix(releaseAssetDownloadURL(current, d.name), "/v0.7.27/XProxy-Cleanup-0.7.27-x64.bat") {
+			if !strings.HasSuffix(releaseAssetDownloadURL(current, d.name), "/v0.7.28/XProxy-Cleanup-0.7.28-x64.bat") {
 				t.Fatal("current clean-up download link mismatch")
 			}
 		}

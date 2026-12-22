@@ -207,12 +207,12 @@ func TestAppLegacyCleanupRegistryACLRejectsOnlyEffectiveWrites(t *testing.T) {
 }
 
 func TestAppLegacyCleanupStockInstalledRecordRequiresLiveSignedCanonicalAnchor(t *testing.T) {
-	for _, v := range []string{"0.7.21", "0.7.22", "0.7.23", "0.7.24", "0.7.25", "0.7.26", "0.7.27"} {
+	for _, v := range []string{"0.7.21", "0.7.22", "0.7.23", "0.7.24", "0.7.25", "0.7.26", "0.7.27", "0.7.28"} {
 		if !appLegacyCleanupKnownStockRegistryVersion(v) {
 			t.Fatalf("known Setup version %s excluded", v)
 		}
 	}
-	for _, v := range []string{"", "0.7.20", "0.7.28", "0.7.24-beta", "0.7.25-beta", "0.7.26-preview.1", "0.7.26.0"} {
+	for _, v := range []string{"", "0.7.20", "0.7.29", "0.7.24-beta", "0.7.25-beta", "0.7.26-preview.1", "0.7.26.0"} {
 		if appLegacyCleanupKnownStockRegistryVersion(v) {
 			t.Fatalf("unknown version %q eligible for the stock ACL case", v)
 		}
