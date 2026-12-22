@@ -317,7 +317,9 @@ func TestCleanupBATReportsTrustedOutcomeWithoutPausingPipes(t *testing.T) {
 	for _, required := range []string{
 		"Assert-ExactACL $report $false 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)'",
 		"Read-OrdinaryFile $report 1 65536",
-		"if ($exitCode -eq 0 -and [string]::IsNullOrWhiteSpace($details)) { $exitCode = 1 }",
+		"if ($exitCode -eq 0 -and -not (Test-CleanupSuccessProfile $details)) {",
+		`'\AПрофили XProxy: (удалены|не найдены)\.\r?\n'`,
+		`[regex]::Matches($details,'(?im)^Профили XProxy:').Count -eq 1`,
 		"Write-CleanupResult $exitCode $details",
 		"Профили XProxy: (удалены|не найдены|сохранены|очистка не подтверждена)",
 	} {

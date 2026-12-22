@@ -10,6 +10,12 @@ function Write-CleanupLine([string]$line) {
     } else { [Console]::WriteLine($line) }
 }
 
+# Only the fixed, first line from the verified helper can attest profile removal.
+function Test-CleanupSuccessProfile([string]$details) {
+    return ($details -cmatch '\AПрофили XProxy: (удалены|не найдены)\.\r?\n') -and
+        ([regex]::Matches($details,'(?im)^Профили XProxy:').Count -eq 1)
+}
+
 function Write-CleanupResult([int]$status,[string]$details) {
     $message = 'Очистка не завершена. Настройки могли остаться.'
     if ($status -eq 0) { $message = 'Обработка подтверждённых компонентов завершена. Проверьте в отчёте, что было сохранено.' }
@@ -272,7 +278,10 @@ try {
             [Console]::WriteLine('XProxy report (administrator access): '+$report)
         } catch { }
     }
-    if ($exitCode -eq 0 -and [string]::IsNullOrWhiteSpace($details)) { $exitCode = 1 }
+    if ($exitCode -eq 0 -and -not (Test-CleanupSuccessProfile $details)) {
+        $exitCode = 1
+        $details = 'Профили XProxy: очистка не подтверждена.'
+    }
     Write-CleanupResult $exitCode $details
     exit $exitCode
 } catch {
