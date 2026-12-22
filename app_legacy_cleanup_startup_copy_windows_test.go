@@ -28,7 +28,7 @@ func appLegacyStartupTestProductionTrust(t *testing.T) appUpdateTrust {
 func TestAppLegacyCleanupStartupCopyHistoricalReceipts(t *testing.T) {
 	trust := appLegacyStartupTestProductionTrust(t)
 	proofs := appLegacyCleanupHistoricalStartupProofs()
-	want := []string{"0.7.21", "0.7.22", "0.7.23", "0.7.24", "0.7.25"}
+	want := []string{"0.7.21", "0.7.22", "0.7.23", "0.7.24", "0.7.25", "0.7.26"}
 	if len(proofs) != len(want) {
 		t.Fatalf("unexpected fixed set of release receipts: %d", len(proofs))
 	}
