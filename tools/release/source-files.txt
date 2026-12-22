@@ -175,3 +175,5 @@ app_full_uninstall_filter_firewall_windows.go
 app_full_uninstall_filter_scm_windows.go
 app_full_uninstall_filter_windows.go
 app_full_uninstall_filter_windows_test.go
+app_setup_wizard_windows.go
+app_setup_wizard_windows_test.go

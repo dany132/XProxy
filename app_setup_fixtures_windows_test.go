@@ -15,7 +15,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"strings"
 	"syscall"
 	"testing"
 	"unsafe"
@@ -1085,4 +1087,154 @@ func TestAppSetupFixtureNativeFilesystemAndMemoryRegistration(t *testing.T) {
 			t.Fatal("registered non-AMD64 PE")
 		}
 	})
+}
+
+func TestAppSetupWizardFlowKeepsVerifiedTransactionAndOptions(t *testing.T) {
+	priv := appSetupFixtureTrust(t)
+	stub := appSetupFixturePE(t, pe.IMAGE_FILE_MACHINE_AMD64, 1)
+	exe := appSetupFixturePE(t, pe.IMAGE_FILE_MACHINE_AMD64, 2)
+	m := appSetupFixtureManifest(exe)
+	raw, proof := appSetupFixtureProof(t, priv, m)
+	bundle := appSetupFixtureBundle(t, stub, exe, raw, proof)
+	for _, tc := range []struct {
+		name                                   string
+		available, want, link, launcherFailure bool
+	}{
+		{"safe-start-menu", true, true, true, false},
+		{"explicit-no-shortcut", true, false, false, false},
+		{"unsafe-start-menu-and-launcher-warning", false, true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := appSetupFixtureStoreNew(t)
+			path := filepath.Join(x.root, "wizard-setup-fixture.exe")
+			if err := os.WriteFile(path, bundle, 0600); err != nil {
+				t.Fatal(err)
+			}
+			info := appSetupWizardInfo{Version: m.Version, Destination: x.base, StartMenuAvailable: tc.available}
+			var held bool
+			var phases []appSetupWizardStage
+			install := appSetupMakeWizardInstall(path, m, info, appSetupWizardBackend{
+				verify: appSetupReadPayload,
+				idle: func(path string) (func(), error) {
+					if path != x.base || held {
+						t.Fatal("wrong installation scope")
+					}
+					held = true
+					return func() { held = false }, nil
+				},
+				install: func(base string, c setupbundle.Contents, m appReleaseManifest, options appSetupWizardOptions, report func(appSetupWizardStage)) error {
+					if !held || options.StartMenuShortcut != (tc.available && tc.want) {
+						t.Fatal("unguarded or broadened installer options")
+					}
+					return appSetupInstallWithWizardOptions(base, c, m, x.ops(), options, report)
+				},
+				launcher: func(base string) error {
+					if !held || base != x.base || x.version != m.Version || len(x.binary.manifest) == 0 {
+						t.Fatal("launcher ran before committed installed proof")
+					}
+					if tc.launcherFailure {
+						return errors.New("fixture launcher unavailable")
+					}
+					return nil
+				},
+				shortcut: func(base string) bool {
+					actual, err := appSetupLinkProof(x.link)
+					return base == x.base && err == nil && actual != "" && actual == x.proof
+				},
+			})
+			if x.writes != 0 {
+				t.Fatal("creating the wizard wrote installation state before Install")
+			}
+			got, err := install(appSetupWizardOptions{StartMenuShortcut: tc.want}, func(stage appSetupWizardStage) { phases = append(phases, stage) })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if held || got.Destination != x.base || got.Executable != filepath.Join(x.base, appUpdateInstalledName) || got.StartMenuShortcut != tc.link {
+				t.Fatalf("unexpected installer result: %+v", got)
+			}
+			if got.Uninstaller == "" && !tc.launcherFailure || got.Uninstaller != "" && tc.launcherFailure ||
+				tc.launcherFailure && !strings.Contains(got.Warning, "fixture launcher unavailable") {
+				t.Fatalf("install success and launcher warning confused: %+v", got)
+			}
+			if !tc.available && !strings.Contains(got.Warning, "меню «Пуск»") {
+				t.Fatalf("missing honest shortcut warning: %+v", got)
+			}
+			if want := []appSetupWizardStage{appSetupStageVerify, appSetupStagePrepare, appSetupStageFiles, appSetupStageRegister, appSetupStageLauncher}; !reflect.DeepEqual(phases, want) {
+				t.Fatalf("real stage order: %v, want %v", phases, want)
+			}
+			if tc.link {
+				// Turning off creation during a later repair is not
+				// authorization to remove/recreate an existing owned link.
+				original := x.proof
+				f, c, signed, err := appSetupReadPayload(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer f.Close()
+				if err := appSetupInstallWithWizardOptions(x.base, c, signed, x.ops(), appSetupWizardOptions{}, nil); err != nil {
+					t.Fatal(err)
+				}
+				same, err := appSetupLinkProof(x.link)
+				if err != nil || same != original || x.proof != original {
+					t.Fatal("unchecking creation modified an existing owned link")
+				}
+			}
+			if got, err := install(appSetupWizardOptions{}, nil); err == nil || got.Executable != "" {
+				t.Fatal("wizard was reentrant")
+			}
+		})
+	}
+}
+
+func TestAppSetupWizardRefusesChangedPayloadAndDoesNotMaskPartialFailure(t *testing.T) {
+	priv := appSetupFixtureTrust(t)
+	stub := appSetupFixturePE(t, pe.IMAGE_FILE_MACHINE_AMD64, 1)
+	exe := appSetupFixturePE(t, pe.IMAGE_FILE_MACHINE_AMD64, 2)
+	m := appSetupFixtureManifest(exe)
+	raw, proof := appSetupFixtureProof(t, priv, m)
+	good := appSetupFixtureBundle(t, stub, exe, raw, proof)
+	changed := appSetupFixturePE(t, pe.IMAGE_FILE_MACHINE_AMD64, 3)
+	changedM := appSetupFixtureManifest(changed)
+	changedRaw, changedSig := appSetupFixtureProof(t, priv, changedM)
+	changedSigned := appSetupFixtureBundle(t, stub, changed, changedRaw, changedSig)
+	tampered := bytes.Clone(good)
+	tampered[len(stub)+1024] ^= 1
+	for _, tc := range []struct {
+		name           string
+		data           []byte
+		failAfterGuard bool
+	}{
+		{"tampered", tampered, false}, {"different-signed-build", changedSigned, false}, {"possible-partial-transaction", good, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := finalBootstrapFixturePath(t, t.TempDir())
+			path := filepath.Join(root, "wizard-setup.exe")
+			if err := os.WriteFile(path, tc.data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			var held bool
+			didPrepare := false
+			wantErr := errors.New("fixture metadata write failure")
+			backend := appSetupWizardBackend{
+				verify: appSetupReadPayload,
+				idle: func(string) (func(), error) {
+					didPrepare, held = true, true
+					return func() { held = false }, nil
+				},
+				install: func(string, setupbundle.Contents, appReleaseManifest, appSetupWizardOptions, func(appSetupWizardStage)) error {
+					return wantErr
+				},
+				launcher: func(string) error { t.Fatal("launcher called after setup failure"); return nil },
+				shortcut: func(string) bool { t.Fatal("setup success path called after failure"); return false },
+			}
+			install := appSetupMakeWizardInstall(path, m, appSetupWizardInfo{Version: m.Version, Destination: root}, backend)
+			got, err := install(appSetupWizardOptions{}, nil)
+			if err == nil || held || got.Executable != "" || didPrepare != tc.failAfterGuard {
+				t.Fatalf("incorrect fail-closed installer outcome: %+v %v %t %t", got, err, didPrepare, held)
+			}
+			if tc.failAfterGuard && (!errors.Is(err, wantErr) || !strings.Contains(err.Error(), "восстановления")) {
+				t.Fatalf("setup error did not describe the resumable transaction: %v", err)
+			}
+		})
+	}
 }

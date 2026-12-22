@@ -14,8 +14,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
@@ -498,7 +500,13 @@ func appSetupWindowsStore() appSetupStore {
 	}
 }
 
-func appSetupInstall(base string, c setupbundle.Contents, m appReleaseManifest, store appSetupStore) (result error) {
+func appSetupInstall(base string, c setupbundle.Contents, m appReleaseManifest, store appSetupStore) error {
+	return appSetupInstallWithWizardOptions(base, c, m, store, appSetupWizardOptions{StartMenuShortcut: true}, nil)
+}
+
+func appSetupInstallWithWizardOptions(base string, c setupbundle.Contents, m appReleaseManifest, store appSetupStore,
+	options appSetupWizardOptions, report func(appSetupWizardStage),
+) (result error) {
 	if err := store.protectedDir(base, true); err != nil {
 		return err
 	}
@@ -639,6 +647,7 @@ func appSetupInstall(base string, c setupbundle.Contents, m appReleaseManifest, 
 			upgrade = true
 		}
 	}
+	appSetupReportStage(report, appSetupStageFiles)
 	if intent == nil {
 		var registrationNonce [16]byte
 		if _, err := rand.Read(registrationNonce[:]); err != nil {
@@ -724,7 +733,8 @@ func appSetupInstall(base string, c setupbundle.Contents, m appReleaseManifest, 
 			return e
 		}
 	}
-	if link != "" && !linkOwned && !preserveChangedLink {
+	appSetupReportStage(report, appSetupStageRegister)
+	if options.StartMenuShortcut && link != "" && !linkOwned && !preserveChangedLink {
 		// COM saves to a unique file in our protected directory. No
 		// direct overwrite of an existing redirect or unrelated shortcut.
 		tmp, err := os.CreateTemp(base, "setup-link-*.lnk")
@@ -776,7 +786,7 @@ func appSetupInstall(base string, c setupbundle.Contents, m appReleaseManifest, 
 				result = errors.Join(result, store.removeRegistration())
 			}
 		}()
-	} else if link != "" && !preserveChangedLink && (!linkOwned || (intent.LinkProof != "" && intent.LinkProof == linkProof)) {
+	} else if link != "" && !preserveChangedLink && ((options.StartMenuShortcut && !linkOwned) || (linkOwned && intent.LinkProof != "" && intent.LinkProof == linkProof)) {
 		oldProof, oldErr := store.readLinkProof()
 		if oldErr != nil {
 			return oldErr
@@ -819,56 +829,150 @@ func appSetupInstall(base string, c setupbundle.Contents, m appReleaseManifest, 
 	return errors.Join(appSetupClearIntent(base), appSetupClearRemovalIntent(base))
 }
 
+type appSetupWizardStage uint8
+
+const (
+	appSetupStageVerify appSetupWizardStage = iota + 1
+	appSetupStagePrepare
+	appSetupStageFiles
+	appSetupStageRegister
+	appSetupStageLauncher
+)
+
+type appSetupWizardInfo struct {
+	Version, Destination string
+	StartMenuAvailable   bool
+}
+
+type appSetupWizardOptions struct {
+	StartMenuShortcut bool
+}
+
+type appSetupWizardResult struct {
+	Destination, Executable, Uninstaller, Warning string
+	StartMenuShortcut                             bool
+}
+
+type appSetupWizardInstall func(appSetupWizardOptions, func(appSetupWizardStage)) (appSetupWizardResult, error)
+
+type appSetupWizardBackend struct {
+	verify   func(string) (*os.File, setupbundle.Contents, appReleaseManifest, error)
+	idle     func(string) (func(), error)
+	install  func(string, setupbundle.Contents, appReleaseManifest, appSetupWizardOptions, func(appSetupWizardStage)) error
+	launcher func(string) error
+	shortcut func(string) bool
+}
+
+func appSetupReportStage(report func(appSetupWizardStage), stage appSetupWizardStage) {
+	if report != nil {
+		report(stage)
+	}
+}
+
+func appSetupWizardStartMenu(base string) (string, bool) {
+	link, err := appSetupStartLink()
+	return link, err == nil && link != "" && strings.EqualFold(filepath.VolumeName(base), filepath.VolumeName(link))
+}
+
+func appSetupWizardOwnedStartMenu(base string) bool {
+	link, ok := appSetupWizardStartMenu(base)
+	if !ok {
+		return false
+	}
+	expected, e1 := appSetupReadLinkProof()
+	actual, e2 := appSetupLinkProof(link)
+	if e1 != nil || e2 != nil || expected == "" || actual != expected {
+		return false
+	}
+	matches, err := appSetupShellLink(link, filepath.Join(base, appUpdateInstalledName), false)
+	return err == nil && matches
+}
+
+// Capture only the verified installer identity and the canonical destination.
+// No mutable installation or user state is read via inputs from the GUI.
+func appSetupMakeWizardInstall(path string, initial appReleaseManifest, info appSetupWizardInfo, backend appSetupWizardBackend) appSetupWizardInstall {
+	var called atomic.Bool
+	return func(options appSetupWizardOptions, report func(appSetupWizardStage)) (appSetupWizardResult, error) {
+		var result appSetupWizardResult
+		if !called.CompareAndSwap(false, true) {
+			return result, errors.New("Установка уже запускалась. Для повторной попытки откройте Setup заново")
+		}
+		// The Win32 front end runs this off its GUI thread. Keep Windows
+		// mutex ownership and COM work on a stable thread for the operation.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		appSetupReportStage(report, appSetupStageVerify)
+		f, c, m, err := backend.verify(path)
+		if err != nil {
+			return result, err
+		}
+		defer f.Close()
+		if m != initial {
+			return result, errors.New("Подписанный установщик изменился. Откройте проверенный Setup заново")
+		}
+		appSetupReportStage(report, appSetupStagePrepare)
+		base := info.Destination
+		unlock, err := backend.idle(base)
+		if err != nil {
+			return result, err
+		}
+		defer unlock()
+		options.StartMenuShortcut = options.StartMenuShortcut && info.StartMenuAvailable
+		if err := backend.install(base, c, m, options, report); err != nil {
+			return result, fmt.Errorf("Установка не завершена. Исправьте указанную ошибку и запустите тот же Setup для повторной проверки или восстановления: %w", err)
+		}
+		result.Destination = base
+		result.Executable = filepath.Join(base, appUpdateInstalledName)
+		appSetupReportStage(report, appSetupStageLauncher)
+		var warnings []string
+		if err := backend.launcher(base); err != nil {
+			warnings = append(warnings, "Отдельный Uninstall.exe не подтверждён. Обычное удаление доступно через «Установленные приложения» Windows: "+err.Error())
+		} else {
+			result.Uninstaller = filepath.Join(base, appSetupUninstallLauncherName)
+		}
+		result.StartMenuShortcut = backend.shortcut(base)
+		if options.StartMenuShortcut && !result.StartMenuShortcut {
+			warnings = append(warnings, "Ярлык в меню «Пуск» не создан: безопасность папки или принадлежность имеющегося ярлыка не подтверждена.")
+		} else if !info.StartMenuAvailable && !result.StartMenuShortcut {
+			warnings = append(warnings, "Windows не подтвердила безопасность общего меню «Пуск». Откройте XProxy по указанному пути.")
+		}
+		result.Warning = strings.Join(warnings, "\n\n")
+		return result, nil
+	}
+}
+
 func appSetupRun() error {
 	if len(os.Args) != 1 {
 		return errors.New("Установщик не принимает параметры")
 	}
-	f, c, m, err := appSetupReadPayload(ownExe)
+	path := ownExe
+	// Treat invalid or unsigned input as untrusted before UAC or any
+	// install UI. A second verification occurs when Install is pressed.
+	f, _, m, err := appSetupReadPayload(path)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	if err := f.Close(); err != nil {
+		return err
+	}
 	if !admin() {
-		return shellOpen("runas", ownExe, "")
+		return shellOpen("runas", path, "")
 	}
 	base, err := appUpdateBasePath()
 	if err != nil {
 		return err
 	}
-	if message("Установить XProxy "+appVersion+"?\n\nПрофили, настройки, автозапуск и сетевые компоненты не меняются. Ярлык в меню «Пуск» будет создан, если Windows позволяет сделать это безопасно.", 0x124) != 6 {
-		return nil
-	}
-	close, err := appSetupIdleGuard(base)
-	if err != nil {
-		return err
-	}
-	defer close()
-	if err := appSetupInstall(base, c, m, appSetupWindowsStore()); err != nil {
-		return err
-	}
-	dest := filepath.Join(base, appUpdateInstalledName)
-	instructions := "Запустите приложение по этому пути."
-	if link, e := appSetupStartLink(); e == nil && strings.EqualFold(filepath.VolumeName(base), filepath.VolumeName(link)) {
-		expected, e1 := appSetupReadLinkProof()
-		actual, e2 := appSetupLinkProof(link)
-		if e1 == nil && e2 == nil && expected != "" && expected == actual {
-			instructions = "Откройте XProxy через меню «Пуск»."
-		} else {
-			instructions = "Новый ярлык в меню «Пуск» не создавался. Запустите приложение по этому пути."
-		}
-	} else {
-		instructions = "Windows не подтвердила безопасность общего меню «Пуск»: ярлык не создавался. Запустите приложение по этому пути."
-	}
-	launcher := "\n\nОбычное и полное удаление: Uninstall.exe в той же папке."
-	if err := appSetupInstallLauncher(base); err != nil {
-		launcher = "\n\nНе удалось подтвердить отдельный Uninstall.exe. Обычное удаление доступно в приложении «Установленные приложения» Windows."
-		message("XProxy установлен.\n\n"+dest+"\n\n"+instructions+launcher+"\n\n"+err.Error(), 0x30)
-		return nil
-	}
-	message("XProxy установлен.\n\n"+dest+"\n\n"+instructions+launcher, 0x40)
-	return nil
+	_, canLink := appSetupWizardStartMenu(base)
+	info := appSetupWizardInfo{Version: m.Version, Destination: base, StartMenuAvailable: canLink}
+	install := appSetupMakeWizardInstall(path, m, info, appSetupWizardBackend{
+		verify: appSetupReadPayload, idle: appSetupIdleGuard,
+		install: func(base string, c setupbundle.Contents, m appReleaseManifest, options appSetupWizardOptions, report func(appSetupWizardStage)) error {
+			return appSetupInstallWithWizardOptions(base, c, m, appSetupWindowsStore(), options, report)
+		},
+		launcher: appSetupInstallLauncher, shortcut: appSetupWizardOwnedStartMenu,
+	})
+	return runAppSetupWizard(info, install)
 }
-
 func appSetupBeginRemoval() error { return appSetupBeginRemovalMode(false) }
 
 func appSetupBeginRemovalMode(choose bool) (result error) {
