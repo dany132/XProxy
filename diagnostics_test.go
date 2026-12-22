@@ -421,3 +421,50 @@ func TestDiagnosticFailedReadRemainsVisibleAfterSuccessfulSave(t *testing.T) {
 		t.Fatalf("lost history warning after successful save: rows=%d, saves=%d, coverage=%+v", len(rows), saves, coverage)
 	}
 }
+
+func TestDiagnosticComponentUpdateUsesTheSameComponentForFilterAndReport(t *testing.T) {
+	now := time.Date(2026, 12, 21, 17, 0, 0, 0, time.UTC)
+	d := diagLog{read: func() ([]byte, error) { return nil, os.ErrNotExist }, scheduled: true}
+	scope := diagScope{version: "0.7.27", incident: [8]byte{12}}
+	for _, component := range []diagUpdateComponent{diagUpdateCore, diagUpdateManagedFilter,
+		diagUpdateExternalFilter, diagUpdateUnclassifiedFilter, diagUpdateTransaction} {
+		d.recordComponentUpdate(component, diagUpdateCheck, diagUpdateOffered, scope, now)
+	}
+	d.recordScoped(diagFilterError, diagUnknown, diagNoTransport, diagRouteUnknown, scope, now)
+	d.recordScoped(diagXrayOutbound, diagTimeout, diagTCP, diagRouteUnknown, scope, now)
+	d.recordScoped(diagSessionStarted, diagUnknown, diagNoTransport, diagRouteUnknown, scope, now)
+
+	for _, test := range []struct {
+		component string
+		want      []string
+	}{
+		{"Xray", []string{"xray_geo", ""}},
+		{"ProxiFyre", []string{"proxifyre_managed", "proxifyre_external", "proxifyre_unclassified", ""}},
+		{"XProxy", []string{"transaction", ""}},
+		{"Windows Packet Filter", nil},
+	} {
+		t.Run(test.component, func(t *testing.T) {
+			rows, failed := d.snapshot(now, time.Hour, test.component)
+			if failed || len(rows) != len(test.want) {
+				t.Fatalf("component filtered wrong rows: %d want %d", len(rows), len(test.want))
+			}
+			b, err := buildDiagZIP(diagReportInfo{Generated: now, SnapshotAt: &now, PeriodHours: 1, ComponentFilter: test.component}, rows)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out diagnosticSchemaPatchReport
+			if err := json.Unmarshal(diagnosticSchemaPatchMember(t, b, "events.json"), &out); err != nil {
+				t.Fatal(err)
+			}
+			if len(out.Events) != len(test.want) || out.Info.ComponentFilter != test.component {
+				t.Fatalf("export diverged from snapshot for %s", test.component)
+			}
+			for i, want := range test.want {
+				row := out.Events[i]
+				if row.Component != test.component || row.UpdateComponent != want || (want != "" && row.Source != "component_update") {
+					t.Fatalf("wrong component/source mapping: %+v", row)
+				}
+			}
+		})
+	}
+}

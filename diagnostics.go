@@ -420,7 +420,7 @@ func (d *diagLog) snapshotWithCoverage(now time.Time, period time.Duration, kind
 		if e.Last.Before(now.Add(-period)) || e.Last.After(now) {
 			continue
 		}
-		if kind != "" && diagDefinitions[e.Kind].component != kind {
+		if kind != "" && diagEventComponent(e) != kind {
 			continue
 		}
 		events = append(events, e)
@@ -449,6 +449,21 @@ type diagReportEvent struct {
 	Session         string    `json:"session"`
 	Version         string    `json:"xproxy_version"`
 	Source          string    `json:"source"`
+}
+
+// Classify a typed update consistently in the component filter and report.
+// GeoSite and GeoIP share the Xray package and there is no separate filter
+// for them. A transaction spanning several components remains XProxy.
+func diagEventComponent(e diagEvent) string {
+	if e.Kind == diagComponentUpdateLifecycle {
+		switch e.UpdateComponent {
+		case diagUpdateCore:
+			return "Xray"
+		case diagUpdateManagedFilter, diagUpdateExternalFilter, diagUpdateUnclassifiedFilter:
+			return "ProxiFyre"
+		}
+	}
+	return diagDefinitions[e.Kind].component
 }
 
 func reportDiag(e diagEvent) (diagReportEvent, bool) {
@@ -520,7 +535,7 @@ func reportDiag(e diagEvent) (diagReportEvent, bool) {
 		version = "unknown"
 	}
 	return diagReportEvent{
-		First: e.First, Last: e.Last, Component: def.component, Stage: stage, Severity: severity,
+		First: e.First, Last: e.Last, Component: diagEventComponent(e), Stage: stage, Severity: severity,
 		Code: code, Description: description, Protocol: proto, Route: route, Phase: phase, Reason: reason,
 		UpdateComponent: updateComponent, UpdateStage: updateStage, UpdateResult: updateResult, Incident: diagnosticHexID(e.Incident),
 		Count: e.Count, Session: session, Version: version, Source: source,
