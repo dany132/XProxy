@@ -265,7 +265,12 @@ func appLegacyCleanupPrepare(base, sid string) (appLegacyCleanupPlanState, error
 	if p.setup.unsafeKey {
 		p.retain = append(p.retain, "Запись в реестре не подтверждена как XProxy.")
 	}
-	p.remove, p.retain = append(p.remove, p.core.Remove...), append(p.retain, p.core.Retain...)
+	p.remove = append(p.remove, p.core.Remove...)
+	for _, retained := range p.core.Retain {
+		if retained != "Профили, пароли и настройки текущей учётной записи" {
+			p.retain = append(p.retain, retained)
+		}
+	}
 	var startupRetained bool
 	p.startupProof, startupRetained = appLegacyCleanupStartupProof(sid)
 	if p.startupProof != "" {
@@ -364,7 +369,16 @@ func appLegacyCleanupPlanText(p appLegacyCleanupPlanState) string {
 	return out.String()
 }
 
-func appLegacyCleanupApply(base, stage string, planOnly bool) (string, error) {
+func appLegacyCleanupApply(base, stage string, planOnly bool) (text string, err error) {
+	outcome := appLegacyProfileUnknown
+	defer func() {
+		if !planOnly {
+			if errors.Is(err, errLegacyCleanupProfileRemaining) {
+				text = "Локальные настройки XProxy: часть данных сохранена.\n\n" + text
+			}
+			text = string(outcome) + "\n\n" + text
+		}
+	}()
 	sid, err := startupUser()
 	if err != nil {
 		return "", errors.New("Откройте очистку в той же учётной записи Windows, из которой запущен рабочий стол")
@@ -374,14 +388,59 @@ func appLegacyCleanupApply(base, stage string, planOnly bool) (string, error) {
 		return "", err
 	}
 	defer close()
+	paths, err := appLegacyCleanupCorePaths()
+	if err != nil {
+		return "", err
+	}
+	if paths.sid != sid {
+		return "", errStartupIdentityMismatch
+	}
+	profile := appLegacyProfileOps{
+		guard:         func() error { return appLegacyProfileGuard(paths) },
+		disarmStartup: func() error { return appLegacyProfileDisarmStartup(sid) },
+		scan:          func() (appLegacyProfileInventory, error) { return appLegacyProfileScan(paths) },
+		remove:        appLegacyCleanupCoreOps().remove,
+	}
+	if planOnly {
+		if err := profile.guard(); err != nil {
+			return "", err
+		}
+		i, err := profile.scan()
+		if err != nil {
+			return "", err
+		}
+		p, err := appLegacyCleanupPrepare(base, sid)
+		if err != nil {
+			return "", err
+		}
+		proven := 0
+		for _, item := range i.items {
+			if !item.dir {
+				proven++
+			}
+		}
+		if proven != 0 {
+			p.remove = append(p.remove, "Подтверждённые профили и локальные настройки текущей учётной записи.")
+		}
+		if i.known > proven {
+			p.retain = append(p.retain, "Не подтверждены права или подлинность некоторых файлов профиля XProxy; они будут сохранены.")
+		}
+		return "Только проверка: ничего не изменено.\n\n" + appLegacyCleanupPlanText(p), nil
+	}
+	outcome, text, err = appLegacyCleanupRunProfileThenMachine(
+		func() (appLegacyProfileOutcome, error) { return appLegacyProfileExecute(profile) },
+		func() (string, error) { return appLegacyCleanupApplyMachine(base, stage, sid) },
+	)
+	return text, err
+}
+
+func appLegacyCleanupApplyMachine(base, stage, sid string) (string, error) {
 	p, err := appLegacyCleanupPrepare(base, sid)
 	if err != nil {
 		return "", err
 	}
 	text := appLegacyCleanupPlanText(p)
-	if planOnly {
-		return "Только проверка: ничего не изменено.\n\n" + text, nil
-	}
+
 	steps := appLegacyCleanupSteps{
 		identity: func() error {
 			user, err := startupUser()
@@ -426,7 +485,7 @@ func appLegacyCleanupApply(base, stage string, planOnly bool) (string, error) {
 		defer cleanup()
 	}
 	if err != nil {
-		return text + "\nОчистка не началась; установленные файлы и настройки не изменены.\n", err
+		return text + "\nОчистка общих компонентов не началась; на этом этапе установленные файлы не изменены.\n", err
 	}
 	done, err := appLegacyCleanupRunSteps(steps, vendor)
 	return text + "\nРезультат:\n" + done, err
@@ -575,7 +634,6 @@ func appLegacyCleanupCorePaths() (appFullUninstallCorePaths, error) {
 			return p, err
 		}
 	}
-	p.purgeProfiles = true
 	return p, nil
 }
 
@@ -692,7 +750,12 @@ func appLegacyCleanupProfileACL(acl, current []byte) bool {
 		}
 		if acl[off] == 0 && binary.LittleEndian.Uint32(acl[off+4:off+8])&mutate != 0 {
 			sid := acl[off+8 : off+size]
-			if !bytes.Equal(sid, current) && !bootstrapTrustedSID(sid) {
+			// The stock Creator Owner template has no effect on the object
+			// carrying it. A child is still required to prove its own ACL.
+			flags := acl[off+1]
+			creatorTemplate := flags&0x08 != 0 && flags&0x03 != 0 && flags&^0x1f == 0 &&
+				bytes.Equal(sid, []byte{1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0})
+			if !bytes.Equal(sid, current) && !bootstrapTrustedSID(sid) && !creatorTemplate {
 				return false
 			}
 		}

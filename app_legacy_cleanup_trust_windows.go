@@ -107,6 +107,10 @@ func appLegacyCleanupSafeFailure(err error) string {
 		return "Не совпали поля или подписанные данные записи XProxy в реестре Windows. Запись оставлена."
 	case strings.Contains(s, "журнал") || strings.Contains(s, "восстановлен") || strings.Contains(s, "xproxy работает"):
 		return "Сначала отключитесь и выйдите из XProxy. Если требуется, завершите штатное восстановление соединения."
+	case errors.Is(err, errLegacyCleanupProfileRemaining):
+		return "Часть подтверждаемых локальных настроек или профилей Windows осталась. Данные не удалены принудительно."
+	case strings.Contains(s, "автозапуск") || strings.Contains(s, "планировщик"):
+		return "Не подтверждено безопасное отключение или удаление задачи автозапуска XProxy."
 	case strings.Contains(s, "учётн") || strings.Contains(s, "профил"):
 		return "Не подтверждена нужная учётная запись или безопасная область очистки."
 	case strings.Contains(s, "подпис") || strings.Contains(s, "контрольн"):
