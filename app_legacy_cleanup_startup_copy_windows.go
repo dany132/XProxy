@@ -18,9 +18,12 @@ type appLegacyCleanupStartupCopyPlan struct {
 	identity        syscall.ByHandleFileInformation
 	proof           appSetupProof
 	keptKnown       bool
+	receipt         startupPortableReceiptRemoval
 }
 
-func (p appLegacyCleanupStartupCopyPlan) Ready() bool { return len(p.proof.manifest) != 0 }
+func (p appLegacyCleanupStartupCopyPlan) Ready() bool {
+	return len(p.proof.manifest) != 0 || p.receipt.path != ""
+}
 
 // These are the detached, publicly released signatures of the exact official
 // Windows x64 portable assets, not a local version-resource or name allowlist.
@@ -169,20 +172,52 @@ func appLegacyCleanupStartupFileMatches(h syscall.Handle, info syscall.ByHandleF
 
 func appLegacyCleanupPlanStartupCopy(base, stage, sid, ownTaskProof string, installedProof appSetupProof) appLegacyCleanupStartupCopyPlan {
 	p := appLegacyCleanupStartupCopyPlan{base: base, path: appUpdateScheduledCopy(base), sid: sid}
+	trust, trustErr := configuredAppUpdate()
+	receiptPath := filepath.Join(filepath.Dir(p.path), startupPortableReceiptLeaf)
+	var receipt startupPortableReceiptRemoval
+	var receiptProof appSetupProof
+	if trustErr == nil {
+		var err error
+		receipt, receiptProof, err = startupPortableReceiptRemovalFor(base, sid, trust)
+		if err != nil && !os.IsNotExist(err) {
+			p.keptKnown = true
+			p.Retain = []string{"Копия XProxy и квитанция переносного автозапуска сохранены: принадлежность квитанции текущей учётной записи не подтверждена."}
+			return p
+		}
+	} else if _, err := os.Lstat(receiptPath); !os.IsNotExist(err) {
+		p.keptKnown = true
+		p.Retain = []string{"Квитанция переносного автозапуска XProxy не проверена."}
+		return p
+	}
 	h, info, closeAll, err := appLegacyCleanupOpenStartupCopy(p.path, false)
 	if os.IsNotExist(err) {
+		if receipt.path != "" {
+			if actualSID, sidErr := startupUser(); sidErr != nil || actualSID != sid ||
+				!appLegacyCleanupStartupCopyTaskSafe(sid, ownTaskProof) {
+				p.keptKnown = true
+				p.Retain = []string{"Квитанция переносного автозапуска XProxy сохранена: отсутствие чужих или неподтверждённых задач не доказано."}
+				return p
+			}
+			p.receipt = receipt
+			p.Remove = []string{"Квитанция переносного автозапуска XProxy (после подтверждения отсутствия задач запуска)."}
+		}
 		return p
 	}
 	if err != nil {
 		p.keptKnown = true // An expected canonical location could not be checked.
-		p.Retain = []string{"Копия XProxy для автозапуска сохранена: её защищённый путь или права не подтверждены."}
+		p.Retain = []string{"Копия XProxy для автозапуска сохранена: её точный путь или права не подтверждены."}
 		return p
 	}
 	defer closeAll()
-	trust, err := configuredAppUpdate()
-	if err == nil {
+	if trustErr == nil {
 		current := appLegacyCleanupCurrentStartupProof(base, stage)
-		for _, proof := range append([]appSetupProof{installedProof, current}, appLegacyCleanupHistoricalStartupProofs()...) {
+		proofs := append([]appSetupProof{installedProof, current}, appLegacyCleanupHistoricalStartupProofs()...)
+		if receipt.path != "" {
+			// A receipt is bound to the exact startup copy. A mismatch may be
+			// an interrupted replacement; preserve this ambiguous pair.
+			proofs = []appSetupProof{receiptProof}
+		}
+		for _, proof := range proofs {
 			m, err := verifyAppRelease(trust, proof.manifest, proof.signature)
 			if err == nil && appLegacyCleanupStartupFileMatches(h, info, m) {
 				actualSID, err := startupUser()
@@ -191,13 +226,21 @@ func appLegacyCleanupPlanStartupCopy(base, stage, sid, ownTaskProof string, inst
 					p.Retain = []string{"Копия XProxy для автозапуска сохранена: отсутствие чужих или неподтверждённых задач не доказано."}
 					return p
 				}
-				p.identity, p.proof = info, proof
-				p.Remove = []string{"Подписанная копия XProxy для автозапуска (после подтверждения, что задач запуска нет)."}
+				p.identity, p.proof, p.receipt = info, proof, receipt
+				p.Remove = []string{"Подписанная копия XProxy для автозапуска (после подтверждения отсутствия задач запуска)."}
+				if receipt.path != "" {
+					p.Remove = append(p.Remove, "Квитанция переносного автозапуска XProxy.")
+				}
 				return p
 			}
 		}
 	}
-	p.Retain = []string{"Копия XProxy для автозапуска сохранена: файл не совпал с подтверждённым официальным выпуском."}
+	if receipt.path != "" {
+		p.keptKnown = true
+		p.Retain = []string{"Копия XProxy и квитанция переносного автозапуска сохранены: их связь не подтверждена."}
+	} else {
+		p.Retain = []string{"Копия XProxy для автозапуска сохранена: файл не совпал с подтверждённым официальным выпуском."}
+	}
 	return p
 }
 
@@ -205,7 +248,7 @@ func appLegacyCleanupExecuteStartupCopy(p appLegacyCleanupStartupCopyPlan) error
 	base, err := appUpdateBasePath()
 	if err != nil || !p.Ready() || !strings.EqualFold(base, p.base) ||
 		!strings.EqualFold(p.path, appUpdateScheduledCopy(base)) {
-		return errors.New("Не подтверждён штатный путь копии автозапуска XProxy")
+		return errors.New("Не подтверждён путь для копии автозапуска XProxy")
 	}
 	actualSID, err := startupUser()
 	if err != nil || actualSID != p.sid {
@@ -215,15 +258,35 @@ func appLegacyCleanupExecuteStartupCopy(p appLegacyCleanupStartupCopyPlan) error
 	if err != nil {
 		return err
 	}
-	m, err := verifyAppRelease(trust, p.proof.manifest, p.proof.signature)
-	if err != nil {
-		return err
+	receiptPath := filepath.Join(filepath.Dir(p.path), startupPortableReceiptLeaf)
+	if p.receipt.path != "" {
+		fresh, _, err := startupPortableReceiptRemovalFor(base, p.sid, trust)
+		if err != nil || fresh != p.receipt {
+			return errStartupPortableConflict
+		}
+	} else if _, err := os.Lstat(receiptPath); !os.IsNotExist(err) {
+		return errStartupPortableConflict
 	}
-	return appLegacyCleanupDeleteStartupCopy(p.path, p.identity, m, appLegacyCleanupOpenStartupCopy, func() bool {
+	taskAbsent := func() bool {
 		// Held by the outer BAT: both the XProxy idle mutex and Setup lock.
-		// Separate fresh scheduler check occurs after final file validation.
+		// Separate fresh scheduler checks occur after final file validation.
 		return appLegacyCleanupStartupCopyTaskSafe(p.sid, "")
-	})
+	}
+	if len(p.proof.manifest) != 0 {
+		m, err := verifyAppRelease(trust, p.proof.manifest, p.proof.signature)
+		if err != nil {
+			return err
+		}
+		if err := appLegacyCleanupDeleteStartupCopy(p.path, p.identity, m, appLegacyCleanupOpenStartupCopy, taskAbsent); err != nil {
+			return err
+		}
+	} else if _, err := os.Lstat(p.path); !os.IsNotExist(err) {
+		return errStartupPortableConflict
+	}
+	if p.receipt.path != "" {
+		return startupPortableReceiptDeleteWith(p.receipt, base, p.sid, trust, appLegacyCleanupOpenStartupCopy, taskAbsent)
+	}
+	return nil
 }
 
 func appLegacyCleanupDeleteStartupCopy(path string, want syscall.ByHandleFileInformation, m appReleaseManifest,

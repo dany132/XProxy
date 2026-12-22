@@ -431,38 +431,88 @@ func copyStartupExecutable() error {
 	if err != nil {
 		return err
 	}
-	source := ownExe
-	installed := filepath.Join(base, appUpdateInstalledName)
-	isInstalled := false
-	// Never overwrite an installed update's scheduled copy with a portable EXE.
-	if _, err := os.Lstat(installed); err == nil {
-		if appUpdateProtectedDir(base, false) != nil || appUpdatePathCheck(installed, false) != nil {
-			return errors.New("Не удалось подтвердить защиту установленного XProxy.exe. Восстановите установленную копию; переносная версия её не заменит")
-		}
-		source, isInstalled = installed, true
-	} else if !os.IsNotExist(err) {
-		return errors.New("Не удалось проверить установленную копию XProxy. Переносная версия её не заменит")
-	}
-	dir := filepath.Dir(target)
-	if appUpdatePathCheck(filepath.Dir(dir), true) != nil {
-		return errors.New("Не удалось проверить защищённый каталог XProxy для автозапуска")
-	}
-	if err := appUpdatePathCheck(dir, true); err != nil && !os.IsNotExist(err) {
-		return errors.New("Не удалось проверить каталог резервной копии XProxy для автозапуска")
-	}
-	if err := appUpdatePathCheck(target, false); err != nil && !os.IsNotExist(err) {
-		return errors.New("Не удалось проверить резервный XProxy.exe для автозапуска")
-	}
-	if strings.EqualFold(ownExe, target) {
-		_, err := readStartupExecutable(target, false)
-		return err
-	}
-	b, err := readStartupExecutable(source, isInstalled)
+	sid, err := startupUser()
 	if err != nil {
 		return err
 	}
-	if err := atomicWrite(target, b); err != nil {
-		return errors.New("Не удалось сохранить копию XProxy.exe в защищённом каталоге для автозапуска. Проверьте права на этот каталог")
+	if strings.EqualFold(ownExe, target) {
+		// The currently running scheduled binary cannot be replaced in
+		// place. A rejected portable receipt must be repaired from a
+		// manually launched, signed EXE, not by guessing a legacy target.
+		if startupPortableOriginConflict {
+			return errStartupPortableConflict
+		}
+		_, err := readStartupExecutable(target, false)
+		return err
+	}
+	installed := filepath.Join(base, appUpdateInstalledName)
+	if !strings.EqualFold(ownExe, installed) {
+		trust, err := configuredAppUpdate()
+		if err != nil {
+			return errStartupPortableConflict
+		}
+		// A portable launch must never pick the installed EXE just because
+		// it still exists. Write only the verified current portable version.
+		return startupWritePortableCopy(base, target, sid, trust)
+	}
+
+	// Keep the legacy installed mode for its own executable only. If a
+	// portable-origin receipt exists, do not overwrite that startup scope
+	// or silently return to installed mode.
+	receipt := filepath.Join(filepath.Dir(target), startupPortableReceiptLeaf)
+	if _, err := os.Lstat(receipt); !os.IsNotExist(err) {
+		return errStartupPortableConflict
+	}
+	if !startupSameAccountScope(sid) || appUpdateProtectedDir(base, false) != nil ||
+		appSetupCheckExecutable(installed) != nil || startupEnsurePrivateDirectory(target) != nil {
+		return errStartupPortableConflict
+	}
+	_, before, closeCopy, err := appLegacyCleanupOpenStartupCopy(target, false)
+	existed := err == nil
+	if existed {
+		closeCopy()
+	} else if !os.IsNotExist(err) {
+		return errStartupPortableConflict
+	}
+	trust, err := configuredAppUpdate()
+	if err != nil {
+		return errStartupPortableConflict
+	}
+	proof, proofErr := appSetupReadBinaryProof()
+	m, err := verifyAppRelease(trust, proof.manifest, proof.signature)
+	if proofErr != nil || err != nil || m.Version != appVersion {
+		proof, err = startupCurrentPortableProof(base, installed, trust, portableStartupReceipt{})
+		if err != nil {
+			return errStartupPortableConflict
+		}
+		m, err = verifyAppRelease(trust, proof.manifest, proof.signature)
+		if err != nil || m.Version != appVersion {
+			return errStartupPortableConflict
+		}
+	}
+	b, err := startupReadVerifiedBinary(installed, m)
+	if err != nil {
+		return errStartupPortableConflict
+	}
+	next, err := startupStageProtectedFile(filepath.Dir(target), b)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(next)
+	if !startupPortableCopyMatches(next, m) {
+		return errStartupPortableConflict
+	}
+	if !startupSameAccountScope(sid) || !startupIdentityUnchanged(target, before, existed) {
+		return errStartupPortableConflict
+	}
+	if _, err := os.Lstat(receipt); !os.IsNotExist(err) {
+		return errStartupPortableConflict
+	}
+	if err := appUpdateMove(next, target, existed); err != nil {
+		return errStartupPortableConflict
+	}
+	if !startupPortableCopyMatches(target, m) {
+		return errStartupPortablePostcondition
 	}
 	return nil
 }
