@@ -239,12 +239,16 @@ func appUpdateCleanStages(base string) {
 }
 
 func makeAppUpdateStageDir(base string) (string, error) {
+	return makeAppUpdateStageDirWith(base, func(path string) error { return os.Mkdir(path, 0700) })
+}
+
+func makeAppUpdateStageDirWith(base string, create func(string) error) (string, error) {
 	var token [16]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return "", err
 	}
 	stage := filepath.Join(base, "stage-"+hex.EncodeToString(token[:]))
-	if err := os.Mkdir(stage, 0700); err != nil {
+	if err := create(stage); err != nil {
 		return "", err
 	}
 	return stage, nil
@@ -263,7 +267,12 @@ func createAppUpdateStage(ctx context.Context, trust appUpdateTrust, r appReleas
 		return downloadAppUpdatePayload(ctx, path, trust, r, progress, verifying)
 	}
 	if mode == appUpdatePortableMode {
-		stage, err := appUpdatePreparePortable(base, trust, r.manifest, r.signature, download)
+		stage, err := appUpdatePreparePortable(base, trust, r.manifest, r.signature, func(f *os.File, m appReleaseManifest) error {
+			if m != r.appReleaseManifest {
+				return errors.New("предложение обновления не совпадает с подписанным выпуском")
+			}
+			return receiveAppUpdatePayload(ctx, f, trust, r, progress, verifying)
+		})
 		return stage, mode, err
 	}
 	if err := appUpdateProtectedDir(base, false); err != nil {
@@ -298,10 +307,7 @@ func downloadAppUpdatePayload(ctx context.Context, path string, trust appUpdateT
 	if err != nil {
 		return err
 	}
-	if err = appUpdateBinaryRequest(ctx, appUpdateBinaryClient(), appDownloadURL(trust, r.tag, r.Asset), f, r.Size, appUpdateBinaryIdle, progress); err == nil {
-		if verifying != nil {
-			verifying()
-		}
+	if err = receiveAppUpdatePayload(ctx, f, trust, r, progress, verifying); err == nil {
 		err = f.Sync()
 	}
 	if err == nil {
@@ -312,6 +318,14 @@ func downloadAppUpdatePayload(ctx context.Context, path string, trust appUpdateT
 		return err
 	}
 	return closeErr
+}
+
+func receiveAppUpdatePayload(ctx context.Context, f *os.File, trust appUpdateTrust, r appRelease, progress func(int64), verifying func()) error {
+	err := appUpdateBinaryRequest(ctx, appUpdateBinaryClient(), appDownloadURL(trust, r.tag, r.Asset), f, r.Size, appUpdateBinaryIdle, progress)
+	if err == nil && verifying != nil {
+		verifying()
+	}
+	return err
 }
 
 func startAppUpdateInstaller(stage, mode string, resume appUpdateResume) error {
@@ -511,6 +525,11 @@ func runAppUpdateInstaller(args []string) error {
 	if !admin() || (len(args) != 4 && len(args) != 5) {
 		return errors.New("недопустимый запуск обновления")
 	}
+	unlockSetup, err := appSetupLock()
+	if err != nil {
+		return err
+	}
+	defer unlockSetup()
 	trust, err := configuredAppUpdate()
 	if err != nil {
 		return err
@@ -521,6 +540,12 @@ func runAppUpdateInstaller(args []string) error {
 	}
 	if err := appUpdateProtectedDir(base, false); err != nil {
 		return err
+	}
+	if pending, e := appSetupReadIntent(base); e != nil || pending != nil {
+		return errors.New("Сначала завершите прерванную установку тем же Setup")
+	}
+	if _, pending, e := appSetupReadRemovalIntent(base); e != nil || pending {
+		return errors.New("Сначала завершите прерванное удаление XProxy")
 	}
 	stage := filepath.Dir(ownExe)
 	if !strings.EqualFold(filepath.Dir(stage), base) || !appUpdateStagePattern.MatchString(filepath.Base(stage)) ||
@@ -558,8 +583,8 @@ func runAppUpdateInstaller(args []string) error {
 	if args[2] == appUpdateLegacyInstallMode {
 		// 0.7.19/20 called this an installation when started outside the
 		// installed folder. Keep the signed package, but never migrate.
-		delivery, err := appUpdatePreparePortable(base, trust, b, s, func(next string, signed appReleaseManifest) error {
-			return makeAppUpdateReplacement(ownExe, next, signed)
+		delivery, err := appUpdatePreparePortable(base, trust, b, s, func(next *os.File, signed appReleaseManifest) error {
+			return appUpdateCopyLegacyPortablePayload(ownExe, next, signed)
 		})
 		if err != nil {
 			return err
@@ -579,15 +604,17 @@ func runAppUpdateInstaller(args []string) error {
 	}
 	dest, prior := filepath.Join(base, appUpdateInstalledName), filepath.Join(base, appUpdatePreviousName)
 	const existing = true
+	// ReplaceFileW preserves the old ACL. Secure both names before replacing.
+	if err := appSetupProtectExecutable(next); err != nil {
+		return err
+	}
+	if err := appSetupProtectExecutable(dest); err != nil {
+		return err
+	}
 	if err := appUpdateReplace(dest, next, prior, existing); err != nil {
 		return fmt.Errorf("не удалось заменить приложение: %w", err)
 	}
-	var resume appUpdateResume
-	if len(args) == 5 {
-		resume = consumeAppUpdateResume(args[4], h)
-	}
-	ready, exited, err := appUpdateRestart(dest, resume)
-	return finishAppUpdateRestart(dest, prior, existing, ready, exited, err, func(path string) error {
+	restartPrevious := func(path string) error {
 		cmd := exec.Command(path)
 		cmd.Dir = filepath.Dir(path)
 		if e := cmd.Start(); e != nil {
@@ -595,7 +622,25 @@ func runAppUpdateInstaller(args []string) error {
 		}
 		_ = cmd.Process.Release()
 		return nil
-	})
+	}
+	if protectErr := appSetupCheckExecutable(dest); protectErr != nil {
+		return finishAppUpdateRestart(dest, prior, existing, false, true, protectErr, restartPrevious)
+	}
+	var resume appUpdateResume
+	if len(args) == 5 {
+		resume = consumeAppUpdateResume(args[4], h)
+	}
+	ready, exited, err := appUpdateRestart(dest, resume)
+	if ready {
+		v, proofErr := appSetupOwnership(base)
+		if proofErr == nil && v != "" {
+			proofErr = appSetupCommitBinaryProof(base, appSetupProof{b, s})
+		}
+		if proofErr != nil {
+			return fmt.Errorf("XProxy обновлён, но версия в списке приложений Windows не обновилась: %w", proofErr)
+		}
+	}
+	return finishAppUpdateRestart(dest, prior, existing, ready, exited, err, restartPrevious)
 }
 
 func finishAppUpdateRestart(dest, prior string, existing, ready, exited bool, err error, restartPrevious func(string) error) error {

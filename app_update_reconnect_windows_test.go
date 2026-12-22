@@ -161,7 +161,7 @@ func TestAppUpdateVerifiedPackageMayStopOnlyOriginalSession(t *testing.T) {
 		t.Fatalf("invalid appVersion in test build: %s", appVersion)
 	}
 	nextStable := fmt.Sprintf("%d.%d.%d", current[0], current[1], current[2]+1)
-	ready := appUpdateResult{stage: "test-stage", release: &appRelease{appReleaseManifest: appReleaseManifest{Version: nextStable}}}
+	ready := appUpdateResult{stage: "test-stage", mode: appUpdateReplaceMode, release: &appRelease{appReleaseManifest: appReleaseManifest{Version: nextStable}}}
 	failed := ready
 	failed.err = errors.New("validation failed")
 	noStage := ready
@@ -247,7 +247,7 @@ func TestAppUpdateCancelMenuWaitsForWorkerAndCleansLateStage(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The click came before the UI consumed an already queued success.
-	applyDownloadedAppUpdate(0, appUpdateResult{stage: stage})
+	applyDownloadedAppUpdate(0, appUpdateResult{stage: stage, mode: appUpdateReplaceMode})
 	if _, err := os.Stat(stage); !os.IsNotExist(err) || appUpdateDownloadCancel != nil || appUpdateDownloadCancelRequested {
 		t.Fatalf("late stage or pending state remained after cancellation: %v", err)
 	}

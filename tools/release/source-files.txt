@@ -157,3 +157,13 @@ startup_windows.go
 startup_windows_test.go
 program_path_watch_windows.go
 program_path_watch_windows_test.go
+
+app_setup_windows.go
+app_setup_intent_windows.go
+app_setup_windows_test.go
+app_setup_fixtures_windows_test.go
+app_setup_link_windows.go
+internal/setupbundle/bundle.go
+internal/setupbundle/bundle_test.go
+tools/release/setup.go
+tools/release/setup_test.go

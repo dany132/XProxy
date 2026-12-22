@@ -1095,10 +1095,16 @@ func main() {
 	runtime.LockOSThread()
 	enableMainDPI()
 	ownExe, _ = os.Executable()
+	if appSetupDispatch(os.Args[1:]) {
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == appUpdateMode {
 		if err := runAppUpdateInstaller(os.Args[2:]); err != nil {
 			message("Обновление XProxy: "+err.Error(), 0x10)
 		}
+		return
+	}
+	if appSetupRecoverRemovalLaunch(ownExe) {
 		return
 	}
 	updateReady, updateResume, updateResumeIntended := appUpdateRestartHandle(os.Args[1:])

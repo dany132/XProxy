@@ -276,7 +276,7 @@ func chooseAppUpdateNextStep(result appUpdateResult, origin, current appUpdateOr
 	if result.mode == appUpdatePortableMode {
 		return appUpdateDeliverPortable
 	}
-	if snapshotErr != nil || !appUpdateSameOrigin(origin, current) {
+	if result.mode != appUpdateReplaceMode || snapshotErr != nil || !appUpdateSameOrigin(origin, current) {
 		return appUpdateAbort
 	}
 	if origin.run != nil {
@@ -344,7 +344,7 @@ func (p appUpdatePrepared) clean() {
 	}
 	if p.mode == appUpdatePortableMode {
 		appUpdateRemovePortableStage(p.stage)
-	} else {
+	} else if p.mode == appUpdateReplaceMode {
 		appUpdateRemoveStage(p.stage)
 	}
 }

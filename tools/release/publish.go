@@ -37,7 +37,7 @@ const publisherMaxJSON = 8 << 20
 
 var githubCommit = regexp.MustCompile("^[0-9a-f]{40}$")
 var githubPAT = regexp.MustCompile("^github_pat_[A-Za-z0-9_]{40,244}$")
-var sourceFileName = regexp.MustCompile(`^(?:tools/release/)?[.A-Za-z0-9_][A-Za-z0-9_.-]*$`)
+var sourceFileName = regexp.MustCompile(`^(?:(?:tools/release|internal/setupbundle)/)?[.A-Za-z0-9_][A-Za-z0-9_.-]*$`)
 var notesUnsafe = regexp.MustCompile("(?i)github_pat_|gh[opusr]_[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|xproxy-release-publisher:v1")
 
 type publisherHTTP struct {
@@ -265,9 +265,20 @@ func signedReleasePlan(source, dist, commit, notes string, pub ed25519.PublicKey
 		return plan, errors.New("staged source declares a different XProxy version")
 	}
 	names := map[string]bool{manifestName: true, signatureName: true, m.Asset: true, "LICENSE": true, "THIRD_PARTY.md": true}
+	// New source requires both Setup assets; a legacy checkout without
+	// the Setup source keeps its original five-asset contract.
+	_, setupSrcErr := os.Lstat(filepath.Join(s, "tools", "release", "setup.go"))
+	if setupSrcErr != nil && !errors.Is(setupSrcErr, os.ErrNotExist) {
+		return plan, setupSrcErr
+	}
+	hasSetup := setupSrcErr == nil
+	setup := setupAssetName(m.Version)
+	if hasSetup {
+		names[setup], names[setup+".sig"] = true, true
+	}
 	entries, err := os.ReadDir(d)
 	if err != nil || len(entries) != len(names) {
-		return plan, errors.New("release output must contain exactly the five expected files")
+		return plan, errors.New("release output does not contain exactly the expected files")
 	}
 	for _, entry := range entries {
 		if !names[entry.Name()] || !entry.Type().IsRegular() {
@@ -314,6 +325,21 @@ func signedReleasePlan(source, dist, commit, notes string, pub ed25519.PublicKey
 	appendFile(m.Asset, exe)
 	appendFile(manifestName, raw)
 	appendFile(signatureName, proof)
+	if hasSetup {
+		b, err := releaseReadFile(d, setup, 2*maxExeSize+(16<<10))
+		if err != nil {
+			return releasePlan{}, err
+		}
+		proofSetup, err := releaseReadFile(d, setup+".sig", 256)
+		if err != nil {
+			return releasePlan{}, err
+		}
+		if err := verifySetupArtifact(m.Repo, m.Version, b, proofSetup, exe, raw, proof, pub); err != nil {
+			return releasePlan{}, err
+		}
+		appendFile(setup, b)
+		appendFile(setup+".sig", proofSetup)
+	}
 	b, err := releaseReadFile(filepath.Dir(notes), filepath.Base(notes), 64<<10)
 	if err != nil || !utf8.Valid(b) || notesUnsafe.Match(b) || strings.TrimSpace(string(b)) == "" {
 		return releasePlan{}, errors.New("release notes are empty, malformed or include prohibited secret markers")
@@ -361,7 +387,7 @@ func stagedBlobs(source string) (map[string]string, error) {
 		}
 		rel = filepath.ToSlash(rel)
 		if d.IsDir() {
-			if rel != "." && rel != "tools" && rel != "tools/release" {
+			if rel != "." && rel != "tools" && rel != "tools/release" && rel != "internal" && rel != "internal/setupbundle" {
 				return errors.New("staged source has an unexpected directory; use stage-public.ps1")
 			}
 			return nil

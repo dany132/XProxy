@@ -3,10 +3,13 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"unsafe"
 )
 
@@ -16,6 +19,9 @@ const (
 	appUpdateLegacyInstallMode = "install"
 	appUpdatePortableDir       = "XProxyPortableDownloads"
 	appUpdatePortablePartial   = "payload.download"
+	// Set the administrator group as owner as well as protecting the DACL.
+	// An ordinary user is otherwise allowed to modify an object they own.
+	appUpdatePortableFileSDDL = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)"
 )
 
 // Only the exact installed XProxy continues into the elevated updater.
@@ -40,70 +46,225 @@ func appUpdateWriteEnvelope(stage string, manifest, signature []byte) error {
 	return os.WriteFile(filepath.Join(stage, appUpdateSignatureAsset), signature, 0600)
 }
 
-func appUpdatePreparePortable(installedBase string, trust appUpdateTrust, manifest, signature []byte, write func(string, appReleaseManifest) error) (string, error) {
-	return appUpdatePreparePortableWithDir(installedBase, trust, manifest, signature, write, appUpdateProtectedDir)
+type appUpdatePortableStorage struct {
+	protectDir func(string, bool) error
+	makeStage  func(string) (string, error)
+	createFile func(string) (*os.File, error)
+	verifyFile func(string) error
+}
+
+var appUpdateSecurePortableStorage = appUpdatePortableStorage{
+	protectDir: appUpdateProtectedDir,
+	makeStage:  appUpdateMakePortableStage,
+	createFile: appUpdateCreatePortableFile,
+	verifyFile: appUpdateVerifyPortableFile,
+}
+
+func appUpdatePreparePortable(installedBase string, trust appUpdateTrust, manifest, signature []byte, write func(*os.File, appReleaseManifest) error) (string, error) {
+	return appUpdatePreparePortableWithStorage(installedBase, trust, manifest, signature, write, appUpdateSecurePortableStorage)
 }
 
 // The write callback is used by both the new downloader and the legacy
-// helper. Make the final name available only after independent verification.
-func appUpdatePreparePortableWithDir(installedBase string, trust appUpdateTrust, manifest, signature []byte,
-	write func(string, appReleaseManifest) error, protect func(string, bool) error) (string, error) {
+// helper. It gets an already protected, exclusively opened file.
+func appUpdatePreparePortableWithStorage(installedBase string, trust appUpdateTrust, manifest, signature []byte,
+	write func(*os.File, appReleaseManifest) error, storage appUpdatePortableStorage) (string, error) {
 	m, err := verifyAppRelease(trust, manifest, signature)
 	if err != nil {
 		return "", err
 	}
 	cache := appUpdatePortableBase(installedBase)
-	if err := protect(cache, true); err != nil {
+	if err := storage.protectDir(cache, true); err != nil {
 		return "", err
 	}
-	stage, err := makeAppUpdateStageDir(cache)
+	stage, err := storage.makeStage(cache)
 	if err != nil {
 		return "", err
+	}
+	if !appUpdatePortableStageTrusted(cache, stage, storage.protectDir) {
+		return "", fmt.Errorf("не подтверждена защищённая папка переносного обновления")
 	}
 	keep := false
 	defer func() {
 		if !keep {
-			appUpdateRemovePortableStage(stage)
+			appUpdateRemovePortableStageIn(cache, stage, storage.protectDir)
 		}
 	}()
 	part := filepath.Join(stage, appUpdatePortablePartial)
-	if err := write(part, m); err != nil {
-		return "", err
-	}
-	if err := appUpdatePathCheck(part, false); err != nil {
-		return "", err
-	}
-	f, err := os.Open(part)
+	err = appUpdateWriteProtectedPortableFile(storage, part, func(f *os.File) error {
+		if err := write(f, m); err != nil {
+			return err
+		}
+		return validateAppUpdateFile(f, m)
+	})
 	if err != nil {
 		return "", err
 	}
-	err = validateAppUpdateFile(f, m)
-	closeErr := f.Close()
-	if err != nil {
+	for _, item := range []struct {
+		name string
+		data []byte
+	}{{appUpdateManifestAsset, manifest}, {appUpdateSignatureAsset, signature}} {
+		if err := appUpdateWriteProtectedPortableFile(storage, filepath.Join(stage, item.name), func(f *os.File) error {
+			_, err := f.Write(item.data)
+			return err
+		}); err != nil {
+			return "", err
+		}
+	}
+	finalPath := filepath.Join(stage, appUpdateInstalledName)
+	if err := appUpdateMove(part, finalPath, false); err != nil {
 		return "", err
 	}
-	if closeErr != nil {
-		return "", closeErr
-	}
-	if err := appUpdateWriteEnvelope(stage, manifest, signature); err != nil {
-		return "", err
-	}
-	if err := appUpdateMove(part, filepath.Join(stage, appUpdateInstalledName), false); err != nil {
+	if err := storage.verifyFile(finalPath); err != nil {
 		return "", err
 	}
 	keep = true
 	return stage, nil
 }
 
+func appUpdateWriteProtectedPortableFile(storage appUpdatePortableStorage, path string, write func(*os.File) error) error {
+	f, err := storage.createFile(path)
+	if err != nil {
+		return err
+	}
+	err = write(f)
+	if err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
+}
+
+func appUpdatePortableStageTrusted(cache, stage string, protect func(string, bool) error) bool {
+	return filepath.IsAbs(cache) && filepath.IsAbs(stage) && filepath.Clean(stage) == stage &&
+		strings.EqualFold(filepath.Dir(stage), cache) && appUpdateStagePattern.MatchString(filepath.Base(stage)) &&
+		protect(cache, false) == nil && protect(stage, false) == nil
+}
+
 func appUpdateRemovePortableStage(stage string) {
-	if !appUpdateStagePattern.MatchString(filepath.Base(stage)) ||
-		!strings.EqualFold(filepath.Base(filepath.Dir(stage)), appUpdatePortableDir) || appUpdatePathCheck(stage, true) != nil {
+	base, err := appUpdateBasePath()
+	if err == nil {
+		appUpdateRemovePortableStageIn(appUpdatePortableBase(base), stage, appUpdateProtectedDir)
+	}
+}
+
+func appUpdateRemovePortableStageIn(cache, stage string, protect func(string, bool) error) {
+	if !appUpdatePortableStageTrusted(cache, stage, protect) {
 		return
 	}
 	for _, name := range []string{appUpdatePortablePartial, appUpdateInstalledName, appUpdateManifestAsset, appUpdateSignatureAsset} {
-		_ = os.Remove(filepath.Join(stage, name))
+		path := filepath.Join(stage, name)
+		if appUpdatePathCheck(path, false) == nil {
+			_ = os.Remove(path)
+		}
 	}
 	_ = os.Remove(stage)
+}
+
+func appUpdateMakePortableStage(cache string) (string, error) {
+	return makeAppUpdateStageDirWith(cache, func(path string) error {
+		sd, err := appUpdateSDDL()
+		if err != nil {
+			return err
+		}
+		defer kernel.NewProc("LocalFree").Call(sd)
+		sa := syscall.SecurityAttributes{SecurityDescriptor: sd}
+		sa.Length = uint32(unsafe.Sizeof(sa))
+		return syscall.CreateDirectory(utf(path), &sa)
+	})
+}
+
+func appUpdatePortableFileDescriptor() (uintptr, error) {
+	var sd uintptr
+	ok, _, err := appUpdateSecurity.NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW").Call(
+		uintptr(unsafe.Pointer(utf(appUpdatePortableFileSDDL))), 1, uintptr(unsafe.Pointer(&sd)), 0)
+	if ok == 0 || sd == 0 {
+		return 0, err
+	}
+	return sd, nil
+}
+
+func appUpdateCreatePortableFile(path string) (*os.File, error) {
+	sd, err := appUpdatePortableFileDescriptor()
+	if err != nil {
+		return nil, err
+	}
+	defer kernel.NewProc("LocalFree").Call(sd)
+	sa := syscall.SecurityAttributes{SecurityDescriptor: sd}
+	sa.Length = uint32(unsafe.Sizeof(sa))
+	h, err := syscall.CreateFile(utf(path), syscall.GENERIC_READ|syscall.GENERIC_WRITE, 0,
+		&sa, syscall.CREATE_NEW, syscall.FILE_ATTRIBUTE_NORMAL|syscall.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return nil, err
+	}
+	if err := appUpdateValidatePortableFileHandle(h, sd); err != nil {
+		_ = syscall.CloseHandle(h)
+		return nil, err
+	}
+	return os.NewFile(uintptr(h), path), nil
+}
+
+func appUpdateVerifyPortableFile(path string) error {
+	sd, err := appUpdatePortableFileDescriptor()
+	if err != nil {
+		return err
+	}
+	defer kernel.NewProc("LocalFree").Call(sd)
+	const readControl = 0x20000
+	const fileReadAttributes = 0x80
+	h, err := syscall.CreateFile(utf(path), readControl|fileReadAttributes, syscall.FILE_SHARE_READ,
+		nil, syscall.OPEN_EXISTING, syscall.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return err
+	}
+	defer syscall.CloseHandle(h)
+	return appUpdateValidatePortableFileHandle(h, sd)
+}
+
+func appUpdateValidatePortableFileHandle(h syscall.Handle, expected uintptr) error {
+	var info syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(h, &info); err != nil {
+		return err
+	}
+	if info.FileAttributes&(syscall.FILE_ATTRIBUTE_REPARSE_POINT|syscall.FILE_ATTRIBUTE_DIRECTORY|0x40) != 0 ||
+		info.NumberOfLinks != 1 {
+		return fmt.Errorf("файл переносного обновления не является обычным отдельным файлом")
+	}
+	var sd uintptr
+	r, _, _ := appUpdateSecurity.NewProc("GetSecurityInfo").Call(uintptr(h), 1, /* SE_FILE_OBJECT */
+		0x5 /* OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION */, 0, 0, 0, 0, uintptr(unsafe.Pointer(&sd)))
+	if r != 0 || sd == 0 {
+		return fmt.Errorf("не удалось подтвердить права файла переносного обновления")
+	}
+	defer kernel.NewProc("LocalFree").Call(sd)
+	owner, acl, protected := appUpdateACLParts(sd)
+	wantOwner, wantACL, wantProtected := appUpdateACLParts(expected)
+	if owner == 0 || wantOwner == 0 || !protected || !wantProtected || !bytes.Equal(acl, wantACL) {
+		return fmt.Errorf("файл переносного обновления не защищён от изменения")
+	}
+	equal, _, _ := appUpdateSecurity.NewProc("EqualSid").Call(owner, wantOwner)
+	if equal == 0 {
+		return fmt.Errorf("неверный владелец файла переносного обновления")
+	}
+	return nil
+}
+
+// An old helper could be mapped from its original stage with older ACL
+// rules. It is never executed again: copy into an already protected handle
+// and validate the signed bytes there before giving the new file a name.
+func appUpdateCopyLegacyPortablePayload(src string, dst *os.File, m appReleaseManifest) error {
+	if err := appUpdatePathCheck(src, false); err != nil {
+		return err
+	}
+	f, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = io.Copy(dst, io.LimitReader(f, m.Size+1))
+	return err
 }
 
 func appUpdatePortableReadyText(stage string, legacy bool) string {
@@ -132,8 +293,7 @@ func appUpdateOpenPortableFolder(stage string) error {
 		return err
 	}
 	cache := appUpdatePortableBase(base)
-	if !strings.EqualFold(filepath.Dir(stage), cache) || !appUpdateStagePattern.MatchString(filepath.Base(stage)) ||
-		appUpdateProtectedDir(cache, false) != nil || appUpdatePathCheck(stage, true) != nil {
+	if !appUpdatePortableStageTrusted(cache, stage, appUpdateProtectedDir) {
 		return fmt.Errorf("не подтверждена папка с переносным обновлением")
 	}
 	c, _, _ := appUpdateOle.NewProc("CoInitializeEx").Call(0, 2 /* COINIT_APARTMENTTHREADED */)
@@ -143,7 +303,7 @@ func appUpdateOpenPortableFolder(stage string) error {
 		return fmt.Errorf("Windows не удалось открыть Проводник")
 	}
 	payload := filepath.Join(stage, appUpdateInstalledName)
-	if err := appUpdatePathCheck(payload, false); err != nil {
+	if err := appUpdateVerifyPortableFile(payload); err != nil {
 		return err
 	}
 	pidl, _, _ := shell.NewProc("ILCreateFromPathW").Call(uintptr(unsafe.Pointer(utf(payload))))

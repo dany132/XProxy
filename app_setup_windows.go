@@ -1,0 +1,1122 @@
+//go:build windows
+
+package main
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"unsafe"
+
+	"xproxy/internal/setupbundle"
+)
+
+// Only the offline release builder sets this linker value for Setup.
+var appSetupDistribution string
+
+const (
+	appSetupRemoveFlag   = "--xproxy-uninstall"
+	appSetupRemoveWorker = "--xproxy-uninstall-worker"
+	appSetupRegPath      = `Software\Microsoft\Windows\CurrentVersion\Uninstall\XProxy.{F89A7C80-F3A1-4CC3-B99A-3B6D64D3C42B}`
+	appSetupOwner        = "dany132/XProxy:setup:v1"
+	appSetupRemover      = "XProxy-uninstall.exe"
+)
+
+var appSetupRemovePattern = regexp.MustCompile("^setup-remove-[a-f0-9]{32}$")
+
+func appSetupLock() (func(), error) {
+	h, _, err := kernel.NewProc("CreateMutexW").Call(0, 1, uintptr(unsafe.Pointer(utf(`Global\XProxy-Distribution-v1`))))
+	if h == 0 {
+		return nil, err
+	}
+	close := func() { kernel.NewProc("CloseHandle").Call(h) }
+	if err == syscall.Errno(183) {
+		close()
+		return nil, errors.New("Установка или обновление XProxy уже выполняется")
+	}
+	return close, nil
+}
+
+func appSetupOwnership(base string) (string, error) {
+	const read = syscall.KEY_QUERY_VALUE | syscall.KEY_WOW64_64KEY
+	var h syscall.Handle
+	err := syscall.RegOpenKeyEx(syscall.HKEY_LOCAL_MACHINE, utf(appSetupRegPath), 0, read, &h)
+	if errors.Is(err, syscall.ERROR_FILE_NOT_FOUND) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	defer syscall.RegCloseKey(h)
+	for _, x := range []struct{ name, value string }{
+		{"XProxyOwner", appSetupOwner}, {"InstallLocation", base},
+		{"UninstallString", appSetupUninstallString(base)},
+	} {
+		got, e := appSetupReadString(h, x.name)
+		if e != nil || got != x.value {
+			return "", errors.New("Не удалось подтвердить, что запись удаления принадлежит XProxy")
+		}
+	}
+	v, e := appSetupReadString(h, "DisplayVersion")
+	if e != nil || !appUpdateVersionPattern.MatchString(v) {
+		return "", errors.New("Версия установленного XProxy не подтверждена")
+	}
+	return v, nil
+}
+
+func appSetupUninstallString(base string) string {
+	return `"` + filepath.Join(base, appUpdateInstalledName) + `" ` + appSetupRemoveFlag
+}
+
+func appSetupReadString(h syscall.Handle, name string) (string, error) {
+	var v [16384]uint16
+	n := uint32(len(v) * 2)
+	var kind uint32
+	if e := syscall.RegQueryValueEx(h, utf(name), nil, &kind, (*byte)(unsafe.Pointer(&v[0])), &n); e != nil {
+		return "", e
+	}
+	if kind != syscall.REG_SZ || n < 2 || n%2 != 0 || n > uint32(len(v)*2) || v[n/2-1] != 0 {
+		return "", errors.New("недопустимое значение записи XProxy")
+	}
+	for _, c := range v[:n/2-1] {
+		if c == 0 {
+			return "", errors.New("неоднозначное значение записи XProxy")
+		}
+	}
+	return syscall.UTF16ToString(v[:n/2]), nil
+}
+
+func appSetupSetString(h syscall.Handle, name, val string) error {
+	v, err := syscall.UTF16FromString(val)
+	if err != nil {
+		return err
+	}
+	c, _, _ := appUpdateSecurity.NewProc("RegSetValueExW").Call(uintptr(h), uintptr(unsafe.Pointer(utf(name))), 0, syscall.REG_SZ, uintptr(unsafe.Pointer(&v[0])), uintptr(len(v)*2))
+	if c != 0 {
+		return syscall.Errno(c)
+	}
+	return nil
+}
+
+func appSetupRemoveRegistration() error {
+	c, _, _ := appUpdateSecurity.NewProc("RegDeleteKeyExW").Call(uintptr(syscall.HKEY_LOCAL_MACHINE), uintptr(unsafe.Pointer(utf(appSetupRegPath))), syscall.KEY_WOW64_64KEY, 0)
+	if c != 0 {
+		return syscall.Errno(c)
+	}
+	return nil
+}
+
+func appSetupFlushRegistrationArea() error {
+	var h syscall.Handle
+	parent := filepath.Dir(appSetupRegPath)
+	if err := syscall.RegOpenKeyEx(syscall.HKEY_LOCAL_MACHINE, utf(parent), 0, syscall.KEY_QUERY_VALUE|syscall.KEY_WOW64_64KEY, &h); err != nil {
+		return err
+	}
+	defer syscall.RegCloseKey(h)
+	rc, _, _ := appUpdateSecurity.NewProc("RegFlushKey").Call(uintptr(h))
+	if rc != 0 {
+		return syscall.Errno(rc)
+	}
+	return nil
+}
+func appSetupRegistrationValues(base, proof string) []struct{ name, value string } {
+	return []struct{ name, value string }{
+		{"XProxyOwner", appSetupOwner}, {"InstallLocation", base},
+		{"UninstallString", appSetupUninstallString(base)},
+		{"DisplayName", "XProxy"}, {"DisplayVersion", appVersion}, {"StartLinkProof", proof},
+		{"Publisher", "dany132"}, {"DisplayIcon", filepath.Join(base, appUpdateInstalledName)},
+	}
+}
+
+func appSetupCreateRegistration(base, proof string) error {
+	class, err := appSetupRegistrationClass(base)
+	if err != nil {
+		return err
+	}
+	var key syscall.Handle
+	var disposition uint32
+	c, _, _ := appUpdateSecurity.NewProc("RegCreateKeyExW").Call(uintptr(syscall.HKEY_LOCAL_MACHINE), uintptr(unsafe.Pointer(utf(appSetupRegPath))), 0, uintptr(unsafe.Pointer(utf(class))), 0, syscall.KEY_SET_VALUE|syscall.KEY_WOW64_64KEY, 0, uintptr(unsafe.Pointer(&key)), uintptr(unsafe.Pointer(&disposition)))
+	if c != 0 {
+		return syscall.Errno(c)
+	}
+	defer syscall.RegCloseKey(key)
+	if disposition != 1 {
+		return errors.New("Запись удаления XProxy уже существует; изменений нет")
+	}
+	for _, x := range appSetupRegistrationValues(base, proof) {
+		if err := appSetupSetString(key, x.name, x.value); err != nil {
+			return errors.Join(err, appSetupRemoveRegistration())
+		}
+	}
+	return nil
+}
+
+func appSetupReadLinkProof() (string, error) {
+	var h syscall.Handle
+	if err := syscall.RegOpenKeyEx(syscall.HKEY_LOCAL_MACHINE, utf(appSetupRegPath), 0, syscall.KEY_QUERY_VALUE|syscall.KEY_WOW64_64KEY, &h); err != nil {
+		return "", err
+	}
+	defer syscall.RegCloseKey(h)
+	return appSetupReadString(h, "StartLinkProof")
+}
+
+func appSetupRecordLinkProof(proof string) error {
+	var h syscall.Handle
+	if err := syscall.RegOpenKeyEx(syscall.HKEY_LOCAL_MACHINE, utf(appSetupRegPath), 0, syscall.KEY_SET_VALUE|syscall.KEY_WOW64_64KEY, &h); err != nil {
+		return err
+	}
+	defer syscall.RegCloseKey(h)
+	return appSetupSetString(h, "StartLinkProof", proof)
+}
+
+type appSetupProof struct {
+	manifest, signature []byte
+}
+
+func appSetupEncodeProof(p appSetupProof) string {
+	return base64.RawStdEncoding.EncodeToString(p.manifest) + ":" + string(p.signature)
+}
+
+func appSetupDecodeProof(v string) (appSetupProof, error) {
+	manifest, sig, ok := strings.Cut(v, ":")
+	if !ok {
+		return appSetupProof{}, errors.New("нет подписанного описания установленного файла")
+	}
+	b, err := base64.RawStdEncoding.DecodeString(manifest)
+	if err != nil {
+		return appSetupProof{}, err
+	}
+	return appSetupProof{b, []byte(sig)}, nil
+}
+
+func appSetupReadBinaryProof() (appSetupProof, error) {
+	var h syscall.Handle
+	if err := syscall.RegOpenKeyEx(syscall.HKEY_LOCAL_MACHINE, utf(appSetupRegPath), 0, syscall.KEY_QUERY_VALUE|syscall.KEY_WOW64_64KEY, &h); err != nil {
+		return appSetupProof{}, err
+	}
+	defer syscall.RegCloseKey(h)
+	v, err := appSetupReadString(h, "BinaryProof")
+	if err != nil {
+		return appSetupProof{}, err
+	}
+	return appSetupDecodeProof(v)
+}
+
+func appSetupCommitBinaryProof(base string, p appSetupProof) error {
+	v, err := appSetupOwnership(base)
+	if err != nil {
+		return err
+	}
+	if v == "" {
+		return errors.New("Регистрация XProxy больше не подтверждается")
+	}
+	trust, err := configuredAppUpdate()
+	if err != nil {
+		return err
+	}
+	m, err := verifyAppRelease(trust, p.manifest, p.signature)
+	if err != nil || m.Version != appVersion {
+		return errors.New("Подпись установки не соответствует XProxy")
+	}
+	var h syscall.Handle
+	if err := syscall.RegOpenKeyEx(syscall.HKEY_LOCAL_MACHINE, utf(appSetupRegPath), 0, syscall.KEY_QUERY_VALUE|syscall.KEY_SET_VALUE|syscall.KEY_WOW64_64KEY, &h); err != nil {
+		return err
+	}
+	defer syscall.RegCloseKey(h)
+	previous, previousErr := appSetupReadString(h, "BinaryProof")
+	if previousErr != nil && !errors.Is(previousErr, syscall.ERROR_FILE_NOT_FOUND) {
+		return previousErr
+	}
+	if err := appSetupSetString(h, "BinaryProof", appSetupEncodeProof(p)); err != nil {
+		return err
+	}
+	if err := appSetupSetString(h, "DisplayVersion", appVersion); err != nil {
+		if previousErr == nil {
+			return errors.Join(err, appSetupSetString(h, "BinaryProof", previous))
+		}
+		rc, _, _ := appUpdateSecurity.NewProc("RegDeleteValueW").Call(uintptr(h), uintptr(unsafe.Pointer(utf("BinaryProof"))))
+		if rc != 0 {
+			return errors.Join(err, syscall.Errno(rc))
+		}
+		return err
+	}
+	return nil
+}
+
+// An existing executable is eligible only with an authentic matching
+// release description, not its name, PE version resource or an ARP string.
+func appSetupPriorVersion(base, dest string, proof func() (appSetupProof, error)) (string, error) {
+	trust, err := configuredAppUpdate()
+	if err != nil {
+		return "", err
+	}
+	f, err := os.Open(dest)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	match := func(p appSetupProof) string {
+		m, err := verifyAppRelease(trust, p.manifest, p.signature)
+		if err == nil && validateAppUpdateFile(f, m) == nil {
+			return m.Version
+		}
+		return ""
+	}
+	if proof != nil {
+		if p, e := proof(); e == nil {
+			if v := match(p); v != "" {
+				return v, nil
+			}
+		}
+	}
+	d, err := os.Open(base)
+	if err != nil {
+		return "", err
+	}
+	defer d.Close()
+	entries, e := d.ReadDir(256)
+	if e != nil && e != io.EOF {
+		return "", e
+	}
+	// Older self-update builds wrote the same signed proof into a
+	// protected stage. Accept one only when it authenticates these bytes.
+	for _, entry := range entries {
+		stage := filepath.Join(base, entry.Name())
+		if !appUpdateStagePattern.MatchString(entry.Name()) || appUpdatePathCheck(stage, true) != nil {
+			continue
+		}
+		m, e1 := appUpdateReadLocal(filepath.Join(stage, appUpdateManifestAsset), appUpdateMaxManifest)
+		s, e2 := appUpdateReadLocal(filepath.Join(stage, appUpdateSignatureAsset), 256)
+		if e1 == nil && e2 == nil {
+			if v := match(appSetupProof{m, s}); v != "" {
+				return v, nil
+			}
+		}
+	}
+	return "", errors.New("Подпись уже установленной копии не найдена")
+}
+
+func appSetupIsOrdinary(path string) (bool, error) {
+	err := appUpdatePathCheck(path, false)
+	if errors.Is(err, syscall.ERROR_FILE_NOT_FOUND) || errors.Is(err, syscall.ERROR_PATH_NOT_FOUND) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func appSetupIdleGuard(base string) (func(), error) {
+	// Refuse a running application before taking the installer lock; do
+	// not compete with its already acknowledged signed update handoff.
+	h, err := mutex()
+	if err != nil {
+		return nil, errors.New("XProxy работает. Отключитесь и выберите «Выход» в меню значка XProxy рядом с часами, затем повторите действие")
+	}
+	closeSetup, err := appSetupLock()
+	if err != nil {
+		kernel.NewProc("CloseHandle").Call(h)
+		return nil, err
+	}
+	close := func() { kernel.NewProc("CloseHandle").Call(h); closeSetup() }
+	// Do not change any sessions/configuration from Setup or another
+	// Windows account. Leave existing recovery to a normal XProxy launch.
+	root := filepath.Join(filepath.Dir(base), "XProxy")
+	for _, path := range []string{filepath.Join(root, "session.json"), filterUpdateJournalPath(root), externalFilterJournal(root)} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			close()
+			return nil, errors.New("Остался незавершённый сеанс или обновление компонента. Сначала откройте XProxy, дождитесь восстановления, затем выйдите")
+		}
+	}
+	if hasBrowserProxyJournal() {
+		close()
+		return nil, errors.New("Остался незавершённый сеанс браузера. Сначала откройте XProxy, дождитесь восстановления, затем выйдите")
+	}
+	return close, nil
+}
+
+func appSetupReadPayload(path string) (*os.File, setupbundle.Contents, appReleaseManifest, error) {
+	var c setupbundle.Contents
+	var manifest appReleaseManifest
+	trust, err := configuredAppUpdate()
+	if err != nil {
+		return nil, c, manifest, err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, c, manifest, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			f.Close()
+		}
+	}()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, c, manifest, err
+	}
+	c, err = setupbundle.Read(f, fi.Size())
+	if err != nil {
+		return nil, c, manifest, err
+	}
+	b, err := io.ReadAll(c.Manifest)
+	if err != nil {
+		return nil, c, manifest, err
+	}
+	s, err := io.ReadAll(c.Signature)
+	if err != nil {
+		return nil, c, manifest, err
+	}
+	manifest, err = verifyAppRelease(trust, b, s)
+	if err != nil {
+		return nil, c, manifest, err
+	}
+	if manifest.Version != appVersion || c.EXE.Size() != manifest.Size {
+		return nil, c, manifest, errors.New("Версия Setup не соответствует подписанному XProxy")
+	}
+	hash := sha256.New()
+	if _, err := io.Copy(hash, c.EXE); err != nil {
+		return nil, c, manifest, err
+	}
+	if hex.EncodeToString(hash.Sum(nil)) != manifest.SHA256 {
+		return nil, c, manifest, errors.New("Целостность подписанного XProxy не подтверждена")
+	}
+	if _, err := c.EXE.Seek(0, io.SeekStart); err != nil {
+		return nil, c, manifest, err
+	}
+	ok = true
+	return f, c, manifest, nil
+}
+
+func appSetupCheckExecutable(path string) error {
+	if err := appUpdatePathCheck(path, false); err != nil {
+		return err
+	}
+	if err := appSetupCommonDirectoryACL(path, true); err != nil {
+		return errors.New("Исполняемый файл XProxy не защищён от изменения обычным пользователем")
+	}
+	return nil
+}
+
+func appSetupProtectExecutable(path string) error {
+	if err := appUpdatePathCheck(path, false); err != nil {
+		return err
+	}
+	const descriptor = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)"
+	var sd uintptr
+	r, _, e := appUpdateSecurity.NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW").Call(uintptr(unsafe.Pointer(utf(descriptor))), 1, uintptr(unsafe.Pointer(&sd)), 0)
+	if r == 0 || sd == 0 {
+		return e
+	}
+	defer kernel.NewProc("LocalFree").Call(sd)
+	owner, _, _ := appUpdateACLParts(sd)
+	var acl uintptr
+	var present, def uint32
+	ok, _, e := appUpdateSecurity.NewProc("GetSecurityDescriptorDacl").Call(sd, uintptr(unsafe.Pointer(&present)), uintptr(unsafe.Pointer(&acl)), uintptr(unsafe.Pointer(&def)))
+	if ok == 0 || owner == 0 || acl == 0 {
+		return e
+	}
+	rc, _, _ := appUpdateSecurity.NewProc("SetNamedSecurityInfoW").Call(uintptr(unsafe.Pointer(utf(path))), 1, 0x80000005, owner, 0, acl, 0)
+	if rc != 0 {
+		return syscall.Errno(rc)
+	}
+	return appSetupCheckExecutable(path)
+}
+
+func appSetupVerifyInstalledFile(path string) (appReleaseManifest, error) {
+	proof, err := appSetupReadBinaryProof()
+	if err != nil {
+		return appReleaseManifest{}, errors.New("Подпись установленного EXE не подтверждена. Сначала восстановите установку тем же Setup")
+	}
+	return appSetupVerifyFileProof(path, proof)
+}
+
+func appSetupVerifyFileProof(path string, proof appSetupProof) (appReleaseManifest, error) {
+	var zero appReleaseManifest
+	if err := appSetupCheckExecutable(path); err != nil {
+		return zero, err
+	}
+	trust, err := configuredAppUpdate()
+	if err != nil {
+		return zero, err
+	}
+	m, err := verifyAppRelease(trust, proof.manifest, proof.signature)
+	if err != nil {
+		return zero, err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return zero, err
+	}
+	defer f.Close()
+	if err := validateAppUpdateFile(f, m); err != nil {
+		return zero, err
+	}
+	return m, nil
+}
+
+type appSetupStore struct {
+	skipUnsafeShortcut        bool
+	protectedDir              func(path string, create bool) error
+	startLink                 func() (string, error)
+	ownership                 func(base string) (string, error)
+	createRegistration        func(base, proof string) error
+	readLinkProof             func() (string, error)
+	recordLinkProof           func(proof string) error
+	removeRegistration        func() error
+	readBinaryProof           func() (appSetupProof, error)
+	commitBinaryProof         func(string, appSetupProof) error
+	repairInitialRegistration func(base, proof string) error
+	checkExecutable           func(string) error
+	protectExecutable         func(string) error
+	verifyInstalled           func(string) (appReleaseManifest, error)
+	flushRegistration         func() error
+}
+
+func appSetupWindowsStore() appSetupStore {
+	return appSetupStore{
+		skipUnsafeShortcut: true,
+		protectedDir:       appUpdateProtectedDir, startLink: appSetupStartLink,
+		ownership: appSetupOwnership, createRegistration: appSetupCreateRegistration,
+		readLinkProof:   appSetupReadLinkProof,
+		recordLinkProof: appSetupRecordLinkProof, removeRegistration: appSetupRemoveRegistration,
+		readBinaryProof: appSetupReadBinaryProof, commitBinaryProof: appSetupCommitBinaryProof,
+		repairInitialRegistration: appSetupRepairInitialRegistration,
+		checkExecutable:           appSetupCheckExecutable, protectExecutable: appSetupProtectExecutable, verifyInstalled: appSetupVerifyInstalledFile, flushRegistration: appSetupFlushRegistrationArea,
+	}
+}
+
+func appSetupInstall(base string, c setupbundle.Contents, m appReleaseManifest, store appSetupStore) (result error) {
+	if err := store.protectedDir(base, true); err != nil {
+		return err
+	}
+	dest := filepath.Join(base, appUpdateInstalledName)
+	removeProof, removing, err := appSetupReadRemovalIntent(base)
+	if err != nil {
+		return err
+	}
+	if removing {
+		// If there was a power loss between deleting registration and
+		// removing the exe, only accept that verified pre-removal binary.
+		present, err := appSetupIsOrdinary(dest)
+		if err != nil {
+			return err
+		}
+		if present {
+			old, e := appSetupVerifyFileProof(dest, removeProof)
+			if e != nil {
+				return e
+			}
+			if appIsNewer(old.Version, m.Version) {
+				return errors.New("Установка не понизит версию XProxy после прерванного удаления")
+			}
+		}
+	}
+
+	intent, err := appSetupReadIntent(base)
+	if err != nil {
+		return err
+	}
+	if intent != nil && (intent.Version != m.Version || intent.Digest != m.SHA256) {
+		return fmt.Errorf("Установка XProxy %s была прервана. Сначала повторно запустите Setup этой версии", intent.Version)
+	}
+	installed, err := store.ownership(base)
+	if err != nil && intent != nil && !intent.HadRegistration && store.repairInitialRegistration != nil {
+		if repairErr := store.repairInitialRegistration(base, intent.LinkProof); repairErr != nil {
+			return errors.Join(err, repairErr)
+		}
+		installed, err = store.ownership(base)
+	}
+	if err != nil {
+		return err
+	}
+	if installed != "" && appIsNewer(installed, m.Version) {
+		return errors.New("Установка не понизит зарегистрированную версию XProxy")
+	}
+	link, linkErr := store.startLink()
+	if linkErr == nil && link != "" && !strings.EqualFold(filepath.VolumeName(base), filepath.VolumeName(link)) {
+		linkErr = errors.New("Общее меню «Пуск» и Program Files находятся на разных дисках")
+	}
+	if linkErr != nil {
+		if !store.skipUnsafeShortcut {
+			return linkErr
+		}
+		link = ""
+	}
+	var linkProof string
+	if link != "" {
+		linkProof, linkErr = appSetupLinkProof(link)
+		if linkErr != nil {
+			if !store.skipUnsafeShortcut {
+				return linkErr
+			}
+			link, linkProof = "", ""
+		}
+	}
+	linkOwned := false
+	if linkProof != "" {
+		var recorded string
+		var e error
+		if installed != "" {
+			recorded, e = store.readLinkProof()
+		}
+		ownsJournal := intent != nil && intent.LinkProof == linkProof
+		if ownsJournal || (e == nil && recorded != "" && recorded == linkProof) {
+			match, linkErr := appSetupShellLink(link, dest, false)
+			linkOwned = linkErr == nil && match
+		}
+	}
+	preserveChangedLink := linkProof != "" && installed != "" && !linkOwned
+	if linkProof != "" && installed == "" && !linkOwned {
+		if !store.skipUnsafeShortcut {
+			return errors.New("Существующий ярлык в меню «Пуск» не подтверждён как созданный установщиком XProxy.")
+		}
+		link, linkProof = "", ""
+	}
+	exists, err := appSetupIsOrdinary(dest)
+	if err != nil {
+		return err
+	}
+	upgrade := false
+	if exists {
+		if store.checkExecutable != nil {
+			if err := store.checkExecutable(dest); err != nil {
+				return err
+			}
+		}
+		f, err := os.Open(dest)
+		if err != nil {
+			return err
+		}
+		e := validateAppUpdateFile(f, m)
+		f.Close()
+		if e != nil {
+			previous, err := appSetupPriorVersion(base, dest, store.readBinaryProof)
+			if err != nil {
+				return errors.New("Не удалось подтвердить уже установленный XProxy. Обновите установленную копию через «Настройки», затем запустите Setup той же версии")
+			}
+			if !appIsNewer(m.Version, previous) {
+				return errors.New("Установка не заменит XProxy другой сборкой той же или более старой версии")
+			}
+			upgrade = true
+		}
+	}
+	if intent == nil {
+		var registrationNonce [16]byte
+		if _, err := rand.Read(registrationNonce[:]); err != nil {
+			return err
+		}
+		intent = &appSetupIntent{Format: 1, Version: m.Version, Digest: m.SHA256, HadRegistration: installed != "", RegistrationID: hex.EncodeToString(registrationNonce[:])}
+		if err := appSetupWriteIntent(base, intent); err != nil {
+			return err
+		}
+	}
+	newApp := false
+	oldBackup := ""
+	keep := false
+	defer func() {
+		if keep {
+			if oldBackup != "" {
+				_ = os.Remove(oldBackup)
+				_ = os.Remove(filepath.Dir(oldBackup))
+			}
+			return
+		}
+		if oldBackup != "" {
+			if err := appUpdateMove(oldBackup, dest, true); err != nil {
+				result = errors.Join(result, fmt.Errorf("Не удалось вернуть предыдущий EXE; резервная копия: %s (%w)", oldBackup, err))
+			} else {
+				_ = os.Remove(filepath.Dir(oldBackup))
+			}
+		} else if newApp {
+			result = errors.Join(result, os.Remove(dest))
+		}
+	}()
+	if !exists || upgrade {
+		f, err := os.CreateTemp(base, "setup-next-*.exe")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(f.Name())
+		_, e := io.Copy(f, c.EXE)
+		if e == nil {
+			e = f.Sync()
+		}
+		if e == nil {
+			e = validateAppUpdateFile(f, m)
+		}
+		closeErr := f.Close()
+		if e != nil || closeErr != nil {
+			return errors.Join(e, closeErr)
+		}
+		if store.protectExecutable != nil {
+			if err := store.protectExecutable(f.Name()); err != nil {
+				return err
+			}
+		}
+		if upgrade {
+			backupDir, err := os.MkdirTemp(base, "setup-backup-")
+			if err != nil {
+				return err
+			}
+			prior := filepath.Join(backupDir, "XProxy.prior.exe")
+			if err := appUpdateReplace(dest, f.Name(), prior, true); err != nil {
+				_ = os.Remove(backupDir)
+				return err
+			}
+			oldBackup = prior
+		} else {
+			if err := appUpdateMove(f.Name(), dest, false); err != nil {
+				return err
+			}
+			newApp = true
+		}
+		if store.checkExecutable != nil {
+			if err := store.checkExecutable(dest); err != nil {
+				return err
+			}
+		}
+		finished, err := os.Open(dest)
+		if err != nil {
+			return err
+		}
+		e = validateAppUpdateFile(finished, m)
+		finished.Close()
+		if e != nil {
+			return e
+		}
+	}
+	if link != "" && !linkOwned && !preserveChangedLink {
+		// COM saves to a unique file in our protected directory. No
+		// direct overwrite of an existing redirect or unrelated shortcut.
+		tmp, err := os.CreateTemp(base, "setup-link-*.lnk")
+		if err != nil {
+			return err
+		}
+		name := tmp.Name()
+		tmp.Close()
+		defer os.Remove(name)
+		if _, err := appSetupShellLink(name, dest, true); err != nil {
+			return err
+		}
+		// Record proof from the protected source before the rename and
+		// only accept that same file ID and digest at its final path.
+		linkProof, err = appSetupLinkProof(name)
+		if err != nil || linkProof == "" {
+			return errors.Join(errors.New("Не удалось подтвердить созданный ярлык"), err)
+		}
+		intent.LinkProof = linkProof
+		if err := appSetupWriteIntent(base, intent); err != nil {
+			return err
+		}
+		if err := appUpdateMove(name, link, false); err != nil {
+			return err
+		}
+		defer func() {
+			if !keep {
+				if current, _ := appSetupLinkProof(link); current == linkProof {
+					result = errors.Join(result, os.Remove(link))
+				}
+			}
+		}()
+		if current, e := appSetupLinkProof(link); e != nil || current != linkProof {
+			return errors.Join(errors.New("Не удалось подтвердить ярлык после перемещения"), e)
+		}
+	}
+	if installed == "" {
+		if err := store.createRegistration(base, linkProof); err != nil {
+			return err
+		}
+		defer func() {
+			if !keep {
+				result = errors.Join(result, store.removeRegistration())
+			}
+		}()
+	} else if link != "" && !preserveChangedLink && (!linkOwned || (intent.LinkProof != "" && intent.LinkProof == linkProof)) {
+		oldProof, oldErr := store.readLinkProof()
+		if oldErr != nil {
+			return oldErr
+		}
+		if oldProof != linkProof {
+			if err := store.recordLinkProof(linkProof); err != nil {
+				return err
+			}
+			defer func() {
+				if !keep {
+					result = errors.Join(result, store.recordLinkProof(oldProof))
+				}
+			}()
+		}
+	}
+
+	if store.commitBinaryProof != nil {
+		read := func(r *io.SectionReader) ([]byte, error) {
+			if _, err := r.Seek(0, io.SeekStart); err != nil {
+				return nil, err
+			}
+			return io.ReadAll(r)
+		}
+		manifest, e1 := read(c.Manifest)
+		signature, e2 := read(c.Signature)
+		if e1 != nil || e2 != nil {
+			return errors.Join(e1, e2)
+		}
+		if err := store.commitBinaryProof(base, appSetupProof{manifest, signature}); err != nil {
+			return err
+		}
+	}
+
+	keep = true
+	if store.flushRegistration != nil {
+		if err := store.flushRegistration(); err != nil {
+			return err
+		}
+	}
+	return errors.Join(appSetupClearIntent(base), appSetupClearRemovalIntent(base))
+}
+
+func appSetupRun() error {
+	if len(os.Args) != 1 {
+		return errors.New("Установщик не принимает параметры")
+	}
+	f, c, m, err := appSetupReadPayload(ownExe)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if !admin() {
+		return shellOpen("runas", ownExe, "")
+	}
+	base, err := appUpdateBasePath()
+	if err != nil {
+		return err
+	}
+	if message("Установить XProxy "+appVersion+"?\n\nПрофили, настройки, автозапуск и сетевые компоненты не меняются. Ярлык в меню «Пуск» будет создан, если Windows позволяет сделать это безопасно.", 0x124) != 6 {
+		return nil
+	}
+	close, err := appSetupIdleGuard(base)
+	if err != nil {
+		return err
+	}
+	defer close()
+	if err := appSetupInstall(base, c, m, appSetupWindowsStore()); err != nil {
+		return err
+	}
+	dest := filepath.Join(base, appUpdateInstalledName)
+	instructions := "Запустите приложение по этому пути."
+	if link, e := appSetupStartLink(); e == nil && strings.EqualFold(filepath.VolumeName(base), filepath.VolumeName(link)) {
+		expected, e1 := appSetupReadLinkProof()
+		actual, e2 := appSetupLinkProof(link)
+		if e1 == nil && e2 == nil && expected != "" && expected == actual {
+			instructions = "Откройте XProxy через меню «Пуск»."
+		} else {
+			instructions = "Новый ярлык в меню «Пуск» не создавался. Запустите приложение по этому пути."
+		}
+	} else {
+		instructions = "Windows не подтвердила безопасность общего меню «Пуск»: ярлык не создавался. Запустите приложение по этому пути."
+	}
+	message("XProxy установлен.\n\n"+dest+"\n\n"+instructions, 0x40)
+	return nil
+}
+
+func appSetupBeginRemoval() error {
+	base, err := appUpdateBasePath()
+	if err != nil {
+		return err
+	}
+	dest := filepath.Join(base, appUpdateInstalledName)
+	if !strings.EqualFold(dest, ownExe) || appUpdateProtectedDir(base, false) != nil {
+		return errors.New("Удаление доступно только установленному XProxy из Program Files")
+	}
+	if pending, e := appSetupReadIntent(base); e != nil || pending != nil {
+		return errors.New("Сначала завершите прерванную установку тем же Setup")
+	}
+	removeProof, removing, err := appSetupReadRemovalIntent(base)
+	if err != nil {
+		return err
+	}
+	v, err := appSetupOwnership(base)
+	if err != nil {
+		return err
+	}
+	if v == "" && !removing {
+		return errors.New("Windows не нашла регистрацию этого установщика")
+	}
+	if !removing {
+		removeProof, err = appSetupReadBinaryProof()
+	}
+	if err != nil {
+		return err
+	}
+	m, err := appSetupVerifyFileProof(dest, removeProof)
+	if err != nil {
+		return err
+	}
+	if !admin() {
+		return shellOpen("runas", dest, appSetupRemoveFlag)
+	}
+	if message("Удалить установленный XProxy?\n\nНастройки, профили, отдельные компоненты и переносные копии останутся. Если автозапуск включён, сначала выключите его в XProxy, иначе прежняя задача может запустить оставшуюся копию.", 0x124) != 6 {
+		return nil
+	}
+	close, err := appSetupIdleGuard(base)
+	if err != nil {
+		return err
+	}
+	defer close()
+	m, err = appSetupVerifyFileProof(dest, removeProof)
+	if err != nil {
+		return err
+	}
+	var token [16]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return err
+	}
+	stage := filepath.Join(base, "setup-remove-"+hex.EncodeToString(token[:]))
+	if err := appUpdateProtectedDir(stage, true); err != nil {
+		return err
+	}
+	helper := filepath.Join(stage, appSetupRemover)
+	success := false
+	defer func() {
+		if !success {
+			_ = os.Remove(helper)
+			_ = os.Remove(stage)
+		}
+	}()
+	if err := makeAppUpdateReplacement(dest, helper, m); err != nil {
+		return err
+	}
+	if err := appSetupProtectExecutable(helper); err != nil {
+		return err
+	}
+	if _, err := appSetupVerifyFileProof(helper, removeProof); err != nil {
+		return err
+	}
+	if !removing {
+		if err := appSetupWriteRemovalIntent(base, removeProof); err != nil {
+			return err
+		}
+		defer func() {
+			if !success {
+				_ = appSetupClearRemovalIntent(base)
+			}
+		}()
+	}
+	self, err := syscall.GetCurrentProcess()
+	if err != nil {
+		return err
+	}
+	handle, err := inheritedAppUpdateHandle(self, appUpdateSynchronize|0x1000)
+	if err != nil {
+		return err
+	}
+	defer syscall.CloseHandle(handle)
+	cmd := exec.Command(helper, appSetupRemoveWorker, strconv.FormatUint(uint64(handle), 10), strconv.Itoa(os.Getpid()))
+	cmd.Dir = stage
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000, AdditionalInheritedHandles: []syscall.Handle{handle}}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	success = true
+	_ = cmd.Process.Release()
+	return nil
+}
+
+func appSetupFinishRemoval(args []string) error {
+	if !admin() || len(args) != 2 {
+		return errors.New("недопустимый запуск удаления XProxy")
+	}
+	base, err := appUpdateBasePath()
+	if err != nil {
+		return err
+	}
+	stage := filepath.Dir(ownExe)
+	if !strings.EqualFold(filepath.Dir(stage), base) || !appSetupRemovePattern.MatchString(filepath.Base(stage)) ||
+		!strings.EqualFold(filepath.Base(ownExe), appSetupRemover) || appUpdateProtectedDir(base, false) != nil || appUpdateProtectedDir(stage, false) != nil {
+		return errors.New("Недопустимый каталог удаления")
+	}
+	h, err := parseAppUpdateHandle(args[0])
+	if err != nil {
+		return err
+	}
+	defer syscall.CloseHandle(h)
+	pid, err := strconv.ParseUint(args[1], 10, 32)
+	hpid, _, _ := kernel.NewProc("GetProcessId").Call(uintptr(h))
+	if err != nil || pid == 0 || uint64(hpid) != pid || int(pid) == os.Getpid() {
+		return errors.New("Не подтверждён запустивший процесс XProxy")
+	}
+	var image [32768]uint16
+	sz := uint32(len(image))
+	r, _, _ := kernel.NewProc("QueryFullProcessImageNameW").Call(uintptr(h), 0, uintptr(unsafe.Pointer(&image[0])), uintptr(unsafe.Pointer(&sz)))
+	if r == 0 || !strings.EqualFold(syscall.UTF16ToString(image[:]), filepath.Join(base, appUpdateInstalledName)) {
+		return errors.New("Удаление вызвано не установленным приложением XProxy")
+	}
+	done, err := syscall.WaitForSingleObject(h, 30_000)
+	if err != nil || done != 0 {
+		return errors.New("Предыдущий процесс не завершился. XProxy не удалён")
+	}
+	close, err := appSetupIdleGuard(base)
+	if err != nil {
+		return err
+	}
+	defer close()
+	removal, present, err := appSetupReadRemovalIntent(base)
+	if err != nil {
+		return err
+	}
+	if !present {
+		return errors.New("Не подтверждён запрос удаления XProxy")
+	}
+	if _, err := appSetupVerifyFileProof(ownExe, removal); err != nil {
+		return err
+	}
+	detached, err := appSetupRemoveOwned(base, stage, appSetupWindowsStore())
+	// Only the unique disposable helper path is scheduled for deletion.
+	// Never queue deletion of the canonical exe or the installation folder:
+	// the user may reinstall before reboot.
+	cleanErr := appSetupDeferCleanup(ownExe)
+	if err != nil {
+		return errors.Join(err, cleanErr)
+	}
+	if !detached {
+		return errors.New("Не удалось подтвердить удаление XProxy")
+	}
+	message("XProxy удалён. Настройки и профили сохранены.", 0x40)
+	return cleanErr
+}
+
+func appSetupDeferCleanup(path string) error {
+	for _, name := range []string{path, filepath.Dir(path)} {
+		x, _, err := kernel.NewProc("MoveFileExW").Call(uintptr(unsafe.Pointer(utf(name))), 0, 4)
+		if x == 0 {
+			return fmt.Errorf("Windows не запланировала удаление временного файла после перезапуска: %w", err)
+		}
+	}
+	return nil
+}
+
+func appSetupRemoveOwned(base, stage string, store appSetupStore) (bool, error) {
+	v, err := store.ownership(base)
+	if err != nil {
+		return false, err
+	}
+	removal, removing, e := appSetupReadRemovalIntent(base)
+	if e != nil {
+		return false, e
+	}
+	if v == "" && !removing {
+		return false, errors.New("Регистрация XProxy больше не подтверждается")
+	}
+	dest := filepath.Join(base, appUpdateInstalledName)
+	if store.verifyInstalled != nil {
+		if !removing {
+			return false, errors.New("Нет подтверждённого запроса удаления XProxy")
+		}
+		if _, err := appSetupVerifyFileProof(dest, removal); err != nil {
+			return false, err
+		}
+	}
+	link, linkErr := store.startLink()
+	if linkErr == nil && link != "" && !strings.EqualFold(filepath.VolumeName(base), filepath.VolumeName(link)) {
+		linkErr = errors.New("Общее меню «Пуск» и Program Files находятся на разных дисках")
+	}
+	if linkErr != nil {
+		if !store.skipUnsafeShortcut {
+			return false, linkErr
+		}
+		link = ""
+	}
+	type move struct{ original, save string }
+	var moved []move
+	rollback := func(cause error) (bool, error) {
+		for i := len(moved) - 1; i >= 0; i-- {
+			x := moved[i]
+			cause = errors.Join(cause, appUpdateMove(x.save, x.original, false))
+		}
+		return false, cause
+	}
+	moveIfExists := func(name, leaf string) error {
+		present, e := appSetupIsOrdinary(name)
+		if e != nil || !present {
+			return e
+		}
+		next := filepath.Join(stage, leaf)
+		if e := appUpdateMove(name, next, false); e != nil {
+			return e
+		}
+		moved = append(moved, move{name, next})
+		return nil
+	}
+	ownedLink := false
+	if link != "" {
+		linkProof, claimErr := store.readLinkProof()
+		actual, proofErr := appSetupLinkProof(link)
+		if claimErr == nil && proofErr == nil && linkProof != "" && linkProof == actual {
+			ownedLink, _ = appSetupShellLink(link, dest, false)
+		}
+	}
+	// The historic updater kept this rollback copy independently of Setup.
+	// Its name is not proof of ownership; leave it and all shared files.
+	// User-modified or replaced shortcuts are never deleted.
+	if ownedLink {
+		if err := moveIfExists(link, "owned.lnk"); err != nil {
+			return rollback(err)
+		}
+	}
+	// Leave the launchable app in the canonical location as long as
+	// Windows still points at it for removal. If Windows loses power after
+	// deleting that ARP entry, the executable itself can resume via intent.
+	if v != "" {
+		if err := store.removeRegistration(); err != nil {
+			return rollback(err)
+		}
+	}
+	if store.flushRegistration != nil {
+		if err := store.flushRegistration(); err != nil {
+			return false, err
+		}
+	}
+	if err := os.Remove(dest); err != nil && !os.IsNotExist(err) {
+		if store.verifyInstalled == nil {
+			return rollback(err)
+		}
+		return false, fmt.Errorf("XProxy ещё доступен в Program Files. Запустите его, чтобы повторить удаление: %w", err)
+	}
+	err = appSetupClearRemovalIntent(base)
+	for _, x := range moved {
+		if e := os.Remove(x.save); e != nil {
+			err = errors.Join(err, fmt.Errorf("не удалось удалить временный файл: %w", e))
+		}
+	}
+	return true, err
+}
+
+// This gate is evaluated before main starts any GUI, initializes local data,
+// or queries/restores a network session.
+func appSetupDispatch(args []string) bool {
+	var run func() error
+	switch {
+	case appSetupDistribution == "1":
+		run = appSetupRun
+	case len(args) == 1 && args[0] == appSetupRemoveFlag:
+		run = appSetupBeginRemoval
+	case len(args) > 0 && args[0] == appSetupRemoveWorker:
+		run = func() error { return appSetupFinishRemoval(args[1:]) }
+	default:
+		return false
+	}
+	if err := run(); err != nil {
+		message(err.Error(), 0x10)
+	}
+	return true
+}

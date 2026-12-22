@@ -45,12 +45,12 @@ func TestAppUpdatePortableDoesNotMigrateOrDisturbSession(t *testing.T) {
 
 	// The same production staging/copy/verification code used when an old
 	// updater requests its "install" mode. No live SCM, UI or Program Files.
-	stage, err := appUpdatePreparePortableWithDir(base, trust, manifest, signature, func(dst string, signed appReleaseManifest) error {
-		if signed != m || filepath.Base(dst) != appUpdatePortablePartial {
+	stage, err := appUpdatePreparePortableWithStorage(base, trust, manifest, signature, func(dst *os.File, signed appReleaseManifest) error {
+		if signed != m || filepath.Base(dst.Name()) != appUpdatePortablePartial {
 			return errors.New("unsigned package identity or unverified file named .exe")
 		}
-		return makeAppUpdateReplacement(exe, dst, signed)
-	}, testPortableUpdateDirectory)
+		return appUpdateCopyLegacyPortablePayload(exe, dst, signed)
+	}, testPortableUpdateStorage)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,6 +83,15 @@ func TestAppUpdatePortableDoesNotMigrateOrDisturbSession(t *testing.T) {
 	}
 }
 
+var testPortableUpdateStorage = appUpdatePortableStorage{
+	protectDir: testPortableUpdateDirectory,
+	makeStage:  makeAppUpdateStageDir,
+	createFile: func(path string) (*os.File, error) {
+		return os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	},
+	verifyFile: func(path string) error { return appUpdatePathCheck(path, false) },
+}
+
 func testPortableUpdateDirectory(path string, create bool) error {
 	if create {
 		if err := os.Mkdir(path, 0700); err != nil && !os.IsExist(err) {
@@ -98,10 +107,10 @@ func TestAppUpdatePortableRejectsInvalidSignatureAndBinary(t *testing.T) {
 	cache := appUpdatePortableBase(base)
 	signature[0] ^= 0x7f
 	calls := 0
-	if path, err := appUpdatePreparePortableWithDir(base, trust, manifest, signature, func(string, appReleaseManifest) error {
+	if path, err := appUpdatePreparePortableWithStorage(base, trust, manifest, signature, func(*os.File, appReleaseManifest) error {
 		calls++
 		return nil
-	}, testPortableUpdateDirectory); err == nil || path != "" || calls != 0 {
+	}, testPortableUpdateStorage); err == nil || path != "" || calls != 0 {
 		t.Fatal("modified signature was not rejected before creating a delivery")
 	}
 	if _, err := os.Lstat(cache); !os.IsNotExist(err) {
@@ -109,9 +118,10 @@ func TestAppUpdatePortableRejectsInvalidSignatureAndBinary(t *testing.T) {
 	}
 
 	trust, _, _, manifest, signature = appUpdateTestSigned(t, []byte(strings.Repeat("x", 2048)))
-	if path, err := appUpdatePreparePortableWithDir(base, trust, manifest, signature, func(p string, _ appReleaseManifest) error {
-		return os.WriteFile(p, []byte(strings.Repeat("x", 2048)), 0600)
-	}, testPortableUpdateDirectory); err == nil || path != "" {
+	if path, err := appUpdatePreparePortableWithStorage(base, trust, manifest, signature, func(f *os.File, _ appReleaseManifest) error {
+		_, err := f.WriteString(strings.Repeat("x", 2048))
+		return err
+	}, testPortableUpdateStorage); err == nil || path != "" {
 		t.Fatal("signed but non-x64 binary became available")
 	}
 	entries, err := os.ReadDir(cache)
@@ -136,8 +146,8 @@ func TestAppUpdatePortableCacheProductionACL(t *testing.T) {
 		t.Fatal(err)
 	}
 	trust, _, _, manifest, signature := appUpdateTestSigned(t, payload)
-	dir, err := appUpdatePreparePortable(base, trust, manifest, signature, func(dst string, m appReleaseManifest) error {
-		return makeAppUpdateReplacement(exe, dst, m)
+	dir, err := appUpdatePreparePortable(base, trust, manifest, signature, func(dst *os.File, m appReleaseManifest) error {
+		return appUpdateCopyLegacyPortablePayload(exe, dst, m)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -145,7 +155,66 @@ func TestAppUpdatePortableCacheProductionACL(t *testing.T) {
 	if err := appUpdateProtectedDir(appUpdatePortableBase(base), false); err != nil {
 		t.Fatal(err)
 	}
-	if err := appUpdatePathCheck(filepath.Join(dir, appUpdateInstalledName), false); err != nil {
+	if err := appUpdateProtectedDir(dir, false); err != nil {
 		t.Fatal(err)
+	}
+	for _, name := range []string{appUpdateInstalledName, appUpdateManifestAsset, appUpdateSignatureAsset} {
+		if err := appUpdateVerifyPortableFile(filepath.Join(dir, name)); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	preexisting := filepath.Join(dir, appUpdateInstalledName)
+	if f, err := appUpdateCreatePortableFile(preexisting); err == nil {
+		f.Close()
+		t.Fatal("protected file creation overwrote a verified EXE")
+	}
+}
+
+func TestAppUpdatePortableCleanupRequiresExactCache(t *testing.T) {
+	root := t.TempDir()
+	cache := filepath.Join(root, appUpdatePortableDir)
+	lookalike := filepath.Join(root, "unrelated", appUpdatePortableDir)
+	mk := func(base string) string {
+		t.Helper()
+		stage := filepath.Join(base, "stage-0123456789abcdef0123456789abcdef")
+		if err := os.MkdirAll(stage, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stage, appUpdateInstalledName), []byte("keep"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return stage
+	}
+	outside := mk(lookalike)
+	appUpdateRemovePortableStageIn(cache, outside, testPortableUpdateDirectory)
+	if got, err := os.ReadFile(filepath.Join(outside, appUpdateInstalledName)); err != nil || string(got) != "keep" {
+		t.Fatalf("cleanup touched a matching name outside the exact cache: %v", err)
+	}
+	inside := mk(cache)
+	appUpdateRemovePortableStageIn(cache, inside, testPortableUpdateDirectory)
+	if _, err := os.Stat(inside); !os.IsNotExist(err) {
+		t.Fatalf("cleanup did not remove the verified stage: %v", err)
+	}
+}
+
+func TestAppUpdatePortableRejectsDefaultFileACL(t *testing.T) {
+	path := filepath.Join(t.TempDir(), appUpdateInstalledName)
+	if err := os.WriteFile(path, []byte("untrusted owner or inherited ACL"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := appUpdateVerifyPortableFile(path); err == nil {
+		t.Fatal("normal user-owned file was accepted for verified portable delivery")
+	}
+}
+
+func TestAppUpdateRejectsUnknownInstallerModeBeforeStopping(t *testing.T) {
+	run := &coreRun{}
+	origin := appUpdateOrigin{run: run}
+	r := appUpdateResult{stage: "test-stage", release: &appRelease{appReleaseManifest: appReleaseManifest{Version: "999.0.0"}}}
+	for _, mode := range []string{"", "bogus", appUpdateLegacyInstallMode} {
+		r.mode = mode
+		if got := chooseAppUpdateNextStep(r, origin, origin, nil, false); got != appUpdateAbort {
+			t.Fatalf("unexpected %q installer mode reached step %v", mode, got)
+		}
 	}
 }

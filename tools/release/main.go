@@ -253,6 +253,9 @@ func buildAndSign(source, outDir, repo, goTool, key string, priv ed25519.Private
 			return e
 		}
 	}
+	if e = buildSetup(stage, s, goTool, ld, repo, version, exe, raw, sig, priv, out); e != nil {
+		return e
+	}
 	if e = os.Rename(stage, d); e != nil {
 		return e
 	}
