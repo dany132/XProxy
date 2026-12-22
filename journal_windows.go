@@ -175,6 +175,10 @@ func journalLine(s string, failed bool) {
 	if journalTable.append(h, s, failed) {
 		return
 	}
+	journalFallbackLine(h, time.Now().Format("15:04:05"), s, failed)
+}
+
+func journalFallbackLine(h uintptr, stamp, s string, failed bool) {
 	follow := journalAtBottom(h)
 	var scroll point
 	var selectionStart, selectionEnd uint32
@@ -224,7 +228,7 @@ func journalLine(s string, failed bool) {
 			selectionStart, selectionEnd, firstLine = 0, 0, 0
 		}
 	}
-	line := time.Now().Format("15:04:05") + "  " + s
+	line := stamp + "  " + s
 	if n != 0 {
 		line = "\r\n" + line
 	}

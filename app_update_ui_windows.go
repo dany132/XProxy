@@ -59,7 +59,7 @@ func appUpdateMenuItem() menuItem {
 		label = "Проверка файла обновления XProxy…"
 	case appUpdateDownloadCancel != nil:
 		label = "Отменить загрузку XProxy"
-		if appUpdateDownloadTotal > 0 && appUpdateDownloadBytes > 0 {
+		if appUpdateDownloadTotal > 0 {
 			label = fmt.Sprintf("Отменить загрузку XProxy (%d%%)", appUpdateDownloadBytes*100/appUpdateDownloadTotal)
 		}
 	case appUpdateStopping != nil:
@@ -81,6 +81,7 @@ func handleAppUpdateMenu() {
 		if !appUpdateDownloadCancelRequested && !appUpdateDownloadVerifying && !exitRequested {
 			appUpdateDownloadCancelRequested = true
 			appUpdateDownloadCancel()
+			tickAppUpdateProgress(time.Now())
 		}
 		return
 	}
@@ -92,24 +93,14 @@ func postAppUpdate(w uintptr, r appUpdateResult) {
 	call("PostMessageW", w, wmAppUpdate, appUpdateMessageResult, 0)
 }
 
-func showAppUpdateDownloadProgress(kind, bytes uintptr) {
+func showAppUpdateDownloadProgress(kind, _ uintptr) {
 	if appUpdateDownloadCancel == nil || appUpdateDownloadCancelRequested || exitRequested || appUpdateDownloadTotal <= 0 {
 		return
 	}
 	if kind == appUpdateMessageVerify {
 		appUpdateDownloadVerifying = true
-		log("Файл обновления скачан. Проверяется целостность пакета.")
-		return
 	}
-	n := int64(bytes)
-	if appUpdateDownloadVerifying || n <= appUpdateDownloadBytes || n > appUpdateDownloadTotal {
-		return
-	}
-	previous := appUpdateDownloadBytes * 4 / appUpdateDownloadTotal
-	appUpdateDownloadBytes = n
-	if quarter := n * 4 / appUpdateDownloadTotal; quarter > previous && quarter < 4 {
-		log(fmt.Sprintf("Скачивание XProxy: %d%% (%.1f из %.1f МБ).", n*100/appUpdateDownloadTotal, float64(n)/1e6, float64(appUpdateDownloadTotal)/1e6))
-	}
+	tickAppUpdateProgress(time.Now())
 }
 
 func startAppUpdateCheck(manual bool) { startAppUpdateCheckMode(manual, !manual) }
@@ -217,7 +208,7 @@ func showAppUpdateResult(h, kind, value uintptr) {
 		return
 	}
 	if r.release == nil {
-		message("Подписанной версии XProxy новее "+appVersion+" нет.", 0x40)
+		message("Версии XProxy новее "+appVersion+" нет.", 0x40)
 		return
 	}
 	version := r.release.Version
@@ -251,14 +242,14 @@ func showAppUpdateResult(h, kind, value uintptr) {
 			portable = &candidate
 		}
 	}
-	msg := "Скачать подписанную переносную версию XProxy " + version + "? После загрузки XProxy покажет проверенный файл. Соединение и текущая версия не изменятся. Чтобы обновиться, замените EXE в своей папке вручную."
+	msg := "Скачать переносную версию XProxy " + version + "? Пакет будет скачан с официального GitHub и проверен перед использованием. Соединение и текущая версия не изменятся. Чтобы обновиться, замените EXE в своей папке вручную."
 	if mode == appUpdateReplaceMode || portable != nil {
 		origin, err = captureAppUpdateOrigin(version)
 		if err != nil {
 			message("Обновление не запущено: "+err.Error()+".", 0x30)
 			return
 		}
-		msg = "Установить подписанную версию XProxy " + version + "? "
+		msg = "Установить новую версию XProxy " + version + "? Файл будет скачан с официального GitHub и проверен перед установкой. "
 		if origin.run != nil {
 			msg += "Скачивание не прервёт соединение. После проверки файла XProxy ненадолго отключится, установит обновление, перезапустится и попробует подключиться к прежнему серверу."
 		} else {
@@ -266,13 +257,13 @@ func showAppUpdateResult(h, kind, value uintptr) {
 		}
 	}
 	if portable != nil {
-		msg = "Установить подписанную версию XProxy " + version + " в прежнюю папку? После проверки приложение сохранит резервную копию настроек, перезапустится из защищённого пакета и попробует восстановить прежнее подключение."
+		msg = "Установить новую версию XProxy " + version + " в прежнюю папку? После скачивания с официального GitHub и проверки файла приложение сохранит резервную копию настроек, перезапустится из защищённого пакета и попробует восстановить прежнее подключение."
 	} else if mode == appUpdatePortableMode {
 		reason := appUpdatePortableFallbackReason(portableErr)
 		if portableErr == errRuntimeWorkspaceUnsafe {
 			reason = errRuntimeWorkspaceUnsafe.Error()
 		}
-		msg = reason + ".\n\nСкачать подписанный XProxy " + version + " для ручной замены? Перед заменой экспортируйте настройки. Текущее соединение не изменится."
+		msg = reason + ".\n\nСкачать XProxy " + version + " для ручной замены? Файл будет скачан с официального GitHub и проверен. Перед заменой экспортируйте настройки. Текущее соединение не изменится."
 	}
 	appUpdatePromptOpen = true
 	approved := message(msg, 0x124) == 6
@@ -299,19 +290,13 @@ func showAppUpdateResult(h, kind, value uintptr) {
 	appUpdateDownloadPortablePlan = portable
 	downloadSize := r.release.downloadSize()
 	appUpdateDownloadTotal, appUpdateDownloadBytes = downloadSize, 0
-	appUpdateDownloadVerifying = false
+	appUpdateDownloadVerifying, appUpdateDownloadCancelRequested = false, false
 	appUpdateDownloadOrigin = origin
-	log("Скачивается подписанное обновление XProxy " + version + ".")
 	w := win
+	progress := beginAppUpdateProgress(w, downloadSize, time.Now())
 	go func() {
-		lastBucket := int64(-1)
-		stage, mode, err := createAppUpdateStage(ctx, trust, *r.release, func(n int64) {
-			bucket := n * 20 / downloadSize
-			if bucket != lastBucket {
-				lastBucket = bucket
-				call("PostMessageW", w, wmAppUpdate, appUpdateMessageProgress, uintptr(n))
-			}
-		}, func() { call("PostMessageW", w, wmAppUpdate, appUpdateMessageVerify, 0) })
+		stage, mode, err := createAppUpdateStage(ctx, trust, *r.release, progress.record,
+			func() { call("PostMessageW", w, wmAppUpdate, appUpdateMessageVerify, 0) })
 		if ctx.Err() != nil {
 			err = ctx.Err()
 		}
@@ -348,9 +333,10 @@ func chooseAppUpdateNextStep(result appUpdateResult, origin, current appUpdateOr
 func applyDownloadedAppUpdate(h uintptr, r appUpdateResult) {
 	// The worker may have posted success just before the user clicked Cancel.
 	// An accepted UI cancellation still wins; clean any prepared stage below.
-	if appUpdateDownloadCancelRequested {
+	if appUpdateDownloadCancelRequested || exitRequested {
 		r.err = context.Canceled
 	}
+	progressReported := finishAppUpdateProgress(h, r.err)
 	if appUpdateDownloadCancel != nil {
 		appUpdateDownloadCancel()
 		appUpdateDownloadCancel = nil
@@ -370,10 +356,10 @@ func applyDownloadedAppUpdate(h uintptr, r appUpdateResult) {
 	}
 	if r.err != nil {
 		p.clean()
-		log("Обновление XProxy не установлено. Установленная версия не менялась.")
-		if r.err == context.Canceled {
-			log("Загрузка отменена; обновление можно запустить снова из настроек.")
-		} else {
+		if !progressReported {
+			log("Обновление XProxy не установлено. Установленная версия не менялась.")
+		}
+		if r.err != context.Canceled {
 			message("Обновление не подготовлено: "+r.err.Error()+". Установленная версия не менялась.", 0x30)
 		}
 		return
@@ -406,7 +392,9 @@ func applyDownloadedAppUpdate(h uintptr, r appUpdateResult) {
 	}
 	switch step {
 	case appUpdateDeliverPortable:
-		log("Переносной XProxy " + r.release.Version + " скачан и проверен. Текущая версия не менялась.")
+		if !progressReported {
+			log("Переносной XProxy " + r.release.Version + " скачан и проверен. Текущая версия не менялась.")
+		}
 		showAppUpdatePortableReady(p.stage, false)
 	case appUpdateAbort:
 		p.clean()
@@ -479,7 +467,7 @@ func applyPreparedAppUpdate(h uintptr, p appUpdatePrepared) {
 		p.clean()
 		log("Обновление XProxy не установлено.")
 		status()
-		text := fmt.Sprintf("Не удалось запустить установщик: %v. Текущая версия не изменена.", err)
+		text := fmt.Sprintf("Не удалось запустить модуль обновления: %v. Текущая версия не изменена.", err)
 		if p.origin.run != nil {
 			text += " Прокси отключён; нажмите «Подключить», чтобы восстановить сеанс."
 		}

@@ -1113,6 +1113,13 @@ func wnd(h, m, w, l uintptr) uintptr {
 			flushMainPlacement(h)
 			return 0
 		}
+		if w == appUpdateProgressTimerID {
+			tickAppUpdateProgress(time.Now())
+			return 0
+		}
+		if w == 1 { // fallback if the download-specific timer was unavailable
+			tickAppUpdateProgress(time.Now())
+		}
 		if finishUpdateStartupCopy() {
 			return 0
 		}

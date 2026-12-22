@@ -19,6 +19,7 @@ var journalHeadings = [4]string{"Время", "Событие", "Подробн�
 type journalEntry struct {
 	stamp, raw, event, details, component string
 	failed                                bool
+	live                                  *journalLiveRow
 }
 
 // The activity subsystem holds the facts; these presentation labels only
@@ -56,6 +57,8 @@ func classifyJournal(stamp, raw string, failed bool) journalEntry {
 		entry.event, entry.component = "Правила программ", "Маршрутизация"
 	case strings.HasPrefix(raw, "Фильтр запущен.") || strings.HasPrefix(raw, "Фильтр остановлен;"):
 		entry.event, entry.component = "Подключение", "XProxy"
+	case strings.HasPrefix(raw, appUpdateProgressPrefix):
+		entry.event, entry.details, entry.component = "Обновление XProxy", strings.TrimPrefix(raw, appUpdateProgressPrefix), "XProxy"
 	case strings.HasPrefix(raw, "Обновление XProxy") || strings.HasPrefix(raw, "Доступен XProxy ") || strings.HasPrefix(raw, "Скачивается подписанное обновление XProxy"):
 		entry.event, entry.component = "Обновление", "XProxy"
 	case raw == "Готово к настройке.":
@@ -179,6 +182,18 @@ func fitJournalCell(dc uintptr, text string, width int32) string {
 
 func journalTableLine(e journalEntry, dc uintptr, cols journalColumns) string {
 	cells := [4]string{e.stamp, e.event, e.details, e.component}
+	if strings.HasPrefix(e.raw, appUpdateProgressPrefix) {
+		width := cols[3] - cols[2]
+		gutter := max(int32(max(2, scaleMain(9))), width*12/100)
+		for _, shortened := range []string{
+			strings.ReplaceAll(e.details, ", скорость ", ", "),
+			strings.ReplaceAll(strings.ReplaceAll(e.details, ", скорость ", ", "), " из ", "/"),
+		} {
+			if fitJournalCell(dc, cells[2], width-gutter) != cells[2] {
+				cells[2] = shortened
+			}
+		}
+	}
 	if e.component == "" {
 		cells[3] = "—"
 	}
@@ -306,6 +321,12 @@ func (v *journalTableView) updateWidth(h uintptr, cols journalColumns) {
 
 func (v *journalTableView) add(e journalEntry) (trimCount int) {
 	v.entries = append(v.entries, e)
+	// While a transfer is active its single row stays at the end of the
+	// visible history. Incoming traffic events are inserted ahead of it;
+	// retention pruning therefore cannot discard the active progress.
+	if last := len(v.entries) - 1; last > 0 && e.live == nil && v.entries[last-1].live != nil {
+		v.entries[last-1], v.entries[last] = v.entries[last], v.entries[last-1]
+	}
 	v.bytes += len(e.raw) + 32
 	if v.bytes > 90000 {
 		for trimCount < len(v.entries)-1 && v.bytes > 65000 {
@@ -373,6 +394,10 @@ func (v *journalTableView) render(h uintptr) {
 }
 
 func (v *journalTableView) append(h uintptr, raw string, failed bool) bool {
+	return v.appendEntry(h, classifyJournal(time.Now().Format("15:04:05"), strings.ReplaceAll(raw, "\x00", "�"), failed))
+}
+
+func (v *journalTableView) appendEntry(h uintptr, e journalEntry) bool {
 	if v.h != h || !hasRichJournal || v.external || v.nativeLength != journalLength(h) {
 		v.external = v.h == h
 		return false
@@ -382,8 +407,19 @@ func (v *journalTableView) append(h uintptr, raw string, failed bool) bool {
 		v.external = true
 		return false
 	}
-	raw = strings.ReplaceAll(raw, "\x00", "�")
-	e := classifyJournal(time.Now().Format("15:04:05"), raw, failed)
+	insertBeforeLive := len(v.entries) > 0 && e.live == nil && v.entries[len(v.entries)-1].live != nil && v.visible(v.entries[len(v.entries)-1])
+	var insertAt uintptr
+	if insertBeforeLive && v.visible(e) {
+		count := send(h, 0xba, 0, 0)
+		var ok bool
+		if count > 0 {
+			insertAt, _, ok = v.checkedNativeRow(h, count-1, v.entries[len(v.entries)-1])
+		}
+		if !ok {
+			v.external = true
+			return false
+		}
+	}
 	if v.add(e) != 0 {
 		v.render(h)
 		return true
@@ -393,6 +429,10 @@ func (v *journalTableView) append(h uintptr, raw string, failed bool) bool {
 	}
 	if v.placeholder {
 		v.render(h)
+		return true
+	}
+	if insertBeforeLive {
+		v.insertNativeAheadOfLive(h, insertAt, e)
 		return true
 	}
 	current := captureJournalResize(h)
@@ -414,7 +454,7 @@ func (v *journalTableView) append(h uintptr, raw string, failed bool) bool {
 		}
 		n := v.nativeLength
 		send(h, 0xb1, n, n)
-		journalSetColor(h, failed)
+		journalSetColor(h, e.failed)
 		send(h, 0xc2, 0, uintptr(unsafe.Pointer(utf(row)))) // EM_REPLACESEL
 		v.nativeLength = journalLength(h)
 		send(h, 0xb1, n, v.nativeLength)
