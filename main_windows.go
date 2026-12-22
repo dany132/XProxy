@@ -1184,13 +1184,11 @@ func main() {
 			return
 		}
 	}
-	if err := checkpointSettingsOnLaunch(); err != nil {
-		if updateReady != 0 {
-			syscall.CloseHandle(updateReady)
+	if updateReady == 0 {
+		if err := checkpointSettingsOnLaunch(); err != nil {
+			message("Не удалось создать защищённую копию настроек: "+err.Error(), 0x10)
 			return
 		}
-		message("Не удалось создать защищённую копию настроек: "+err.Error(), 0x10)
-		return
 	}
 	defer appDiagnostics.flush()
 	if updateReady == 0 {
@@ -1205,6 +1203,10 @@ func main() {
 	smallAppIcon = call("LoadImageW", instance, 1, 1, 16, 16, 0)
 	wc := dashboardWindowClass(name, instance, syscall.NewCallback(wnd), windowBrush)
 	if call("RegisterClassExW", uintptr(unsafe.Pointer(&wc))) == 0 {
+		if updateReady != 0 {
+			syscall.CloseHandle(updateReady)
+			return
+		}
 		message("Не удалось зарегистрировать окно", 0x10)
 		return
 	}
@@ -1212,6 +1214,10 @@ func main() {
 	x, y, width, height := mainWindowBounds()
 	win = call("CreateWindowExW", mainWindowExStyle, uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(utf(mainWindowTitle()))), mainWindowStyle, uintptr(x), uintptr(y), uintptr(width), uintptr(height), 0, 0, instance, 0)
 	if win == 0 {
+		if updateReady != 0 {
+			syscall.CloseHandle(updateReady)
+			return
+		}
 		message("Не удалось создать окно", 0x10)
 		return
 	}
@@ -1279,7 +1285,9 @@ func main() {
 	if browserRestoreError != nil {
 		journalLine("Ошибка восстановления прокси Windows: "+browserRestoreError.Error(), true)
 	}
-	checkComponentsInJournal()
+	if updateReady == 0 {
+		checkComponentsInJournal()
+	}
 	// Snapshot unresolved recovery before starting any asynchronous work.
 	filterRecoveryPending := anyFilterComponentUpdatePending()
 	resumeAllowed := updateResumeIntended && !locked && browserRestoreError == nil && !pendingBrowserRecovery && !hasJournal() && !filterRecoveryPending
@@ -1328,10 +1336,21 @@ func main() {
 				syscall.CloseHandle(updateReady)
 				return
 			}
-			signalAppUpdateReady(updateReady)
+			if err := checkpointSettingsOnLaunch(); err != nil {
+				syscall.CloseHandle(updateReady)
+				return
+			}
+			if appUpdateRestartIntegrity != (appUpdateProfileIntegrity{}) && validateAppUpdateProfileIntegrity(appUpdateRestartIntegrity) != nil {
+				syscall.CloseHandle(updateReady)
+				return
+			}
+			if !signalAppUpdateReady(updateReady) {
+				return
+			}
 			defer restoreBrowserProxy()
 			cleanupRuntime()
 			startStartupUpdateChecks()
+			checkComponentsInJournal()
 			log("Обновление XProxy установлено: " + appVersion)
 			// Handshake proves the application launched, not that a remote
 			// server works. Never roll back a working EXE on a network error.

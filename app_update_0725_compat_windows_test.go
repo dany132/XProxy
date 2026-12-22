@@ -46,7 +46,7 @@ func update0725LegacyJSON(firstRule, secondRule string) []byte {
 const update0725PrefsJSON = `{"StartInTray":false,"AutoConnect":false,"CheckRoute":true}`
 
 func TestAppUpdate0725PortableProfileCompatibility(t *testing.T) {
-	root := t.TempDir()
+	root := finalBootstrapFixturePath(t, t.TempDir())
 	dataRoot := filepath.Join(root, "profile")
 	t.Setenv("LOCALAPPDATA", dataRoot)
 	t.Setenv("ProgramFiles", filepath.Join(root, "program-files"))
@@ -148,10 +148,53 @@ func TestAppUpdate0725PortableProfilePeer(t *testing.T) {
 	if !strings.EqualFold(protectedDir(), filepath.Join(filepath.Dir(root), "program-files", "XProxy")) {
 		t.Fatal("isolated machine fixture root not confirmed")
 	}
+	// Activate the actual production settings guard with a synthetic known
+	// folder and matching account identity. DPAPI and owner checks still use
+	// the current real process token, but no real profile folder is consulted.
+	sid, err := localSettingsSID()
+	if err != nil {
+		t.Fatal("cannot read peer account SID")
+	}
+	canonicalRoot := finalBootstrapFixturePath(t, root)
+	if !strings.EqualFold(root, canonicalRoot) {
+		t.Fatal("fixture root not canonical")
+	}
+	identity, release, err := confirmProfileIdentity(
+		func() (string, string, error) { return sid, sid, nil },
+		func() (string, error) { return canonicalRoot, nil },
+		root, pinProfileRoot)
+	if err != nil {
+		t.Fatal("synthetic verified profile identity failed", err)
+	}
+	confirmedProfileIdentity = identity
+	defer release()
+	digestBefore, err := captureAppUpdateProfileIntegrity()
+	if err != nil {
+		t.Fatal("cannot fingerprint protected synthetic primary files", err)
+	}
+	if err := initializeSettingsGuard(); err != nil {
+		t.Fatal("legacy profile failed production settings guard", err)
+	}
+	if err := checkpointSettingsOnLaunch(); err != nil {
+		t.Fatal("legacy profile failed production update checkpoint", err)
+	}
+	if err := validateAppUpdateProfileIntegrity(digestBefore); err != nil {
+		t.Fatal("profile checkpoint changed the primary files or identity", err)
+	}
 	// Recover the frozen old-schema bytes independently of the current decoder.
 	encrypted, err := os.ReadFile(filepath.Join(root, "XProxy", "profiles.dpapi"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	snapshot, exists, err := readSettingsSnapshot(localDir(), sid)
+	if err != nil || !exists || snapshot.NextVersion != appVersion ||
+		!snapshot.Files.Profiles.Present || !bytes.Equal(snapshot.Files.Profiles.Data, encrypted) ||
+		!snapshot.Files.Preferences.Present || !bytes.Equal(snapshot.Files.Preferences.Data, []byte(update0725PrefsJSON)) {
+		t.Fatal("guarded checkpoint did not preserve the exact legacy settings pair", err)
+	}
+	marker, exists, err := readSettingsVersion(localDir(), sid)
+	if err != nil || !exists || marker.Version != appVersion || !marker.HadProfiles || !marker.HadPreferences {
+		t.Fatal("checkpoint did not record both settings files for this version", err)
 	}
 	oldRaw, err := dpapi(encrypted, false)
 	if err != nil {
@@ -246,5 +289,8 @@ func TestAppUpdate0725PortableProfilePeer(t *testing.T) {
 	}
 	if !state.DNS.Enabled || state.DNS.SitesEnabled || prefs.AutoConnect {
 		t.Fatal("native dashboard loading changed old feature preferences")
+	}
+	if err := validateAppUpdateProfileIntegrity(digestBefore); err != nil {
+		t.Fatal("loading the guarded profile into the native dashboard modified the saved settings", err)
 	}
 }
