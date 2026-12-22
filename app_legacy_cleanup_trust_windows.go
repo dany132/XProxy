@@ -74,6 +74,14 @@ func appLegacyCleanupCreatePrivateReport(path string) (*os.File, error) {
 
 func appLegacyCleanupSafeReportLine(s string) string {
 	s = strings.TrimSpace(s)
+	// These two strings are fixed labels from the trusted core inventory,
+	// not raw file paths or vendor output.
+	switch s {
+	case "Штатное ядро Xray и базы GeoIP/GeoSite":
+		s = "Штатное ядро Xray и базы GeoIP и GeoSite"
+	case "Неподтверждённая версия Xray или изменённые базы GeoIP/GeoSite":
+		s = "Неподтверждённая версия Xray или изменённые базы GeoIP и GeoSite"
+	}
 	if len(s) == 0 || len(s) > 400 || strings.ContainsAny(s, "/\\") ||
 		strings.Contains(s, "--") || strings.Contains(s, "=") || strings.ContainsFunc(s, unicode.IsControl) {
 		return "Технические детали скрыты."
@@ -89,6 +97,14 @@ func appLegacyCleanupSafeFailure(err error) string {
 	// output that may contain profile names or legacy proxy credentials.
 	s := strings.ToLower(err.Error())
 	switch {
+	case errors.Is(err, errLegacyCleanupRegistryPath):
+		return "Не подтверждён путь записи XProxy в реестре Windows. Запись оставлена."
+	case errors.Is(err, errLegacyCleanupRegistryParent):
+		return "Не подтверждена защита раздела установленных приложений Windows. Запись XProxy оставлена."
+	case errors.Is(err, errLegacyCleanupRegistryACL):
+		return "Не подтверждены владелец или права записи XProxy в реестре Windows. Запись оставлена."
+	case errors.Is(err, errLegacyCleanupRegistryProof):
+		return "Не совпали поля или подписанные данные записи XProxy в реестре Windows. Запись оставлена."
 	case strings.Contains(s, "журнал") || strings.Contains(s, "восстановлен") || strings.Contains(s, "xproxy работает"):
 		return "Сначала отключитесь и выйдите из XProxy. Если требуется, завершите штатное восстановление соединения."
 	case strings.Contains(s, "учётн") || strings.Contains(s, "профил"):

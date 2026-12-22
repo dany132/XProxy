@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -107,6 +108,90 @@ func TestAppLegacyCleanupProfileACLAllowsCurrentUserBAAndSystemOnly(t *testing.T
 	if !appLegacyCleanupRegistryACL(makeACL(admin, 0x001f003f)) ||
 		appLegacyCleanupRegistryACL(makeACL(current, 0x00000020)) {
 		t.Fatal("registry ACL allowed a different account to create a registry link")
+	}
+}
+
+func TestAppLegacyCleanupRegistryACLRejectsOnlyEffectiveWrites(t *testing.T) {
+	creator := []byte{1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0}
+	terminal := []byte{1, 1, 0, 0, 0, 0, 0, 5, 13, 0, 0, 0}
+	for _, tc := range []struct {
+		name        string
+		sid         []byte
+		flag        byte
+		mask        uint32
+		ok          bool
+		parentOK    bool
+		installedOK bool
+	}{
+		{"creator owner inherit-only all", creator, 0x0a, 0x10000000, true, true, true},
+		{"terminal services inherit-only write", terminal, 0x0a, 0x40000000, true, true, true},
+		{"terminal services direct write", terminal, 0, 0x00000002, false, false, false},
+		{"exact stock namespace ACE", terminal, 0, 0x0003001f, false, true, false},
+		{"stock namespace ACE for wrong SID", creator, 0, 0x0003001f, false, false, false},
+		{"stock namespace ACE with inheritance", terminal, 0x02, 0x0003001f, false, false, false},
+		{"terminal services inherited effective write", terminal, 0x10, 0x00000002, false, false, false},
+		{"stock legacy installed effective ACE", terminal, 0x10, 0x0003001f, false, false, true},
+		{"stock legacy installed ACE with change owner", terminal, 0x10, 0x000b001f, false, false, false},
+		{"stock legacy installed ACE with create link", terminal, 0x10, 0x0003003f, false, false, false},
+		{"terminal services direct read", terminal, 0, 0x00020019, true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			acl := make([]byte, 16+len(tc.sid))
+			acl[0], acl[9] = 2, tc.flag
+			binary.LittleEndian.PutUint16(acl[2:4], uint16(len(acl)))
+			binary.LittleEndian.PutUint16(acl[4:6], 1)
+			binary.LittleEndian.PutUint16(acl[10:12], uint16(len(acl)-8))
+			binary.LittleEndian.PutUint32(acl[12:16], tc.mask)
+			copy(acl[16:], tc.sid)
+			if got := appLegacyCleanupRegistryACL(acl); got != tc.ok {
+				t.Fatalf("effective registry access: got %v, want %v", got, tc.ok)
+			}
+			if got := appLegacyCleanupRegistryNamespaceACL(acl, bootstrapTrustedSID, appLegacyCleanupRegistryWindowsParent); got != tc.parentOK {
+				t.Fatalf("stock Windows container registry access: got %v, want %v", got, tc.parentOK)
+			}
+			if got := appLegacyCleanupRegistryNamespaceACL(acl, bootstrapTrustedSID, appLegacyCleanupRegistryProvedInstalledLeaf); got != tc.installedOK {
+				t.Fatalf("independently proven installed legacy registry access: got %v, want %v", got, tc.installedOK)
+			}
+		})
+	}
+}
+
+func TestAppLegacyCleanupStockInstalledRecordRequiresLiveSignedCanonicalAnchor(t *testing.T) {
+	for _, v := range []string{"0.7.21", "0.7.22", "0.7.23", "0.7.24"} {
+		if !appLegacyCleanupKnownStockRegistryVersion(v) {
+			t.Fatalf("known Setup version %s excluded", v)
+		}
+	}
+	for _, v := range []string{"", "0.7.20", "0.7.25", "0.7.24-beta"} {
+		if appLegacyCleanupKnownStockRegistryVersion(v) {
+			t.Fatalf("unknown version %q eligible for the stock ACL case", v)
+		}
+	}
+	p := appLegacyCleanupRegistration{version: "0.7.24", stockInherited: true}
+	unrelated := filepath.Join(t.TempDir(), "XProxyApp")
+	if err := appLegacyCleanupRemoveRegistration(unrelated, p, false); !errors.Is(err, errLegacyCleanupRegistryACL) {
+		t.Fatalf("an orphan key could use the exception: %v", err)
+	}
+	if err := appLegacyCleanupRemoveRegistration(unrelated, p, true); !errors.Is(err, errLegacyCleanupRegistryACL) {
+		t.Fatalf("an unrelated directory could use the exception: %v", err)
+	}
+}
+
+func TestAppLegacyCleanupReportClassifiesRegistryRejection(t *testing.T) {
+	for _, tc := range []struct {
+		cause error
+		word  string
+	}{
+		{errLegacyCleanupRegistryPath, "путь записи"},
+		{errLegacyCleanupRegistryParent, "защита раздела"},
+		{errLegacyCleanupRegistryACL, "владелец или права"},
+		{errLegacyCleanupRegistryProof, "подписанные данные"},
+	} {
+		const private = "C:\\Users\\Secret\\xproxy"
+		got := appLegacyCleanupSafeFailure(fmt.Errorf("untrusted detail %s: %w", private, tc.cause))
+		if !strings.Contains(got, tc.word) || strings.Contains(got, private) {
+			t.Fatalf("incorrect safe registry report category: %q", got)
+		}
 	}
 }
 

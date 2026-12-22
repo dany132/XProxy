@@ -133,11 +133,11 @@ func appLegacyCleanupSetupSnapshot(base string) (appLegacyCleanupSetupPlan, erro
 			return p, errors.New("Не подтверждён предыдущий журнал удаления XProxy")
 		}
 	}
-	reg, regErr := appLegacyCleanupReadRegistration(base)
+	reg, regErr := appLegacyCleanupReadRegistration(base, present && baseOK)
 	if regErr != nil {
 		p.unsafeKey = true
 		if present {
-			return p, errors.New("Установка XProxy есть, но её запись в реестре не подтверждена")
+			return p, fmt.Errorf("запись установленного XProxy: %w", regErr)
 		}
 		return p, nil
 	}
@@ -198,7 +198,7 @@ func appLegacyCleanupRemoveSetup(p appLegacyCleanupSetupPlan, stage string) erro
 	if p.mode == "stale-registration" {
 		// The canonical executable is already absent, but the exact key
 		// still carries the verified signed XProxy release envelope.
-		if err := appLegacyCleanupRemoveRegistration(p.base, p.registration); err != nil {
+		if err := appLegacyCleanupRemoveRegistration(p.base, p.registration, false); err != nil {
 			return err
 		}
 		return appSetupFlushRegistrationArea()
@@ -215,13 +215,16 @@ func appLegacyCleanupRemoveSetup(p appLegacyCleanupSetupPlan, stage string) erro
 	// guard. Keep the existing worker's durable intent and exact proof.
 	store := appSetupWindowsStore()
 	store.ownership = func(base string) (string, error) {
-		got, err := appLegacyCleanupReadRegistration(base)
-		if err != nil || !reflect.DeepEqual(got, p.registration) {
-			return "", errors.New("Проверенная запись XProxy изменилась во время удаления")
+		got, err := appLegacyCleanupReadRegistration(base, true)
+		if err != nil {
+			return "", err
+		}
+		if !reflect.DeepEqual(got, p.registration) {
+			return "", errLegacyCleanupRegistryProof
 		}
 		return got.version, nil
 	}
-	store.removeRegistration = func() error { return appLegacyCleanupRemoveRegistration(p.base, p.registration) }
+	store.removeRegistration = func() error { return appLegacyCleanupRemoveRegistration(p.base, p.registration, true) }
 	removed, err := appSetupRemoveOwned(p.base, stage, store)
 	if err != nil {
 		return err
