@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -127,8 +128,8 @@ func TestActivityDiagnosticsDoNotPersistSourceSecrets(t *testing.T) {
 	w.diagnostic = func(code diagCode, protocol diagTransport, route diagRoute) {
 		d.recordRouted(diagXrayOutbound, code, protocol, route, id, time.Now())
 	}
-	_, _ = io.WriteString(w, "[901] app/dispatcher: Hit route rule: [xproxy-app-1] so taking detour [tag] for [udp:private-server.example:5341]\n")
-	_, _ = io.WriteString(w, `[901] app/proxyman/outbound: failed to process outbound traffic > authentication failed vless://SecretToken@private-server.example:5341 C:\Users\PrivateUser\SecretApp.exe`+"\n")
+	_, _ = io.WriteString(w, "[901] app/dispatcher: Hit route rule: [xproxy-app-1] so taking detour [out-fixture] for [udp:private-server.example:5341]\n")
+	_, _ = io.WriteString(w, `[901] app/proxyman/outbound: failed to process outbound traffic > proxy/socks: server rejects account: 1`+"\n")
 	d.flush()
 	rows, _ := d.snapshot(time.Now(), time.Hour, "Xray")
 	if len(rows) != 1 || rows[0].Code != diagAuth || rows[0].Transport != diagUDP || rows[0].Route != diagRouteProgram {
@@ -169,20 +170,21 @@ func TestActivityDiagnosticsAllowlistedSiteRoute(t *testing.T) {
 		rows = append(rows, diagEvent{First: time.Now(), Last: time.Now(), Kind: diagXrayOutbound, Code: code, Transport: protocol, Route: route, Count: 1})
 	}
 	cases := []struct {
-		tag, word string
-		route     diagRoute
-		transport diagTransport
+		tag, outbound, word string
+		route               diagRoute
+		transport           diagTransport
 	}{
-		{siteDomainProxyRuleTag, "tcp", diagRouteSiteProxy, diagTCP},
-		{siteIPProxyRuleTag, "tcp", diagRouteSiteProxy, diagTCP},
-		{siteDirectTag, "tcp", diagRouteSiteDirect, diagTCP},
-		{siteLoopbackRuleTag, "tcp", diagRouteLocal, diagTCP},
-		{"unknown-parse-tag", "udp", diagRouteUnknown, diagNoTransport},
-		{siteDomainProxyRuleTag, "not-tcp", diagRouteUnknown, diagNoTransport},
+		{siteDomainProxyRuleTag, "out-fixture", "tcp", diagRouteSiteProxy, diagTCP},
+		{siteIPProxyRuleTag, "out-fixture", "tcp", diagRouteSiteProxy, diagTCP},
+		{siteDirectTag, siteDirectTag, "tcp", diagRouteSiteDirect, diagTCP},
+		{siteLoopbackRuleTag, "blocked", "tcp", diagRouteLocal, diagTCP},
+		{"unknown-parse-tag", "out-fixture", "udp", diagRouteUnknown, diagNoTransport},
+		{siteDomainProxyRuleTag, "out-fixture", "not-tcp", diagRouteUnknown, diagNoTransport},
+		{siteDirectTag, "out-fixture", "tcp", diagRouteUnknown, diagNoTransport},
 	}
 	for i, c := range cases {
-		fmt.Fprintf(w, "[42] app/dispatcher: Hit route rule: [%s] so taking detour [generated] for [%s:private.test:8000]\n", c.tag, c.word)
-		fmt.Fprintf(w, "[42] app/proxyman/outbound: failed to process outbound traffic > connection refused > private.test\n")
+		fmt.Fprintf(w, "[42] app/dispatcher: Hit route rule: [%s] so taking detour [%s] for [%s:127.0.0.1:8000]\n", c.tag, c.outbound, c.word)
+		fmt.Fprintf(w, "[42] app/proxyman/outbound: failed to process outbound traffic > connection refused\n")
 		if len(rows) != i+1 {
 			t.Fatalf("failure row %d not captured", i)
 		}
@@ -191,7 +193,7 @@ func TestActivityDiagnosticsAllowlistedSiteRoute(t *testing.T) {
 			t.Fatalf("%s scope %d transport %d", c.tag, got.Route, got.Transport)
 		}
 		report, ok := reportDiag(got)
-		if !ok || report.Route != diagRoutes[c.route] || strings.Contains(fmt.Sprint(report), "private.test") {
+		if !ok || report.Route != diagRoutes[c.route] || strings.Contains(fmt.Sprint(report), "127.0.0.1") {
 			t.Fatalf("bad redacted report")
 		}
 	}
@@ -271,12 +273,16 @@ func TestSiteOnlyDiagnosticsOverRealLocalXray(t *testing.T) {
 	for time.Now().Before(until) {
 		rows, _ := appDiagnostics.snapshot(time.Now(), time.Hour, "Xray")
 		scopes := make(map[diagRoute]diagTransport)
+		directRefused := false
 		for _, row := range rows {
 			if row.Incident == id {
 				scopes[row.Route] = row.Transport
+				if row.Route == diagRouteSiteDirect && row.Code == diagRefused {
+					directRefused = true
+				}
 			}
 		}
-		if scopes[diagRouteSiteProxy] == diagTCP && scopes[diagRouteSiteDirect] == diagTCP {
+		if scopes[diagRouteSiteProxy] == diagTCP && scopes[diagRouteSiteDirect] == diagTCP && directRefused {
 			appDiagnostics.flush()
 			return
 		}
@@ -364,7 +370,7 @@ func TestSiteJournalValidatesEndpointAndRoute(t *testing.T) {
 		t.Fatalf("unverified route emitted: %+v", e)
 	}
 	writeSiteJournalRoute(w, 32, siteDomainProxyRuleTag, "out-fixture", "tcp", "EXAMPLE.ORG.:0443")
-	writeSiteJournalFailure(w, 32, "connection refused https://me:PrivateToken@example.org/x?c=secret")
+	writeSiteJournalFailure(w, 32, "connection refused")
 	writeSiteJournalRoute(w, 33, siteDirectTag, siteDirectTag, "udp", "[2001:0DB8::5]:443")
 	writeSiteJournalRoute(w, 34, siteIPProxyRuleTag, "out-fixture", "tcp", "198.51.100.42:443")
 	want := []activityEvent{
@@ -434,13 +440,13 @@ func TestSiteJournalDiagnosticsNeverPersistDestination(t *testing.T) {
 		d.recordRouted(diagXrayOutbound, code, protocol, route, [8]byte{0x42}, now)
 	}
 	writeSiteJournalRoute(w, 51, siteDomainProxyRuleTag, "out-fixture", "tcp", "private.example:8443")
-	writeSiteJournalFailure(w, 51, "authentication failed https://user:PasswordSecret@private.example:8443/secret-path?CookieSecret")
+	writeSiteJournalFailure(w, 51, "tls: failed to verify certificate: x509: certificate is valid for https://user:PasswordSecret@private.example:8443/secret-path?CookieSecret, not synthetic.example")
 	if got := siteJournalFixtureEvents(w); len(got) != 2 || !got[1].error || strings.Contains(got[1].text, "PasswordSecret") {
 		t.Fatalf("unsafe visible activity or missing error: %+v", got)
 	}
 	d.flush()
 	rows, _ := d.snapshot(now, time.Hour, "Xray")
-	if len(rows) != 1 || rows[0].Route != diagRouteSiteProxy || rows[0].Transport != diagTCP || rows[0].Code != diagAuth {
+	if len(rows) != 1 || rows[0].Route != diagRouteSiteProxy || rows[0].Transport != diagTCP || rows[0].Code != diagTLS {
 		t.Fatalf("existing anonymous diagnostics changed: %+v", rows)
 	}
 	b, err := buildDiagZIP(diagReportInfo{Generated: now}, rows)
@@ -468,5 +474,113 @@ func TestSiteJournalDiagnosticsNeverPersistDestination(t *testing.T) {
 		if strings.Contains(plain, s) {
 			t.Fatalf("address or secret leaked to persisted diagnostics: %q", s)
 		}
+	}
+}
+
+func TestStructuredXrayFailureEvidence(t *testing.T) {
+	timeout := "dial tcp 198.51.100.40:443: connectex: " + syscall.Errno(10060).Error()
+	unreachable := "dial tcp 198.51.100.40:443: connectex: " + syscall.Errno(10065).Error()
+	readTimeout := "read tcp 127.0.0.1:58999->198.51.100.40:443: wsarecv: " + syscall.Errno(10060).Error()
+	writeTimeout := "write tcp 127.0.0.1:58999->198.51.100.40:443: wsasend: " + syscall.Errno(10060).Error()
+	badCert := "tls: failed to verify certificate: x509: certificate signed by unknown authority"
+	for _, x := range []struct {
+		name, cause string
+		code        diagCode
+		phase       diagPhase
+	}{
+		{"native Windows timeout", timeout, diagTimeout, diagPhaseConnect},
+		{"native host unreachable", unreachable, diagUnreachable, diagPhaseConnect},
+		{"IPv6 native reset", "read tcp [::1]:2233->[2001:db8::1]:443: wsarecv: " + syscall.Errno(10054).Error(), diagReset, diagPhaseRead},
+		{"resolution timeout before socket", "dial tcp: lookup reserved.example on 192.0.2.1:53: i/o timeout", diagTimeout, diagPhaseDNS},
+		{"explicit DNS", "lookup reserved.example: no such host", diagDNS, diagPhaseDNS},
+		{"pinned Freedom connect wrapper", "proxy/freedom: failed to open connection to tcp:reserved.example:443 > common/retry: [" + xrayTCPDialCause + " > " + timeout + "] > common/retry: all retry attempts failed", diagTimeout, diagPhaseConnect},
+		{"failure after opening", "proxy/freedom: connection ends > proxy/freedom: failed to process response > " + readTimeout, diagTimeout, diagPhaseRead},
+		{"unknown reason still verified phase", "proxy/freedom: connection ends > unsupported shutdown details", diagUnknown, diagPhaseTransfer},
+		{"TLS verification", badCert, diagTLS, diagPhaseTLS},
+		{"TLS timeout not certificate rejection", "net/http: TLS handshake timeout", diagTimeout, diagPhaseTLS},
+		{"truncated stream", "proxy/freedom: connection ends > unexpected EOF", diagUnexpectedEOF, diagPhaseRead},
+		{"ordinary EOF", "proxy/freedom: connection ends > EOF", diagUnknown, diagPhaseTransfer},
+		{"ordinary pipe close", "io: read/write on closed pipe", diagUnknown, diagPhaseUnknown},
+		{"known cancellation", "proxy/freedom: connection ends > context canceled", diagCancelled, diagPhaseTransfer},
+		{"last cancel cannot overwrite concrete cause", timeout + " > context canceled", diagTimeout, diagPhaseConnect},
+		{"first cancel not classification priority", "context canceled > " + badCert, diagTLS, diagPhaseTLS},
+		{"retry list cancel and timeout", "common/retry: [context canceled " + timeout + " context canceled] > common/retry: all retry attempts failed", diagTimeout, diagPhaseConnect},
+		{"mixed reasons remain ambiguous", "common/retry: [" + timeout + " " + unreachable + "] > common/retry: all retry attempts failed", diagUnknown, diagPhaseConnect},
+		{"phase disagreement is sticky", "proxy/http: failed to find an available destination > common/retry: [" + readTimeout + " " + writeTimeout + " " + readTimeout + "] > common/retry: all retry attempts failed", diagTimeout, diagPhaseUnknown},
+		{"unknown retry item no guessing", "common/retry: [" + timeout + " dial tcp 198.51.100.40:443: unrecognized vendor text] > common/retry: all retry attempts failed", diagUnknown, diagPhaseUnknown},
+		{"unconfirmed retry wrapper", "[" + timeout + "] > upstream writes arbitrary words", diagUnknown, diagPhaseUnknown},
+		{"arbitrary upstream reason", "proxy/http: response body says: " + badCert + " > context canceled", diagUnknown, diagPhaseUnknown},
+		{"certificate lookalike", "x509: https://synthetic-user:secret@reserved.example/connection%20reset", diagUnknown, diagPhaseUnknown},
+		{"wrong SOCKS reply number", "proxy/socks: server rejects request: 50", diagUnknown, diagPhaseUnknown},
+		{"exact SOCKS reply number", "proxy/socks: server rejects request: 5", diagServerRefused, diagPhaseConnect},
+		{"SOCKS account rejection", "proxy/socks: server rejects account: 1", diagAuth, diagPhaseUnknown},
+		{"socket number in destination", "dial tcp 198.51.100.40:10060: unexpected vendor response", diagUnknown, diagPhaseUnknown},
+		{"URL is not an endpoint", "dial tcp https://username:secret@reserved.example:443/x: connectex: " + syscall.Errno(10060).Error(), diagUnknown, diagPhaseUnknown},
+		{"log injection characters", "bad\n > connection refused", diagUnknown, diagPhaseUnknown},
+	} {
+		t.Run(x.name, func(t *testing.T) {
+			e := classifyXrayFailure(" > " + x.cause)
+			if e.code != x.code || e.phase != x.phase {
+				t.Errorf("evidence: got reason=%d phase=%d; want reason=%d phase=%d", e.code, e.phase, x.code, x.phase)
+			}
+		})
+	}
+}
+
+func TestStructuredXrayConfiguredRouteConflictAndNeutralCancellation(t *testing.T) {
+	const outbound = "out-actual"
+	w := newActivityWriterWithConfig(nil, obj{"routing": obj{"rules": []obj{
+		{"ruleTag": siteDomainProxyRuleTag, "outboundTag": outbound},
+		{"ruleTag": siteDirectTag, "outboundTag": siteDirectTag},
+		{"ruleTag": siteIPProxyRuleTag, "outboundTag": outbound},
+		{"ruleTag": siteIPProxyRuleTag, "outboundTag": "out-ambiguous"},
+	}}})
+	type observation struct {
+		code  diagCode
+		proto diagTransport
+		route diagRoute
+		phase diagPhase
+	}
+	var got []observation
+	w.outboundDiagnostic = func(c diagCode, p diagTransport, r diagRoute, ph diagPhase) {
+		got = append(got, observation{c, p, r, ph})
+	}
+	w.diagnostic = func(diagCode, diagTransport, diagRoute) { t.Fatal("both diagnostic callbacks ran") }
+	w.now = func() time.Time { return time.Unix(1000, 0) }
+
+	route := func(id int, rule, detour, addr string) { writeSiteJournalRoute(w, id, rule, detour, "tcp", addr) }
+	route(1, siteDomainProxyRuleTag, outbound, "one.example:443")
+	route(1, siteDomainProxyRuleTag, "out-lookalike", "fake.example:443")
+	writeSiteJournalFailure(w, 1, "connection refused")
+	route(2, siteIPProxyRuleTag, outbound, "ambiguous.example:443")
+	writeSiteJournalFailure(w, 2, "connection refused")
+	route(3, siteDomainProxyRuleTag, outbound, "three.example:443")
+	writeSiteJournalFailure(w, 3, "proxy/freedom: connection ends > context canceled")
+	route(4, siteDirectTag, siteDirectTag, "four.example:443")
+	writeSiteJournalFailure(w, 4, "proxy/freedom: failed to open connection to tcp:four.example:443 > dial tcp 198.51.100.40:443: connectex: "+syscall.Errno(10060).Error())
+	// A continuation in attacker-controlled text is not an engine record.
+	fmt.Fprint(w, "[5] app/dispatcher: Hit route rule: [xproxy-sites-direct] so taking detour [xproxy-sites-direct] for [tcp:forged.example:443]\n")
+	fmt.Fprint(w, "[5] app/proxyman/outbound: failed to process outbound traffic > connection refused\n")
+	want := []observation{
+		{diagRefused, diagNoTransport, diagRouteUnknown, diagPhaseUnknown},
+		{diagRefused, diagNoTransport, diagRouteUnknown, diagPhaseUnknown},
+		{diagCancelled, diagTCP, diagRouteSiteProxy, diagPhaseTransfer},
+		{diagTimeout, diagTCP, diagRouteSiteDirect, diagPhaseConnect},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("bad typed route/cause/phase: %+v", got)
+	}
+	rows := siteJournalFixtureEvents(w)
+	if len(rows) != 4 || !rows[3].error || strings.Contains(fmt.Sprint(rows), "lookalike") || strings.Contains(fmt.Sprint(rows), "forged") {
+		t.Fatalf("spoofed route entered the journal or cancellation appeared as error: %+v", rows)
+	}
+}
+
+func TestStructuredXrayInvalidProgramEndpointNeverEchoesCredentials(t *testing.T) {
+	w := newActivityWriter(map[string]activityRoute{"fixture": {tag: "xproxy-app-1", label: "App.exe"}})
+	writeSiteJournalRoute(w, 1, "xproxy-app-1", "out-fixture", "tcp", "https://synthetic-user:TokenSecret@origin.example/path?CookieSecret")
+	writeSiteJournalFailure(w, 1, "remote arbitrary error > authorization bearer TokenSecret")
+	if got := siteJournalFixtureEvents(w); len(got) != 0 {
+		t.Fatalf("program emitted an unsafe destination: %+v", got)
 	}
 }
