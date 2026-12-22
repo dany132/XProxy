@@ -176,9 +176,6 @@ app_full_uninstall_filter_scm_windows.go
 app_full_uninstall_filter_windows.go
 app_full_uninstall_filter_windows_test.go
 app_setup_wizard_windows.go
-app_setup_wizard_design_windows.go
-app_setup_wizard_buttons_windows.go
-app_setup_wizard_design_windows_test.go
 app_setup_wizard_windows_test.go
 app_legacy_cleanup_windows.go
 app_legacy_cleanup_windows_test.go
