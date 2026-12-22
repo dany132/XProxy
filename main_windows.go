@@ -1282,6 +1282,9 @@ func main() {
 	call("SetTimer", win, 1, 1000, 0)
 
 	log("Готово к настройке.")
+	if startupPortableOriginConflict {
+		journalLine("Автозапуск: путь исходного EXE не подтверждён. Запустите XProxy из своей папки для обновления. Старую установку не запускаем.", true)
+	}
 	if browserRestoreError != nil {
 		journalLine("Ошибка восстановления прокси Windows: "+browserRestoreError.Error(), true)
 	}
