@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -79,13 +80,21 @@ type appUpdateTestTransport func(*http.Request) (*http.Response, error)
 func (f appUpdateTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestXProxyReleaseFromSyntheticGitHubAndHashCheck(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(exe)
-	if err != nil {
-		t.Fatal(err)
+	// Exercise actual Windows PE bytes on Windows; a Linux test executable
+	// is ELF, so the portable test uses the same synthetic PE fixture as
+	// the other release verification tests instead of accepting ELF.
+	var data []byte
+	if runtime.GOOS == "windows" {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err = os.ReadFile(exe)
+		if err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		data = appUpdateSetupFixturePE(t, 84)
 	}
 	tr, _, m, raw, sig := appUpdateTestSigned(t, data)
 	files := map[string][]byte{
