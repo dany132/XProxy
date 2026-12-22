@@ -681,11 +681,21 @@ func handle(id int) {
 			message(err.Error(), 0x10)
 			return
 		}
+		repairFilter, err := filterConnectRepairPlan(components)
+		if err != nil {
+			journalLine("ProxiFyre не готов: "+err.Error(), true)
+			message(err.Error(), 0x10)
+			return
+		}
 		disabled := components.disabledNames()
 		if len(disabled) != 0 && !confirm("Отключены компоненты: "+strings.Join(disabled, ", ")+". Включить их для подключения XProxy?") {
 			return
 		}
-		if !components.filterPresent || !components.driverPresent {
+		if repairFilter {
+			if !confirm("Файлы штатного ProxiFyre отсутствуют или повреждены. Восстановить проверенную версию " + embeddedFilterVersion + " и затем подключиться? Прежняя папка, если она есть, будет сохранена.") {
+				return
+			}
+		} else if !components.filterPresent || !components.driverPresent {
 			prompt := "XProxy настроит сетевой фильтр. Если необходимых пакетов, драйвера или системных библиотек нет, XProxy загрузит их с сайтов издателей. Продолжить?"
 			if len(embeddedPrerequisite(true)) != 0 {
 				prompt = "XProxy настроит встроенный сетевой фильтр и при необходимости установит драйвер и системные библиотеки из EXE. Продолжить?"
@@ -696,6 +706,11 @@ func handle(id int) {
 		}
 		s := cloneState()
 		task(func() taskResult {
+			if repairFilter {
+				if err := repairManagedFilterBootstrap(context.Background(), components.filter); err != nil {
+					return taskResult{err: fmt.Errorf("Не удалось восстановить штатный ProxiFyre: %w", err)}
+				}
+			}
 			if len(disabled) != 0 {
 				if err := repairDisabledComponents(); err != nil {
 					return taskResult{err: err}
@@ -761,6 +776,14 @@ func startConnectionsCoreMode(s State, installed, existingOnly bool, filter *app
 		}
 	}
 	fs, e := getService()
+	if e == nil {
+		_, e = serviceConfig(fs)
+	}
+	if e == nil && !existingOnly {
+		if root, err := managedFilterRoot(); err == nil && ownsBootstrapFilter(root, fs) {
+			_, e = managedFilterPackageProblem(root)
+		}
+	}
 	if e != nil || fs.State != "Stopped" || fs.StartMode != "Manual" {
 		failure(diagFilterStart)
 		if e != nil {

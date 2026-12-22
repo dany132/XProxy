@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -151,7 +152,10 @@ func ps(script string) ([]byte, error) {
 	return hidden(ctx, systemExe(`WindowsPowerShell\v1.0\powershell.exe`), "-NoProfile", "-NonInteractive", "-Command", script).Output()
 }
 
-type service struct{ State, StartMode, PathName string }
+type service struct {
+	State, StartMode, PathName, DisplayName string
+	Win32ExitCode, ServiceExitCode          uint32
+}
 
 func getService() (service, error) {
 	s, exists, err := inspectService(svcName)
@@ -163,7 +167,7 @@ func getService() (service, error) {
 	}
 	return s, nil
 }
-func serviceConfig(s service) (string, error) {
+func serviceExecutablePath(s service) (string, error) {
 	p := strings.TrimSpace(s.PathName)
 	if strings.HasPrefix(p, `"`) {
 		end := strings.Index(p[1:], `"`)
@@ -181,16 +185,56 @@ func serviceConfig(s service) (string, error) {
 	if !strings.EqualFold(filepath.Base(p), "ProxiFyre.exe") {
 		return "", fmt.Errorf("Неожиданный исполняемый файл службы")
 	}
-	if _, e := os.Stat(p); e != nil {
-		return "", fmt.Errorf("Файл службы не найден")
-	}
-	p = filepath.Join(filepath.Dir(p), "app-config.json")
-	root := strings.ToLower(filepath.Clean(os.Getenv("ProgramFiles"))) + `\`
-	if !strings.HasPrefix(strings.ToLower(filepath.Clean(p)), root) {
+	root := filepath.Clean(os.Getenv("ProgramFiles"))
+	clean := filepath.Clean(p)
+	if !filepath.IsAbs(root) || !filepath.IsAbs(p) ||
+		!strings.HasPrefix(strings.ToLower(clean), strings.ToLower(root)+`\`) {
 		return "", fmt.Errorf("Поддерживается установка ProxiFyre x64 в Program Files")
+	}
+	return clean, nil
+}
+
+var errFilterServiceImageMissing = errors.New("Файл службы ProxiFyre не найден")
+
+func serviceConfig(s service) (string, error) {
+	exe, err := serviceExecutablePath(s)
+	if err != nil {
+		return "", err
+	}
+	if _, err := os.Lstat(exe); os.IsNotExist(err) {
+		return "", errFilterServiceImageMissing
+	} else if err != nil {
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			err = pathErr.Err
+		}
+		return "", fmt.Errorf("Файл службы ProxiFyre недоступен: %w", err)
+	} else if !nonReparse(exe, false) {
+		return "", fmt.Errorf("Файл службы ProxiFyre имеет недопустимый тип")
+	}
+	return filepath.Join(filepath.Dir(exe), filterConfigFile), nil
+}
+
+func filterConfigPathForRecovery(s service) (string, error) {
+	path, err := serviceConfig(s)
+	if !errors.Is(err, errFilterServiceImageMissing) || s.State != "Stopped" {
+		return path, err
+	}
+	root, rootErr := managedFilterRoot()
+	dir := filepath.Join(root, managedFilterDirName)
+	// The package can be repaired separately. The session owns its old
+	// configuration only at the exact managed SCM path and in a real
+	// directory. Never create a missing directory to clear a recovery log.
+	if rootErr != nil || !ownsBootstrapFilter(root, s) || !nonReparse(dir, true) {
+		return "", err
+	}
+	p := filepath.Join(dir, filterConfigFile)
+	if _, e := os.Lstat(p); e == nil && !nonReparse(p, false) || e != nil && !os.IsNotExist(e) {
+		return "", fmt.Errorf("Не удалось подтвердить исходную конфигурацию ProxiFyre")
 	}
 	return p, nil
 }
+
 func waitService(want string, limit time.Duration) error {
 	deadline := time.Now().Add(limit)
 	for time.Now().Before(deadline) {
@@ -202,21 +246,75 @@ func waitService(want string, limit time.Duration) error {
 			return nil
 		}
 		if want == "Running" && s.State == "Stopped" {
-			return fmt.Errorf("ProxiFyre остановилась при запуске; проверьте её журнал")
+			return filterStoppedError(s)
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
-	return fmt.Errorf("Служба не перешла в состояние %s", want)
+	return fmt.Errorf("Служба ProxiFyre не перешла в состояние %s", want)
 }
+
+func filterStoppedError(s service) error {
+	if s.Win32ExitCode != 0 {
+		err := filterSCMError("запуск", syscall.Errno(s.Win32ExitCode))
+		if s.ServiceExitCode != 0 {
+			return fmt.Errorf("%w; код самой службы %d", err, s.ServiceExitCode)
+		}
+		return err
+	}
+	if s.ServiceExitCode != 0 {
+		return fmt.Errorf("ProxiFyre остановилась при запуске (код службы %d)", s.ServiceExitCode)
+	}
+	return fmt.Errorf("ProxiFyre остановилась при запуске; проверьте её журнал")
+}
+
+func filterSCMError(action string, err error) error {
+	var code syscall.Errno
+	if errors.As(err, &code) && code != 0 {
+		return fmt.Errorf("ProxiFyre: %s не выполнен, код Windows %d: %w", action, uint32(code), code)
+	}
+	return fmt.Errorf("ProxiFyre: %s не выполнен: %w", action, err)
+}
+
+func controlFilterService(action string) error {
+	var access uint32
+	switch action {
+	case "start":
+		access = 0x0010 // SERVICE_START
+	case "stop":
+		access = 0x0020 // SERVICE_STOP
+	default:
+		return fmt.Errorf("неподдерживаемая операция службы ProxiFyre")
+	}
+	manager, _, err := scm.NewProc("OpenSCManagerW").Call(0, 0, 1)
+	if manager == 0 {
+		return err
+	}
+	closeService := scm.NewProc("CloseServiceHandle")
+	defer closeService.Call(manager)
+	h, _, err := scm.NewProc("OpenServiceW").Call(manager, uintptr(unsafe.Pointer(utf(svcName))), uintptr(access))
+	if h == 0 {
+		return err
+	}
+	defer closeService.Call(h)
+	var ok uintptr
+	if action == "start" {
+		ok, _, err = scm.NewProc("StartServiceW").Call(h, 0, 0)
+	} else {
+		var status [7]uint32
+		ok, _, err = scm.NewProc("ControlService").Call(h, 1, uintptr(unsafe.Pointer(&status[0]))) // SERVICE_CONTROL_STOP
+	}
+	if ok == 0 {
+		return err
+	}
+	return nil
+}
+
 func serviceCommand(action, want string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	e := hidden(ctx, systemExe("sc.exe"), action, svcName).Run()
-	if e != nil {
-		if s, e2 := getService(); e2 == nil && s.State == want {
+	if err := controlFilterService(action); err != nil {
+		if s, queryErr := getService(); queryErr == nil && s.State == want {
 			return nil
 		}
-		return fmt.Errorf("Не удалось выполнить %s службы ProxiFyre", action)
+		return filterSCMError(action, err)
 	}
 	return waitService(want, 20*time.Second)
 }
@@ -320,7 +418,7 @@ func restoreFilterSession() error {
 	if e != nil {
 		return e
 	}
-	p, e := serviceConfig(s)
+	p, e := filterConfigPathForRecovery(s)
 	if e != nil || !strings.EqualFold(p, j.ConfigPath) {
 		return fmt.Errorf("Путь ProxiFyre изменился; восстановление вручную")
 	}
@@ -1014,7 +1112,7 @@ func installFilter() error {
 		return e
 	}
 	dir := filepath.Join(protectedDir(), "filter-v2.10.1")
-	if e = stageFilterForServiceRegistration(dir); e != nil {
+	if e = stageManagedFilterBootstrap(ctx, nil); e != nil {
 		return e
 	}
 	_, e = ps(`$ErrorActionPreference='Stop'; $p=Join-Path $env:ProgramFiles 'XProxy\filter-v2.10.1\ProxiFyre.exe'; foreach($protocol in 'TCP','UDP'){ $name="XProxy-EmbeddedFilter-$protocol"; if (!(Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue)) { New-NetFirewallRule -Name $name -DisplayName "XProxy Network Filter ($protocol)" -Program $p -Protocol $protocol -Action Allow -Direction Inbound -EdgeTraversalPolicy Block | Out-Null } }`)

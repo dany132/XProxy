@@ -243,3 +243,91 @@ func TestManagedFilterUpdateWithOfficialZIP(t *testing.T) {
 	}
 	verifyFilterBaseline(t, tx)
 }
+
+func TestManagedFilterUpdateMissingExecutableRollsBackFromUpdateAction(t *testing.T) {
+	tx, stopped := filterTransactionFixture(t, nil)
+	*stopped = false
+	starts := 0
+	if err := applyComponentTransaction([]componentUpdateStep{{
+		name: "ProxiFyre", activate: tx.activate, rollback: tx.rollback, commit: tx.commit,
+	}}, true, componentTransactionHooks{
+		stop: func() error { *stopped = true; return nil },
+		start: func() error {
+			starts++
+			if starts == 1 {
+				if !tx.matchesFiles(tx.live(), tx.plan.Next, true) {
+					t.Fatal("candidate is not installed")
+				}
+				if err := tx.write(filepath.Join(tx.live(), "new-log.txt"), []byte("failed-start log")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(filepath.Join(tx.live(), "ProxiFyre.exe")); err != nil {
+					t.Fatal(err)
+				}
+				return os.ErrNotExist
+			}
+			verifyFilterBaseline(t, tx)
+			*stopped = false
+			return nil
+		},
+	}); !errors.Is(err, os.ErrNotExist) || starts != 2 || *stopped {
+		t.Fatalf("want failure reported with previous connection restored, got %v; starts=%d; stopped=%t", err, starts, *stopped)
+	}
+	if filterReadText(t, filepath.Join(tx.rejected(), "new-log.txt")) != "failed-start log" {
+		t.Fatal("failed candidate log was not preserved")
+	}
+}
+
+func TestManagedFilterUpdateMissingExecutableStillRequiresOwnership(t *testing.T) {
+	for _, changed := range []string{"NLog.dll", filterComponentMarker, "ProxiFyre.exe"} {
+		t.Run(changed, func(t *testing.T) {
+			tx, _ := filterTransactionFixture(t, nil)
+			if err := tx.activate(); err != nil {
+				t.Fatal(err)
+			}
+			exe := filepath.Join(tx.live(), "ProxiFyre.exe")
+			if err := os.Remove(exe); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(tx.live(), changed)
+			if changed == "ProxiFyre.exe" {
+				if err := os.Mkdir(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := tx.write(path, []byte("not part of target package")); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.rollback(); err == nil || tx.absent(tx.journal()) || !tx.absent(tx.rejected()) || !tx.matchesFiles(tx.prior(), tx.plan.Previous, false) {
+				t.Fatalf("unexpected rollback of unverified candidate: %v", err)
+			}
+		})
+	}
+}
+
+func TestManagedFilterUpdateRollbackRenameFailureKeepsRegisteredPath(t *testing.T) {
+	tx, _ := filterTransactionFixture(t, nil)
+	if err := tx.activate(); err != nil {
+		t.Fatal(err)
+	}
+	blocked := true
+	locked := errors.New("temporary sharing violation on backup")
+	realMove := tx.move
+	tx.move = func(from, to string) error {
+		if blocked && from == tx.prior() && to == tx.live() {
+			return locked
+		}
+		return realMove(from, to)
+	}
+	if err := tx.rollback(); !errors.Is(err, locked) {
+		t.Fatalf("rollback failure not reported: %v", err)
+	}
+	if !tx.matchesFiles(tx.live(), tx.plan.Next, true) || !tx.matchesFiles(tx.prior(), tx.plan.Previous, false) ||
+		tx.absent(tx.journal()) || !tx.absent(tx.rejected()) {
+		t.Fatal("registered service path, verified backup or retryable journal lost")
+	}
+	blocked = false
+	if err := tx.rollback(); err != nil {
+		t.Fatal(err)
+	}
+	verifyFilterBaseline(t, tx)
+}

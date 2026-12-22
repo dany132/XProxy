@@ -165,6 +165,13 @@ func (u *filterComponentUpdate) marker(dir string) (filterComponentIdentity, err
 }
 
 func (u *filterComponentUpdate) matchesFiles(dir string, x filterComponentIdentity, markerRequired bool) bool {
+	return u.matchesPackageFiles(dir, x, markerRequired, false)
+}
+
+// The rollback journal can prove ownership of a protected candidate even if
+// its executable has disappeared. Activation and commit must never use this
+// exception: they may only accept a complete package.
+func (u *filterComponentUpdate) matchesPackageFiles(dir string, x filterComponentIdentity, markerRequired, allowMissingExe bool) bool {
 	if !u.node(dir, true) || !x.valid() {
 		return false
 	}
@@ -177,7 +184,11 @@ func (u *filterComponentUpdate) matchesFiles(dir string, x filterComponentIdenti
 		return false
 	}
 	for _, name := range filterManagedFiles {
-		raw, err := u.read(filepath.Join(dir, name), maxFilterMemberBytes)
+		path := filepath.Join(dir, name)
+		raw, err := u.read(path, maxFilterMemberBytes)
+		if allowMissingExe && name == "ProxiFyre.exe" && os.IsNotExist(err) && u.absent(path) {
+			continue
+		}
 		if err != nil || filterFingerprintBytes(raw) != x.Files[name] {
 			return false
 		}
@@ -300,8 +311,13 @@ func (u *filterComponentUpdate) rollback() error {
 		if !u.matchesFiles(u.prior(), p.Previous, false) {
 			return fmt.Errorf("резервная копия ProxiFyre не подтверждена; файлы оставлены без изменений")
 		}
+		candidateComplete := false
 		if !u.absent(u.live()) {
-			if !u.matchesFiles(u.live(), p.Next, true) || !u.absent(u.rejected()) {
+			candidateComplete = u.matchesFiles(u.live(), p.Next, true)
+			candidateExe := filepath.Join(u.live(), "ProxiFyre.exe")
+			ownedButMissingExe := !candidateComplete && u.absent(candidateExe) &&
+				u.matchesPackageFiles(u.live(), p.Next, true, true)
+			if (!candidateComplete && !ownedButMissingExe) || !u.absent(u.rejected()) {
 				return fmt.Errorf("текущий каталог ProxiFyre не совпал с обновлением; файлы оставлены без изменений")
 			}
 			if err := u.move(u.live(), u.rejected()); err != nil {
@@ -309,7 +325,18 @@ func (u *filterComponentUpdate) rollback() error {
 			}
 		}
 		if err := u.move(u.prior(), u.live()); err != nil {
-			return fmt.Errorf("не удалось вернуть прежний ProxiFyre; резервная копия сохранена: %w", err)
+			failure := fmt.Errorf("не удалось вернуть прежний ProxiFyre; резервная копия сохранена: %w", err)
+			// A temporary sharing violation must not leave the registered
+			// path empty unnecessarily. Restore only the complete known
+			// candidate we just moved; leave the journal open for a retry.
+			if candidateComplete && u.absent(u.live()) && u.matchesFiles(u.rejected(), p.Next, true) {
+				if e := u.ready(true); e == nil {
+					if e := u.move(u.rejected(), u.live()); e != nil {
+						return errors.Join(failure, fmt.Errorf("не удалось восстановить путь службы ProxiFyre: %w", e))
+					}
+				}
+			}
+			return failure
 		}
 	}
 	if !u.matchesFiles(u.live(), p.Previous, false) {
