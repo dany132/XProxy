@@ -138,11 +138,17 @@ func forwardAppUpdateStartupWith(base, source string, restorePortable func() boo
 }
 
 func appUpdateOpenProtectedLegacyTarget(path string, deleting bool) (syscall.Handle, syscall.ByHandleFileInformation, func(), error) {
-	h, info, closeAll, err := appFullUninstallCoreOpenAccess(path, false, deleting, true, true)
+	releaseDir, err := profileOpenDirectoryChain(filepath.Dir(path))
 	if err != nil {
+		return 0, syscall.ByHandleFileInformation{}, nil, err
+	}
+	h, info, closeFile, err := appFullUninstallCoreOpenAccess(path, false, deleting, true, true)
+	if err != nil {
+		releaseDir()
 		return 0, info, nil, err
 	}
-	if !appFullUninstallCorePrivateHandle(h) {
+	closeAll := func() { closeFile(); releaseDir() }
+	if !appFullUninstallCorePrivateHandle(h) || appUpdateProtectedDir(filepath.Dir(path), false) != nil {
 		closeAll()
 		return 0, info, nil, errors.New("Исполняемый файл XProxy для автозапуска не защищён")
 	}
