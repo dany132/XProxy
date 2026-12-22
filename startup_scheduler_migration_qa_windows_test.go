@@ -107,12 +107,12 @@ $root | Add-Member ScriptMethod RegisterTask {
         throw 'Creation must be disabled and create-only, with exact SYSTEM/admin ACL.'
     }
     $doc = [xml] $definition
-    if ($doc.Task.Settings.Enabled -cne 'false' -or $doc.Task.Actions.Exec.Command -cne $installedExe -or
+    if ($doc.Task.Settings.Enabled -cne 'false' -or $doc.Task.Actions.Exec.Command -cne (ExpectedFixtureTarget) -or
         $doc.Task.Principals.Principal.UserId -cne $expectedSid -or $doc.Task.Triggers.LogonTrigger.UserId -cne $expectedSid) {
-        throw 'Wrong disabled configuration or direct installation target.'
+        throw 'Wrong disabled configuration or protected startup target.'
     }
     $script:fixtureCreates++
-    $script:fixtureCurrent = NewMigratingFixtureTask $installedExe
+    $script:fixtureCurrent = NewMigratingFixtureTask (ExpectedFixtureTarget)
     $script:fixtureCurrent.SDDL = $sddl
     if ($script:fixtureMode -ceq 'new-dacl-modified') { $script:fixtureCurrent.SDDL += '(A;;FW;;;AU)' }
 }
@@ -173,6 +173,12 @@ func TestStartupMigrationSchedulerMutationIsBounded(t *testing.T) {
 		{"fresh-create-only", "$script:fixtureCurrent = $null", "portable:true:0:1"},
 		{"disabled-legacy-update-only", "", "portable:true:1:0"},
 		{"existing-portable-enable-only", "$script:fixtureCurrent = NewMigratingFixtureTask $portableExe", "portable:true:0:0"},
+		{"new-portable-dacl-modified-stays-disabled", "$script:fixtureCurrent = $null; $script:fixtureMode = 'new-dacl-modified'", "refused:task-security:false:0:1"},
+		{"existing-portable-untrusted", "$script:fixtureCurrent = NewMigratingFixtureTask $portableExe; $script:fixtureCurrent.SDDL += '(A;;FW;;;AU)'", "refused:task-security:false:0:0"},
+		{"disabled-installed-to-portable", "$script:fixtureCurrent = NewMigratingFixtureTask $installedExe", "portable:true:1:0"},
+		{"enabled-installed-to-portable-refused", "$script:fixtureCurrent = NewMigratingFixtureTask $installedExe; $script:fixtureCurrent.Enabled = $true", "refused:legacy-enabled:true:0:0"},
+		{"running-installed-to-portable-refused", "$script:fixtureCurrent = NewMigratingFixtureTask $installedExe; $script:fixtureCurrent.Instances = 1", "refused:legacy-enabled:false:0:0"},
+		{"untrusted-installed-to-portable-refused", "$script:fixtureCurrent = NewMigratingFixtureTask $installedExe; $script:fixtureCurrent.SDDL += '(A;;FW;;;AU)'", "refused:task-security:false:0:0"},
 		{"new-installed-create-disabled-first", "$requestedStartupAction = 'installed'; $script:fixtureCurrent = $null", "installed:true:0:1"},
 		{"new-installed-dacl-modified-stays-disabled", "$requestedStartupAction = 'installed'; $script:fixtureCurrent = $null; $script:fixtureMode = 'new-dacl-modified'", "refused:task-security:false:0:1"},
 		{"disabled-legacy-to-installed", "$requestedStartupAction = 'installed'", "installed:true:1:0"},

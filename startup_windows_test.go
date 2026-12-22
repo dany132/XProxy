@@ -438,3 +438,38 @@ func TestInstalledStartupMenuDistinguishesPreviousEnabledTask(t *testing.T) {
 		}
 	}
 }
+
+func TestPortableStartupDistinguishesAndDoesNotRefreshInstalledTask(t *testing.T) {
+	for _, tc := range []struct {
+		actual, requested string
+		previous, copy    bool
+	}{
+		{"installed", "portable", true, false},
+		{"legacy", "portable", true, false},
+		{"portable", "installed", true, false},
+		{"portable", "portable", false, true},
+		{"legacy", "legacy", false, true},
+		{"installed", "installed", false, false},
+	} {
+		t.Run(tc.actual+"-to-"+tc.requested, func(t *testing.T) {
+			state, err := startupDisplayStateForTask("on "+tc.actual, tc.requested)
+			if err != nil || !state.enabled || state.previousTarget != tc.previous {
+				t.Fatalf("startup display state=%#v err=%v", state, err)
+			}
+			copies := 0
+			err = refreshStartupExecutableFor(tc.actual, tc.requested, func(kind string) error {
+				if kind != tc.requested {
+					t.Fatalf("unexpected copy target %q", kind)
+				}
+				copies++
+				return nil
+			})
+			if errors.Is(err, errStartupPreviousTarget) != tc.previous || (copies == 1) != tc.copy || copies > 1 {
+				t.Fatalf("refresh count=%d, err=%v", copies, err)
+			}
+		})
+	}
+	if _, err := startupDisplayStateForTask("on portable", ""); err == nil {
+		t.Fatal("an unknown launch target must not be reported as current autostart")
+	}
+}

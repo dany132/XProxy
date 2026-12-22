@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -218,5 +219,91 @@ func TestPortableStartupPairCommitReceiptBeforeExecutable(t *testing.T) {
 				t.Fatalf("order/result %v %v, want %v", calls, err, want)
 			}
 		})
+	}
+}
+
+// A GitHub digest receipt is not a new unsigned signature format. It must
+// never be accepted by the historical generic decoder or a receipt located
+// outside the canonical protected Program Files authority boundary.
+func TestPortableStartupDigestReceiptRequiresProtectedAuthority(t *testing.T) {
+	_, base, origin := startupOriginTestFixture(t)
+	trust, _, m, _, _ := appUpdateTestSigned(t, bytes.Repeat([]byte{9}, 2048))
+	m.Repo = "dany132/XProxy"
+	trust.repo = m.Repo
+	m.Version = "0.7.34"
+	m.Asset = appReleaseAssetName(m.Version)
+	const sid = "S-1-5-21-99-100-101-102"
+	manifest, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := portableStartupReceipt{2, sid, origin, manifest, nil}
+	raw, err := json.Marshal(valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := decodePortableStartupReceipt(raw, base, sid, m.Version, trust); err == nil {
+		t.Fatal("an unsigned receipt was interpreted as a signed proof")
+	}
+	// This exercises the internal structure check only. The real caller must
+	// first prove the protected location and independently match helper bytes.
+	r, got, err := decodePortableStartupReceiptFromProtected(raw, base, sid, m.Version, trust, true)
+	if err != nil || got != m || r.Origin != origin || r.Schema != 2 {
+		t.Fatalf("valid digest receipt structure rejected: %v", err)
+	}
+	for i, edit := range []func(*portableStartupReceipt){
+		func(r *portableStartupReceipt) { r.Schema = 1 },
+		func(r *portableStartupReceipt) { r.Schema = 3 },
+		func(r *portableStartupReceipt) { r.SID += "-1" },
+		func(r *portableStartupReceipt) { r.Origin = protectedStartupCopy(base) },
+		func(r *portableStartupReceipt) { r.Signature = []byte(strings.Repeat("a", 128)) },
+		func(r *portableStartupReceipt) {
+			r.Manifest = []byte(strings.ReplaceAll(string(r.Manifest), "0.7.34", "0.7.33"))
+		},
+		func(r *portableStartupReceipt) {
+			r.Manifest = []byte(strings.ReplaceAll(string(r.Manifest), "dany132/XProxy", "outsider/XProxy"))
+		},
+		func(r *portableStartupReceipt) {
+			r.Manifest = []byte(strings.ReplaceAll(string(r.Manifest), m.SHA256, "0"))
+		},
+	} {
+		c := valid
+		edit(&c)
+		b, err := json.Marshal(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := decodePortableStartupReceiptFromProtected(b, base, sid, "", trust, true); err == nil {
+			t.Fatalf("invalid digest receipt mutation %d accepted", i)
+		}
+	}
+	if _, _, err := decodePortableStartupReceiptFromProtected(raw, base, sid, "0.7.35", trust, true); err == nil {
+		t.Fatal("different current version accepted")
+	}
+
+	// DPAPI is user-bound encryption, not administrative provenance. Even a
+	// valid encrypted digest receipt with a tested read handle in a temp root
+	// can never become an offline update authority.
+	target, base, origin := startupOriginTestFixture(t)
+	valid.Origin = origin
+	raw, err = json.Marshal(valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encrypted, err := dpapi(raw, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(filepath.Dir(target), startupPortableReceiptLeaf)
+	if err := os.WriteFile(path, encrypted, 0600); err != nil {
+		t.Fatal(err)
+	}
+	h, _, closeFile, err := appLegacyStartupTestOpen(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeFile()
+	if _, _, _, err := readHeldStartupPortableReceipt(base, target, sid, m.Version, trust, h); err == nil {
+		t.Fatal("digest receipt outside actual protected Program Files accepted")
 	}
 }

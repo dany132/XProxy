@@ -29,8 +29,8 @@ func isStartupScheduledCopy(base, source string) bool {
 	return strings.EqualFold(source, appUpdateScheduledCopy(base)) || strings.EqualFold(source, protectedStartupCopy(base))
 }
 
-var errStartupPortableConflict = errors.New("Не подтверждён переносной источник автозапуска XProxy. Прежняя копия сохранена; запустите подписанный EXE вручную из своей папки и повторите настройку")
-var errStartupPortablePostcondition = errors.New("Не удалось подтвердить новую копию и квитанцию автозапуска XProxy. Повторите настройку из подписанного EXE в своей папке")
+var errStartupPortableConflict = errors.New("Не подтверждён переносной источник автозапуска XProxy. Прежняя копия сохранена; запустите официальный EXE вручную из своей папки и повторите настройку")
+var errStartupPortablePostcondition = errors.New("Не удалось подтвердить новую копию и квитанцию автозапуска XProxy. Повторите настройку из официального EXE в своей папке")
 var startupPortableOriginConflict bool // startup UI can report a rejected receipt without forwarding it
 
 type portableStartupReceipt struct {
@@ -56,18 +56,42 @@ func portableStartupOriginShape(base, path string) bool {
 	return len(path) <= 32767
 }
 
+// Legacy callers (including cleanup) can only decode the signed schema.
 func decodePortableStartupReceipt(body []byte, base, sid, expectedVersion string, trust appUpdateTrust) (r portableStartupReceipt, m appReleaseManifest, err error) {
+	return decodePortableStartupReceiptFromProtected(body, base, sid, expectedVersion, trust, false)
+}
+
+// Schema 2 contains the exact GitHub release digest verified by elevated code
+// when the helper was written. It is NOT a transferable proof and cannot be
+// accepted on the strength of the DPAPI blob or an arbitrary local path. Only
+// call this with protectedDigest=true after holding the canonical protected
+// Program Files receipt and ancestors. The caller must additionally match the
+// bytes of the EXE before using the digest for offline startup or refresh.
+func decodePortableStartupReceiptFromProtected(body []byte, base, sid, expectedVersion string, trust appUpdateTrust, protectedDigest bool) (r portableStartupReceipt, m appReleaseManifest, err error) {
 	if len(body) == 0 || len(body) > startupPortableReceiptLimit {
 		return r, m, errStartupPortableConflict
 	}
 	d := json.NewDecoder(bytes.NewReader(body))
 	d.DisallowUnknownFields()
-	if d.Decode(&r) != nil || d.Decode(new(any)) != io.EOF || r.Schema != 1 ||
+	if d.Decode(&r) != nil || d.Decode(new(any)) != io.EOF ||
 		len(sid) > 184 || !startupSIDPattern.MatchString(sid) || r.SID != sid ||
 		!portableStartupOriginShape(base, r.Origin) {
 		return r, m, errStartupPortableConflict
 	}
-	m, err = verifyAppRelease(trust, r.Manifest, r.Signature)
+	switch r.Schema {
+	case 1:
+		m, err = verifyAppRelease(trust, r.Manifest, r.Signature)
+	case 2:
+		if !protectedDigest || len(r.Signature) != 0 {
+			return r, m, errStartupPortableConflict
+		}
+		m, err = parseAppReleaseManifestBytes(trust, r.Manifest)
+		if !appReleaseIsGitHubPortable(m.Version) {
+			err = errStartupPortableConflict
+		}
+	default:
+		return r, m, errStartupPortableConflict
+	}
 	if err != nil || expectedVersion != "" && m.Version != expectedVersion {
 		return r, m, errStartupPortableConflict
 	}
@@ -118,7 +142,19 @@ func startupPortableReceiptReadAt(base, target, sid, version string, trust appUp
 		err = errStartupPortableConflict
 		return
 	}
-	encrypted, info, err = startupReadExistingProtected(filepath.Join(filepath.Dir(target), startupPortableReceiptLeaf), startupPortableReceiptLimit)
+	h, info, closeReceipt, err := appLegacyCleanupOpenStartupCopy(filepath.Join(filepath.Dir(target), startupPortableReceiptLeaf), false)
+	if err != nil {
+		return r, m, nil, info, err
+	}
+	defer closeReceipt()
+	r, m, encrypted, err = readHeldStartupPortableReceipt(base, target, sid, version, trust, h)
+	return
+}
+
+// h is a read-locked receipt returned by appLegacyCleanupOpenStartupCopy:
+// the leaf, parent and XProxy root have trusted ACLs and canonical handles.
+func readHeldStartupPortableReceipt(base, target, sid, version string, trust appUpdateTrust, h syscall.Handle) (r portableStartupReceipt, m appReleaseManifest, encrypted []byte, err error) {
+	encrypted, err = startupReadHandle(h, startupPortableReceiptLimit)
 	if err != nil {
 		return
 	}
@@ -129,7 +165,49 @@ func startupPortableReceiptReadAt(base, target, sid, version string, trust appUp
 	}
 	defer clear(raw)
 	r, m, err = decodePortableStartupReceipt(raw, base, sid, version, trust)
+	if err == nil {
+		return // historical signed receipt
+	}
+	// Digest-only receipts are local authority exclusively under the verified
+	// actual Program Files root, never synthetic or caller-selected base paths.
+	canonical, baseErr := appUpdateBasePath()
+	if baseErr != nil || !strings.EqualFold(base, canonical) || !isStartupScheduledCopy(canonical, target) {
+		return r, m, encrypted, errStartupPortableConflict
+	}
+	unlock, e := holdProtectedStartupParents(canonical)
+	if e != nil {
+		return r, m, encrypted, errStartupPortableConflict
+	}
+	defer unlock()
+	r, m, err = decodePortableStartupReceiptFromProtected(raw, base, sid, version, trust, true)
 	return
+}
+
+// Verify and hold the exact helper and same-SID receipt through enabling its
+// elevated task. A digest-only receipt is useful offline only if the protected
+// helper still has the exact bytes recorded at a verified download.
+func holdConfirmedPortableStartupExecutable(base, sid string) (func(), error) {
+	trust, err := configuredAppUpdate()
+	if err != nil {
+		return nil, errStartupPortableConflict
+	}
+	target := protectedStartupCopy(base)
+	h, info, closeExe, err := appLegacyCleanupOpenStartupCopy(target, false)
+	if err != nil {
+		return nil, errStartupPortableConflict
+	}
+	rh, _, closeReceipt, err := appLegacyCleanupOpenStartupCopy(filepath.Join(filepath.Dir(target), startupPortableReceiptLeaf), false)
+	if err != nil {
+		closeExe()
+		return nil, errStartupPortableConflict
+	}
+	closeAll := func() { closeReceipt(); closeExe() }
+	_, m, _, err := readHeldStartupPortableReceipt(base, target, sid, appVersion, trust, rh)
+	if err != nil || !appLegacyCleanupStartupFileMatches(h, info, m) {
+		closeAll()
+		return nil, errStartupPortableConflict
+	}
+	return closeAll, nil
 }
 
 func startupReadVerifiedBinary(path string, m appReleaseManifest) ([]byte, error) {
@@ -139,7 +217,7 @@ func startupReadVerifiedBinary(path string, m appReleaseManifest) ([]byte, error
 	}
 	defer closeAll()
 	if !appLegacyCleanupStartupFileMatches(h, info, m) {
-		return nil, errors.New("Исходный EXE для автозапуска не совпадает с подписанным выпуском XProxy")
+		return nil, errors.New("Исходный EXE для автозапуска не совпадает с проверенным выпуском XProxy")
 	}
 	// The same read-locked file handle and held non-reparse ancestors protect
 	// both the digest check and the bytes copied to the startup directory.
@@ -207,6 +285,13 @@ func startupFetchPortableProof(trust appUpdateTrust, version string) (appSetupPr
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	client := appUpdateClient()
+	if appReleaseIsGitHubPortable(version) {
+		m, err := readAppGitHubRelease(ctx, client, trust, version)
+		if err != nil || m.Version != version {
+			return appSetupProof{}, errors.New("Не удалось подтвердить текущий выпуск XProxy на GitHub. Проверьте соединение и повторите настройку автозапуска")
+		}
+		return startupDigestProof(m)
+	}
 	var manifest, sig bytes.Buffer
 	if err := appUpdateRequest(ctx, client, appDownloadURL(trust, "v"+version, appUpdateManifestAsset), &manifest, appUpdateMaxManifest); err != nil {
 		return appSetupProof{}, errors.New("Не удалось получить подписанное описание текущего выпуска XProxy с GitHub. Проверьте соединение и повторите настройку автозапуска")
@@ -222,7 +307,51 @@ func startupFetchPortableProof(trust appUpdateTrust, version string) (appSetupPr
 	return p, nil
 }
 
+func startupDigestProof(m appReleaseManifest) (appSetupProof, error) {
+	body, err := json.Marshal(m)
+	if err != nil {
+		return appSetupProof{}, errStartupPortableConflict
+	}
+	return appSetupProof{manifest: body}, nil
+}
+
+// The proof may represent a historic signature, an authoritative current
+// digest just read from GitHub, or an already ACL-protected digest receipt
+// whose helper has been independently matched. Never pass a proof loaded
+// from an arbitrary path into this helper.
+func startupManifestFromVerifiedProof(trust appUpdateTrust, p appSetupProof, version string) (appReleaseManifest, error) {
+	if appReleaseIsGitHubPortable(version) {
+		if len(p.signature) != 0 {
+			return appReleaseManifest{}, errStartupPortableConflict
+		}
+		m, err := parseAppReleaseManifestBytes(trust, p.manifest)
+		if err != nil || m.Version != version {
+			return appReleaseManifest{}, errStartupPortableConflict
+		}
+		return m, nil
+	}
+	return verifyAppRelease(trust, p.manifest, p.signature)
+}
+
+// "known" for the digest-only branch may be supplied only by the caller
+// that validated the protected receipt and matched its actual helper bytes.
 func startupCurrentPortableProof(base, source string, trust appUpdateTrust, known portableStartupReceipt) (appSetupProof, error) {
+	if appReleaseIsGitHubPortable(appVersion) {
+		if appUpdatePortableOriginPath != "" && !isStartupScheduledCopy(base, source) {
+			m, err := appUpdateVerifyPortableStageExecutable(source)
+			if err != nil || m.Version != appVersion {
+				return appSetupProof{}, errors.New("Не подтверждена защищённая папка обновления, из которой запущен XProxy")
+			}
+			return startupDigestProof(m)
+		}
+		if known.Schema == 2 {
+			p := appSetupProof{known.Manifest, known.Signature}
+			if _, err := startupManifestFromVerifiedProof(trust, p, appVersion); err == nil {
+				return p, nil
+			}
+		}
+		return startupFetchPortableProof(trust, appVersion)
+	}
 	if appUpdatePortableOriginPath != "" && !isStartupScheduledCopy(base, source) {
 		stage := filepath.Dir(source)
 		cache := appUpdatePortableBase(base)
@@ -409,13 +538,19 @@ func startupWritePortableCopy(base, target, sid string, trust appUpdateTrust) er
 	} else if !os.IsNotExist(err) {
 		return errors.New("Прежний EXE автозапуска XProxy не защищён или занят. Он не заменён")
 	}
-	proof, err := startupCurrentPortableProof(base, source, trust, known)
+	verifiedKnown := known
+	if known.Schema == 2 && (!copyExists || !startupPortableCopyMatches(target, previousManifest)) {
+		// A missing/mutated scheduled EXE never promotes a stored digest into
+		// a fresh issuance. A fresh authoritative GitHub lookup is required.
+		verifiedKnown = portableStartupReceipt{}
+	}
+	proof, err := startupCurrentPortableProof(base, source, trust, verifiedKnown)
 	if err != nil {
 		return err
 	}
-	m, err := verifyAppRelease(trust, proof.manifest, proof.signature)
+	m, err := startupManifestFromVerifiedProof(trust, proof, appVersion)
 	if err != nil || m.Version != appVersion {
-		return errors.New("Подпись текущей версии XProxy для автозапуска не подтверждена")
+		return errors.New("Текущая версия XProxy для автозапуска не подтверждена")
 	}
 	if copyExists {
 		proven := startupPortableCopyMatches(target, m) ||
@@ -443,7 +578,11 @@ func startupWritePortableCopy(base, target, sid string, trust appUpdateTrust) er
 	} else if err := startupEnsurePrivateDirectory(target); err != nil {
 		return errors.New("Старая папка автозапуска XProxy не защищена. Запустите текущий переносной EXE вручную и включите автозапуск из него")
 	}
-	raw, err := json.Marshal(portableStartupReceipt{1, sid, origin, proof.manifest, proof.signature})
+	schema := 1
+	if appReleaseIsGitHubPortable(m.Version) {
+		schema = 2
+	}
+	raw, err := json.Marshal(portableStartupReceipt{schema, sid, origin, proof.manifest, proof.signature})
 	if err != nil {
 		return errStartupPortableConflict
 	}
@@ -532,6 +671,11 @@ func startupPortableReceiptRemovalForAt(base, target, sid string, trust appUpdat
 	r, _, encrypted, info, err := startupPortableReceiptReadAt(base, target, sid, "", trust)
 	if err != nil {
 		return startupPortableReceiptRemoval{}, appSetupProof{}, err
+	}
+	if r.Schema != 1 {
+		// The old signed BAT cannot establish authority from a digest-only
+		// receipt. Conservatively retain the new portable helper as a pair.
+		return startupPortableReceiptRemoval{}, appSetupProof{}, errStartupPortableConflict
 	}
 	return startupPortableReceiptRemoval{
 		path:     filepath.Join(filepath.Dir(target), startupPortableReceiptLeaf),

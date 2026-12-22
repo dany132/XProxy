@@ -287,7 +287,8 @@ function ProtectedStartupTaskNamespace([string] $sddl) {
 `
 
 // Modify only the validated disabled own task. Go has independently held
-// the intended target with protected permissions and proven its signature.
+// the intended target with protected permissions and verified its official
+// release bytes.
 const startupPSEnable = appLegacyCleanupStartupProofPS + `
 $requestedExe = switch -CaseSensitive ($requestedStartupAction) {
     'legacy' { $exe }
@@ -337,7 +338,7 @@ function SwitchLegacyStartupTask {
     }
     $switched.Enabled = $true
 }
-function ExactInstalledStartupDACL($candidate) {
+function ExactProtectedStartupDACL($candidate) {
     $sd = [Security.AccessControl.RawSecurityDescriptor]::new([string] $candidate.GetSecurityDescriptor(5))
     if (!$sd.Owner -or $sd.Owner.Value -cne 'S-1-5-32-544' -or
         ($sd.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -eq 0 -or
@@ -352,14 +353,14 @@ function ExactInstalledStartupDACL($candidate) {
     }
     return $true
 }
-function RegisterDisabledInstalledStartupTask {
+function RegisterDisabledProtectedStartupTask {
     $script:startupReason = 'task-security'
     $rootSD = [string] $root.GetSecurityDescriptor(5)
     if (!(ProtectedStartupTaskNamespace $rootSD)) { throw 'Task Scheduler namespace is not protected.' }
     $escaped = [Security.SecurityElement]::Escape($requestedExe)
     $definition = @"
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>Starts installed XProxy at Windows sign-in.</Description></RegistrationInfo>
+  <RegistrationInfo><Description>Starts XProxy at Windows sign-in.</Description></RegistrationInfo>
   <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>$expectedSid</UserId></LogonTrigger></Triggers>
   <Principals><Principal id="Author"><UserId>$expectedSid</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
   <Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Enabled>false</Enabled></Settings>
@@ -378,7 +379,7 @@ function RegisterDisabledInstalledStartupTask {
     ConfirmTask $new
     $script:startupReason = 'task-security'
     if (!$new -or $new.Enabled -or $new.GetInstances(0).Count -ne 0 -or
-        $script:startupActionKind -cne 'installed' -or !(ExactInstalledStartupDACL $new) -or
+        $script:startupActionKind -cne $requestedStartupAction -or !(ExactProtectedStartupDACL $new) -or
         [string]$root.GetSecurityDescriptor(5) -cne $rootSD) {
         throw 'The newly registered disabled task or its DACL was not verified.'
     }
@@ -388,21 +389,21 @@ function RegisterDisabledInstalledStartupTask {
 $stage = 'register'
 if ($task) {
     if ($script:startupActionKind -ceq $requestedStartupAction) {
-        if ($requestedStartupAction -ceq 'installed' -and
+        if ($requestedStartupAction -cin @('installed','portable') -and
             (!(ProtectedLegacyTaskObject $task) -or !(ProtectedStartupTaskNamespace ([string] $root.GetSecurityDescriptor(5))))) {
             $script:startupReason = 'task-security'
-            throw 'The existing installed task is not protected.'
+            throw 'The existing task is not protected.'
         }
         $task.Enabled = $true
-    } elseif (($script:startupActionKind -ceq 'legacy' -and $requestedStartupAction -ceq 'portable') -or
+    } elseif (($script:startupActionKind -cin @('legacy','installed') -and $requestedStartupAction -ceq 'portable') -or
               ($script:startupActionKind -cin @('legacy','portable') -and $requestedStartupAction -ceq 'installed')) {
         SwitchLegacyStartupTask
     } else {
         $script:startupReason = 'action-path'
         throw 'A different verified startup mode is already configured.'
     }
-} elseif ($requestedStartupAction -ceq 'installed') {
-    RegisterDisabledInstalledStartupTask
+} elseif ($requestedStartupAction -cin @('installed','portable')) {
+    RegisterDisabledProtectedStartupTask
 } else {
     $action = New-ScheduledTaskAction -Execute $requestedExe -Argument '--startup'
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
@@ -438,6 +439,13 @@ func runStartupTask(sid string, op startupOperation) (bool, error) {
 				return false, err
 			}
 			defer unlock()
+			// Hold the actual helper and confirm its protected receipt and bytes
+			// through Scheduler registration, not just its Program Files parent.
+			unlockCopy, err := holdConfirmedPortableStartupExecutable(base, sid)
+			if err != nil {
+				return false, err
+			}
+			defer unlockCopy()
 		} else if requested == "installed" {
 			unlock, err := holdConfirmedInstalledStartupExecutable(base, ownExe)
 			if err != nil {
@@ -487,7 +495,7 @@ func startupPowerShellError(err error) error {
 		case "register":
 			switch m[4] {
 			case "legacy-enabled":
-				return errors.New("Старая задача XProxy сейчас включена или выполняется. Отключите «Запуск вместе с ПК», затем включите снова")
+				return errors.New("Прежняя задача XProxy сейчас включена или выполняется. Отключите «Запуск вместе с ПК», затем включите снова")
 			case "task-security":
 				return errors.New("Права старой задачи XProxy не подтверждены. Задача оставлена без изменений")
 			case "task-changed":
@@ -609,7 +617,11 @@ func readStartupExecutable(path string, installed bool) ([]byte, error) {
 }
 
 func startupRequestedAction(base string) string {
-	return startupRequestedActionFor(base, ownExe)
+	kind := startupRequestedActionFor(base, ownExe)
+	if kind == "installed" && appReleaseIsGitHubPortable(appVersion) {
+		return "portable"
+	}
+	return kind
 }
 
 func startupRequestedActionFor(base, source string) string {
@@ -665,7 +677,7 @@ func copyStartupExecutable() error {
 	return copyStartupExecutableFor(base, startupRequestedAction(base))
 }
 
-var errStartupPreviousTarget = errors.New("Автозапуск пока использует прежний EXE. Отключите старый автозапуск и затем включите «Запускать при входе в Windows», чтобы запускать один установленный XProxy")
+var errStartupPreviousTarget = errors.New("Автозапуск пока использует прежнюю копию XProxy. Отключите старый автозапуск и затем включите «Запускать при входе в Windows» для текущего XProxy")
 
 type startupDisplayState struct {
 	enabled, previousTarget bool
@@ -684,20 +696,27 @@ else { 'off' }
 	if err != nil {
 		return state, err
 	}
-	switch strings.TrimSpace(string(out)) {
-	case "off":
-		return state, nil
-	case "on installed":
-		state.enabled = true
-	case "on legacy", "on portable":
-		state.enabled = true
-		if base, err := appUpdateBasePath(); err == nil {
-			state.previousTarget = startupRequestedAction(base) == "installed"
-		}
-	default:
-		return state, errStartupTaskUnconfirmed
+	requested := ""
+	if base, err := appUpdateBasePath(); err == nil {
+		requested = startupRequestedAction(base)
 	}
-	return state, nil
+	return startupDisplayStateForTask(strings.TrimSpace(string(out)), requested)
+}
+
+// A portable launch must not report a leftover installed (or different
+// legacy) task as its current autostart. No action may be redirected silently.
+func startupDisplayStateForTask(result, requested string) (startupDisplayState, error) {
+	switch result {
+	case "off":
+		return startupDisplayState{}, nil
+	case "on installed", "on legacy", "on portable":
+		if requested != "installed" && requested != "legacy" && requested != "portable" {
+			return startupDisplayState{}, errStartupTaskUnconfirmed
+		}
+		return startupDisplayState{enabled: true, previousTarget: result != "on "+requested}, nil
+	default:
+		return startupDisplayState{}, errStartupTaskUnconfirmed
+	}
 }
 
 // Background refresh must not redirect an enabled task. Its registered
@@ -716,27 +735,24 @@ func refreshStartupExecutable() error {
 	if err != nil {
 		return errors.New("Не удалось подтвердить текущий путь автозапуска XProxy; копия не обновлена")
 	}
-	switch strings.TrimSpace(string(kind)) {
-	case "installed":
-		// Direct installation already points at the canonical EXE. The
-		// signed application updater replaces that filename in place.
-		return nil
-	case "legacy":
-		if startupRequestedAction(base) == "installed" {
+	return refreshStartupExecutableFor(strings.TrimSpace(string(kind)), startupRequestedAction(base),
+		func(kind string) error { return copyStartupExecutableFor(base, kind) })
+}
+
+func refreshStartupExecutableFor(kind, requested string, copyExe func(string) error) error {
+	switch kind {
+	case "installed", "legacy", "portable":
+		if kind != requested {
 			return errStartupPreviousTarget
 		}
-		if err := startupEnsurePrivateDirectory(appUpdateScheduledCopy(base)); err != nil {
-			return errors.New("Старая папка автозапуска XProxy не защищена. Для перехода на новую копию выключите и снова включите «Запуск вместе с ПК»")
-		}
-		return copyStartupExecutableFor(base, "legacy")
-	case "portable":
-		if startupRequestedAction(base) == "installed" {
-			return errStartupPreviousTarget
-		}
-		return copyStartupExecutableFor(base, "portable")
 	default:
 		return errors.New("Не найдено подтверждённое задание автозапуска XProxy; копия не обновлена")
 	}
+	if kind == "installed" {
+		// The historical installation already points to its canonical EXE.
+		return nil
+	}
+	return copyExe(kind)
 }
 
 func copyStartupExecutableFor(base, kind string) error {
