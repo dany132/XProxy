@@ -200,7 +200,7 @@ func (u *filterComponentUpdate) matchesPackageFiles(dir string, x filterComponen
 		if !x.matches(m) || u.secure(dir) != nil {
 			return false
 		}
-	} else if !os.IsNotExist(err) || markerRequired || x.Version != embeddedFilterVersion {
+	} else if !os.IsNotExist(err) || markerRequired || (x.Version != embeddedFilterVersion && !x.matches(fullFilterLegacyPackage)) {
 		return false
 	}
 	for _, name := range filterManagedFiles {

@@ -10,8 +10,8 @@ ProxiFyre, Wintun, драйвера NDISRD и установщика Microsoft V
   Архив издателя для Windows содержит отдельный Wintun, который XProxy не
   распаковывает и не использует. У Wintun
   [отдельные условия](https://www.wintun.net/).
-- [ProxiFyre v2.10.1](https://github.com/wiresock/proxifyre/releases/tag/v2.10.1) —
-  [GNU AGPL-3.0](https://github.com/wiresock/proxifyre/blob/v2.10.1/LICENSE).
+- [ProxiFyre v2.11.0](https://github.com/wiresock/proxifyre/releases/tag/v2.11.0) —
+  [GNU AGPL-3.0](https://github.com/wiresock/proxifyre/blob/v2.11.0/LICENSE).
   В поставке издателя есть зависимости с самостоятельными лицензиями,
   в частности Newtonsoft.Json, NLog, Topshelf и внешние NDISAPI-компоненты.
 - [Windows Packet Filter / NDISAPI](https://github.com/wiresock/ndisapi/releases/tag/v3.6.2) —

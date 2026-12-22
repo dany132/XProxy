@@ -31,6 +31,7 @@ var exitRequested bool
 var results = make(chan taskResult, 1)
 
 type taskResult struct {
+	portableChecked      bool
 	msg                  string
 	err                  error
 	run                  *coreRun
@@ -696,7 +697,7 @@ func handle(id int) {
 	case idSettings:
 		settingsMenu()
 	case idHelp:
-		message("Добавьте ссылки, выберите сервер и добавьте EXE из файла или запущенных программ. Поиск по списку: Ctrl+F; закрыть и сбросить: Esc. Чтобы поменять сервер для всего списка, выберите его и нажмите «Выбрать». При добавлении или удалении программы XProxy сам переподключает фильтр.\n\nПункты TCP-пинг, GET-пинг и «Скорость загрузки» в меню «Проверки» проверяют все серверы по очереди. GET-пинг отправляет запрос через прокси и измеряет время до ответа. «Проверить всё» запускает все проверки. Замер загрузки использует до 100 МБ на сервер. Журнал показывает адреса запросов и ошибки соединения. «Экспорт настроек» сохраняет серверы и их подключения, подписки, правила программ и сайтов, выбранный сервер и DNS в файл .xproxy. Данные доступа в этом файле не зашифрованы. «Импорт настроек» также открывает прежние .xproxy и списки JSON для восстановления правил. Открывайте только доверенные файлы.\n\nПри первом подключении XProxy подготовит Xray и сетевой фильтр. Нужные пакеты, которых нет в сборке, скачиваются с сайтов издателей с проверкой SHA-256. Для этой загрузки нужен интернет.\n\nSOCKS5: socks5://user:password@host:1080#Name\n\nПеред подключением закройте другие программы перехвата трафика. DNS и ICMP могут идти напрямую. Kill Switch отсутствует.\n\nЕсли правила сайтов работают в Edge, но не в Chrome, проверьте расширения, которые задают собственный прокси (например, SmartProxy). Они могут переопределять параметры Windows."+releaseNoticeSummary(), 0x40)
+		message("Добавьте ссылки, выберите сервер и добавьте EXE из файла или запущенных программ. Поиск по списку: Ctrl+F; закрыть и сбросить: Esc. Чтобы поменять сервер для всего списка, выберите его и нажмите «Выбрать». При добавлении или удалении программы XProxy сам переподключает фильтр.\n\nПункты TCP-пинг, GET-пинг и «Скорость загрузки» в меню «Проверки» проверяют все серверы по очереди. GET-пинг отправляет запрос через прокси и измеряет время до ответа. «Проверить всё» запускает все проверки. Замер загрузки использует до 100 МБ на сервер. Журнал показывает адреса запросов и ошибки соединения. «Экспорт настроек» сохраняет серверы и их подключения, подписки, правила программ и сайтов, выбранный сервер и DNS в файл .xproxy. Данные доступа в этом файле не зашифрованы. «Импорт настроек» также открывает прежние .xproxy и списки JSON для восстановления правил. Открывайте только доверенные файлы.\n\nПри запуске XProxy проверяет компоненты. Недостающие Xray, ProxiFyre 2.11.0, драйвер и библиотеки загружаются автоматически с сайтов издателей. Нужен интернет.\n\nSOCKS5: socks5://user:password@host:1080#Name\n\nПеред подключением закройте другие программы перехвата трафика. DNS и ICMP могут идти напрямую. Kill Switch отсутствует.\n\nЕсли правила сайтов работают в Edge, но не в Chrome, проверьте расширения, которые задают собственный прокси (например, SmartProxy). Они могут переопределять параметры Windows."+releaseNoticeSummary(), 0x40)
 	case idStart:
 		if err := requireRuntimeWorkspace(); err != nil {
 			err = repairRuntimeWorkspaceWithConsent(func() bool {
@@ -1043,6 +1044,10 @@ func wnd(h, m, w, l uintptr) uintptr {
 			siteApplyCancel = nil
 		}
 		busy = false
+		if r.portableChecked && !exitRequested {
+			checkComponentsInJournal()
+			startStartupUpdateChecks()
+		}
 		if r.stopped {
 			active = nil
 		}
@@ -1366,6 +1371,14 @@ func main() {
 	var workspaceErr error
 	if !settingsCheckpointBlocked {
 		workspaceReady, workspaceErr = checkRuntimeWorkspace(false)
+		if workspaceErr != nil && !locked && !startup && updateReady == 0 {
+			workspaceErr = repairRuntimeWorkspaceWithConsent(func() bool {
+				return confirm("Найдена рабочая папка прежней версии XProxy. Для подготовки компонентов нужно убрать старое прямое разрешение полного доступа для текущей учётной записи. Права SYSTEM и администраторов сохранятся. Продолжить?")
+			})
+			if workspaceErr == nil {
+				workspaceReady, workspaceErr = checkRuntimeWorkspace(false)
+			}
+		}
 		if workspaceErr != nil {
 			if startup && prefs.StartInTray && !locked {
 				showRememberedMainWindow(win)
@@ -1375,7 +1388,9 @@ func main() {
 		}
 		if updateReady == 0 {
 			browserRestoreError = restoreBrowserProxy()
-			startStartupUpdateChecks()
+			if locked || workspaceErr != nil || (browserRestoreError != nil && !hasJournal() && !anyFilterComponentUpdatePending()) {
+				startStartupUpdateChecks()
+			}
 		}
 		if !locked && !startup && updateReady == 0 {
 			beginStartupCopyRefresh(win)
@@ -1396,17 +1411,19 @@ func main() {
 	if browserRestoreError != nil {
 		journalLine("Ошибка восстановления прокси Windows: "+browserRestoreError.Error(), true)
 	}
-	if updateReady == 0 && workspaceReady && !settingsCheckpointBlocked {
+	if updateReady == 0 && workspaceReady && !settingsCheckpointBlocked && locked {
 		checkComponentsInJournal()
 	}
 	// Snapshot unresolved recovery before starting any asynchronous work.
 	filterRecoveryPending := anyFilterComponentUpdatePending()
 	resumeAllowed := updateResumeIntended && workspaceReady && !locked && browserRestoreError == nil && !pendingBrowserRecovery && !hasJournal() && !filterRecoveryPending
-	if !locked && updateReady == 0 && workspaceErr == nil {
+	if !settingsCheckpointBlocked && !locked && updateReady == 0 && workspaceErr == nil {
 		saved := cloneState()
 		auto := startup && prefs.AutoConnect && saved.hasRoutes() && globalServer(saved) != ""
-		if hasJournal() || auto || filterRecoveryPending {
-			task(func() taskResult {
+		if browserRestoreError == nil || hasJournal() || filterRecoveryPending {
+			log("Проверка и загрузка недостающих компонентов: Xray, GeoIP, GeoSite, ProxiFyre и драйвер. Дождитесь завершения…")
+			task(func() (result taskResult) {
+				defer func() { result.portableChecked = true }()
 				if err := recoverSession(); err != nil {
 					return taskResult{err: fmt.Errorf("Не удалось восстановить прежний сеанс: %w", err)}
 				}
@@ -1414,6 +1431,9 @@ func main() {
 					if err := recoverPendingFilterComponentUpdates(); err != nil {
 						return taskResult{err: fmt.Errorf("Не удалось восстановить обновление ProxiFyre: %w", err)}
 					}
+				}
+				if err := portableSetup(); err != nil {
+					return taskResult{err: fmt.Errorf("Подготовка компонентов: %w", err)}
 				}
 				if auto {
 					if err := requireRuntimeWorkspace(); err != nil {
@@ -1431,7 +1451,7 @@ func main() {
 					}
 					return startConnections(saved, true)
 				}
-				return taskResult{msg: "Прежний сеанс восстановлен автоматически"}
+				return taskResult{msg: "Компоненты готовы. Импортируйте настройки или нажмите «Подключить»."}
 			})
 		}
 	}

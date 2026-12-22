@@ -1424,12 +1424,13 @@ func tcpDelay(p Profile) (string, string, error) {
 }
 
 func ensureXray() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
 	defer cancel()
 	return ensureXrayContext(ctx)
 }
 
-func ensureXrayContext(ctx context.Context) error {
+func ensureXrayContext(ctx context.Context) error { return prepareBaseCore(ctx, nil) }
+func prepareBaseCore(ctx context.Context, b []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1441,7 +1442,12 @@ func ensureXrayContext(ctx context.Context) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	b, e := dependencyPayload(ctx, dependencies.core, xrayArchive)
+	var e error
+	if b == nil {
+		b, e = dependencyPayload(ctx, dependencies.core, xrayArchive)
+	} else if hash(b) != dependencies.core.sha256 {
+		return fmt.Errorf("Ошибка проверки Xray")
+	}
 	if e != nil {
 		return e
 	}
@@ -1497,7 +1503,7 @@ func installPrerequisite(ctx context.Context, address, digest, name string, max 
 	b := embeddedPrerequisite(msi)
 	if len(b) == 0 {
 		var err error
-		b, err = fetchPrerequisite(ctx, address, name, max)
+		b, err = retryPackage(ctx, func() ([]byte, error) { return fetchPrerequisite(ctx, address, name, max) })
 		if err != nil {
 			return err
 		}
@@ -1550,7 +1556,7 @@ func fetchPrerequisite(ctx context.Context, address, name string, max int64) ([]
 	return b, nil
 }
 
-func installFilter() error {
+func ensureFilterRequirements() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
 	defer cancel()
 	b, e := ps(`$ErrorActionPreference='Stop'; $p=Join-Path $env:SystemRoot 'System32'; $ok=$true; foreach($name in 'ucrtbase.dll','msvcp140.dll','msvcp140_atomic_wait.dll','vcruntime140.dll','vcruntime140_1.dll') { $f=Get-Item (Join-Path $p $name) -ErrorAction SilentlyContinue; if (!$f -or ($name -ne 'ucrtbase.dll' -and [version]::new($f.VersionInfo.FileMajorPart,$f.VersionInfo.FileMinorPart,$f.VersionInfo.FileBuildPart,$f.VersionInfo.FilePrivatePart) -lt [version]'14.44.35211.0')) { $ok=$false } }; if ($ok) { 'ready' }`)
@@ -1566,7 +1572,17 @@ func installFilter() error {
 	if e = ensureFilterDriver(ctx); e != nil {
 		return e
 	}
-	dir := filepath.Join(protectedDir(), "filter-v2.10.1")
+	return checkManagedFilterCompatibility(embeddedFilterVersion)
+}
+
+func installFilter() error {
+	if err := ensureFilterRequirements(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
+	defer cancel()
+	var e error
+	dir := filepath.Join(protectedDir(), managedFilterDirName)
 	if e = stageManagedFilterBootstrap(ctx, nil); e != nil {
 		return e
 	}
@@ -1597,7 +1613,7 @@ func ensureFilterDriver(ctx context.Context) error {
 }
 
 func stageFilter(dir string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
 	defer cancel()
 	b, err := dependencyPayload(ctx, dependencies.filter, filterArchive)
 	if err != nil {

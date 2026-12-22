@@ -624,11 +624,11 @@ func stageManagedFilterBootstrap(ctx context.Context, expected *service) error {
 	}
 	if expected == nil {
 		// No SCM entry: keep an intact, previously verified installation.
-		if m, err := tx.marker(tx.live()); err == nil && tx.matchesFiles(tx.live(), m, true) {
+		if m, err := tx.marker(tx.live()); err == nil && tx.matchesFiles(tx.live(), m, true) && !portableNeedsUpdate(m.Version) {
 			return nil
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Minute)
 	defer cancel()
 	archive, err := dependencyPayload(ctx, dependencies.filter, filterArchive)
 	if err != nil {

@@ -21,7 +21,7 @@ const (
 	filterRepo            = "wiresock/ProxiFyre"
 	xrayWindowsAsset      = "Xray-windows-64.zip"
 	embeddedXrayVersion   = "26.11.9"
-	embeddedFilterVersion = "2.10.1"
+	embeddedFilterVersion = "2.11.0"
 	maxComponentMetadata  = 2 << 20
 	maxCoreArchiveBytes   = 64 << 20
 )

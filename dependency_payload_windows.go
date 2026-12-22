@@ -22,7 +22,7 @@ type pinnedDependency struct {
 
 var dependencies = struct{ core, filter pinnedDependency }{
 	core:   pinnedDependency{"Xray-core", "Xray-windows-64.zip", "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-windows-64.zip", "1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d", 24 << 20},
-	filter: pinnedDependency{"ProxiFyre", "ProxiFyre-v2.10.1-x64.zip", "https://github.com/wiresock/proxifyre/releases/download/v2.10.1/ProxiFyre-v2.10.1-x64.zip", "ef05a840c66b696d32ea43d225f094e99285ccf92201bd3819dc6f70e3db77b0", 8 << 20},
+	filter: pinnedDependency{"ProxiFyre", "ProxiFyre-v2.11.0-x64.zip", "https://github.com/wiresock/proxifyre/releases/download/v2.11.0/ProxiFyre-v2.11.0-x64.zip", "bfa21ffb13a5bf6af9c304d276988b5df0e31ec6f829c87512c4eb88330c7150", 8 << 20},
 }
 
 type dependencyDownload func(context.Context, pinnedDependency) ([]byte, error)
@@ -126,14 +126,34 @@ func allowedDependencyURL(u *url.URL) bool {
 }
 
 func downloadPinnedDependency(ctx context.Context, d pinnedDependency) ([]byte, error) {
+	return retryPackage(ctx, func() ([]byte, error) { return downloadPinnedOnce(ctx, d) })
+}
+func retryPackage(ctx context.Context, get func() ([]byte, error)) ([]byte, error) {
+	for i := 0; ; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		data, err := get()
+		if err == nil || i == 2 {
+			return data, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Second << i):
+		}
+	}
+}
+func downloadPinnedOnce(ctx context.Context, d pinnedDependency) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.origin, nil)
 	if err != nil || !allowedDependencyURL(req.URL) || req.URL.Host != "github.com" {
 		return nil, fmt.Errorf("некорректный адрес официального пакета")
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
+	transport.ResponseHeaderTimeout = 45 * time.Second
 	defer transport.CloseIdleConnections()
-	client := &http.Client{Timeout: 75 * time.Second, Transport: transport, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+	client := &http.Client{Timeout: 10 * time.Minute, Transport: transport, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) > 5 || !allowedDependencyURL(req.URL) {
 			return fmt.Errorf("недопустимое перенаправление пакета")
 		}

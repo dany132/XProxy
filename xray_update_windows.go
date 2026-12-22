@@ -177,7 +177,7 @@ func filterVersionForUpdate() string {
 		return ""
 	}
 	exe := filepath.Join(filepath.Dir(cfg), "ProxiFyre.exe")
-	owned := filepath.Join(protectedDir(), "filter-v"+embeddedFilterVersion, "ProxiFyre.exe")
+	owned := filepath.Join(protectedDir(), managedFilterDirName, "ProxiFyre.exe")
 	if strings.EqualFold(exe, owned) {
 		return embeddedFilterVersion
 	}

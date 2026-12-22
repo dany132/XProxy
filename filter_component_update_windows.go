@@ -119,11 +119,7 @@ func managedFilterVersionForUpdate(s service) (string, bool) {
 		return "", false
 	}
 	u := newFilterComponentUpdate(root)
-	legacy := fullFilterLegacyPackage
-	if legacy.Version != embeddedFilterVersion || legacy.Archive != dependencies.filter.sha256 {
-		legacy = filterComponentIdentity{}
-	}
-	return u.installedVersion(legacy), true
+	return u.installedVersion(fullFilterLegacyPackage), true
 }
 
 func checkManagedFilterCompatibility(target string) error {
@@ -221,15 +217,7 @@ func stageFilterComponentUpdateContext(ctx context.Context, u componentUpdate) (
 	}
 	previous, err := tx.marker(tx.live())
 	if os.IsNotExist(err) {
-		base, err := dependencyPayload(ctx, dependencies.filter, filterArchive)
-		if err != nil {
-			return nil, fmt.Errorf("не удалось подтвердить штатный пакет ProxiFyre для отката: %w", err)
-		}
-		files, err := readManagedFilterZIP(base)
-		if err != nil {
-			return nil, fmt.Errorf("не удалось проверить состав штатного пакета ProxiFyre: %w", err)
-		}
-		previous = identifyFilterPackage(embeddedFilterVersion, base, files)
+		previous = fullFilterLegacyPackage
 	} else if err != nil {
 		return nil, err
 	}

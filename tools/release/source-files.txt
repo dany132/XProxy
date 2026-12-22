@@ -154,6 +154,8 @@ modern_ui_windows_test.go
 panel_alignment_windows_test.go
 payload_embedded_windows.go
 payload_public_windows.go
+portable_bootstrap_windows.go
+portable_bootstrap_windows_test.go
 preferences_windows.go
 prerequisites_offline_windows.go
 prerequisites_online_windows.go
