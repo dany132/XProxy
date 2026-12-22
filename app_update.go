@@ -25,8 +25,9 @@ import (
 	"xproxy/internal/setupbundle"
 )
 
-// Set both linker values on distribution builds. Unsigned development builds
-// do not perform any application update requests.
+// Distribution builds pin the official repository at link time. The public
+// key is retained only for verifying historical signed releases and cleanup.
+// An unconfigured development build does not request application updates.
 var appUpdateRepo string
 var appUpdatePublicKey string
 
@@ -44,9 +45,9 @@ var (
 	errAppUpdateDownloadTimeout = errors.New("истекло общее время скачивания файла обновления")
 	errAppUpdateDownloadBroken  = errors.New("соединение прервалось до окончания скачивания файла обновления")
 	errAppUpdateDownloadWrite   = errors.New("не удалось записать файл обновления на диск")
-	errAppUpdateDownloadSize    = errors.New("размер файла не соответствует подписанному манифесту")
+	errAppUpdateDownloadSize    = errors.New("размер файла не соответствует данным выпуска GitHub")
 	errAppUpdateSetupRequired   = errors.New("новый XProxy доступен только в виде установщика. Сохраните настройки, закройте переносную копию и скачайте Setup со страницы выпусков XProxy на GitHub")
-	errAppUpdateUnconfigured    = errors.New("в этой сборке не настроен подписанный канал обновлений XProxy")
+	errAppUpdateUnconfigured    = errors.New("в этой сборке не настроен канал обновлений XProxy")
 	appUpdateRepoPattern        = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 	appUpdateVersionPattern     = regexp.MustCompile("^(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})(?:-preview\\.([1-9][0-9]{0,8}))?$")
 	appUpdateDigestPattern      = regexp.MustCompile("^[a-f0-9]{64}$")
@@ -93,7 +94,17 @@ type appRelease struct {
 	setupSignature      []byte
 }
 
-func appUpdateRequiresSetup(version string) bool { return appIsNewer(version, "0.7.30") }
+// All releases starting with the 0.7.34 version family are standalone portable
+// executables, not Setup bundles. Keep the historical distinction for legacy
+// release readers and migration fixtures.
+func appReleaseIsGitHubPortable(version string) bool {
+	v, ok := parseAppReleaseVersion(version)
+	return ok && slices.Compare(v[:3], []int{0, 7, 34}) >= 0
+}
+
+func appUpdateRequiresSetup(version string) bool {
+	return appIsNewer(version, "0.7.30") && !appReleaseIsGitHubPortable(version)
+}
 
 func appUpdateSetupAssetName(v string) string { return "XProxy-Setup-" + v + "-x64.exe" }
 
@@ -115,14 +126,14 @@ type appUpdatePortableProofIdentity struct {
 }
 
 var (
-	errAppPortableUpdateProof         = errors.New("Не удалось подтвердить подпись текущей версии XProxy через GitHub")
-	errAppPortableUpdateProofTimeout  = errors.New("Истекло время проверки подписи текущей версии XProxy через GitHub")
+	errAppPortableUpdateProof         = errors.New("Не удалось подтвердить текущую версию XProxy через GitHub")
+	errAppPortableUpdateProofTimeout  = errors.New("Истекло время проверки текущей версии XProxy через GitHub")
 	errAppPortableUpdateOrigin        = errors.New("Не удалось найти исходный EXE автозапуска XProxy. Запустите свою переносную копию вручную")
 	errAppPortableUpdateAccount       = errors.New("Windows не подтвердила обычные права той же учётной записи для замены EXE")
 	errAppPortableUpdateLaunchAccount = errors.New("При запуске Windows не подтвердила обычные права той же учётной записи для обновления. Закройте XProxy и запустите исходный EXE снова")
 	errAppPortableUpdateLaunchPath    = errors.New("При запуске Windows не подтвердила безопасный доступ к исходному EXE. Закройте XProxy и запустите исходный EXE снова")
 	errAppPortableUpdatePath          = errors.New("Windows не подтвердила безопасный доступ к исходному EXE и его папке")
-	errAppPortableUpdateRelease       = errors.New("Исходный EXE не совпал с подписанным выпуском XProxy")
+	errAppPortableUpdateRelease       = errors.New("Исходный EXE не совпал с выпуском XProxy")
 	errAppPortableUpdateLaunched      = errors.New("Не удалось подтвердить, что исходный EXE не менялся с запуска XProxy. Закройте приложение и запустите исходный EXE снова")
 )
 
@@ -141,8 +152,21 @@ func appUpdatePortableFallbackReason(err error) string {
 	return "Безопасная автоматическая замена XProxy недоступна"
 }
 
+// This verifies the structural binding and file identity of an existing proof.
+// A portable GitHub digest proof without a signature is NOT itself authority:
+// callers must obtain it from the official API in-process, or verify its trusted
+// protected-storage provenance before using it for a privileged operation.
 func verifyAppUpdatePortableProof(trust appUpdateTrust, p appUpdatePortableProof, version string, id *appUpdatePortableProofIdentity) error {
-	m, err := verifyAppRelease(trust, p.Manifest, p.Signature)
+	var m appReleaseManifest
+	var err error
+	if appReleaseIsGitHubPortable(version) {
+		if len(p.Signature) != 0 {
+			return errAppPortableUpdateProof
+		}
+		m, err = parseAppReleaseManifestBytes(trust, p.Manifest)
+	} else {
+		m, err = verifyAppRelease(trust, p.Manifest, p.Signature)
+	}
 	if err != nil || m.Version != version {
 		return errAppPortableUpdateProof
 	}
@@ -169,9 +193,10 @@ func checkAppUpdateAndPortableProof(parent context.Context, releaseBudget, proof
 	if readCurrent == nil || release != nil && appUpdateRequiresSetup(release.Version) {
 		return release, nil, checkErr, nil
 	}
-	// The same signed metadata is reusable only when it is freshly verified
-	// against the exact release bytes captured at this process's launch.
-	if cached != nil && launched != nil && verifyAppUpdatePortableProof(trust, *cached, version, launched) == nil {
+	// A signed legacy proof can be reused after cryptographic verification.
+	// For the new portable channel obtain the current proof via readCurrent:
+	// unlike a signature, an unsigned cached digest has no independent authority.
+	if !appReleaseIsGitHubPortable(version) && cached != nil && launched != nil && verifyAppUpdatePortableProof(trust, *cached, version, launched) == nil {
 		return release, appUpdateClonePortableProof(cached), checkErr, nil
 	}
 	if checkErr != nil || release == nil {
@@ -200,7 +225,16 @@ type appUpdateTrust struct {
 }
 
 func configuredAppUpdate() (appUpdateTrust, error) {
-	if !appUpdateRepoPattern.MatchString(appUpdateRepo) || !appUpdateDigestPattern.MatchString(appUpdatePublicKey) {
+	if !appUpdateRepoPattern.MatchString(appUpdateRepo) {
+		return appUpdateTrust{}, errAppUpdateUnconfigured
+	}
+	// The standalone distribution pins the owner's exact official repository.
+	// No separate signing key is necessary to read its HTTPS release metadata.
+	// Other repositories remain usable in legacy signed compatibility fixtures.
+	if appUpdatePublicKey == "" && appUpdateRepo == "dany132/XProxy" {
+		return appUpdateTrust{repo: appUpdateRepo}, nil
+	}
+	if !appUpdateDigestPattern.MatchString(appUpdatePublicKey) {
 		return appUpdateTrust{}, errAppUpdateUnconfigured
 	}
 	k, err := hex.DecodeString(appUpdatePublicKey)
@@ -222,6 +256,17 @@ func verifyAppRelease(t appUpdateTrust, manifest, signature []byte) (appReleaseM
 	if len(t.key) != ed25519.PublicKeySize || !ed25519.Verify(t.key, manifest, sig) {
 		return m, errors.New("подпись выпуска XProxy не подтверждена")
 	}
+	return parseAppReleaseManifestBytes(t, manifest)
+}
+
+// Parses and checks only the structural constraints. The returned manifest is
+// NOT authenticated by this function: a caller needs the old signature or an
+// official GitHub API digest (or a protected record of that verified digest).
+func parseAppReleaseManifestBytes(t appUpdateTrust, manifest []byte) (appReleaseManifest, error) {
+	var m appReleaseManifest
+	if len(manifest) == 0 || len(manifest) > appUpdateMaxManifest {
+		return m, errors.New("неверный размер данных выпуска")
+	}
 	d := json.NewDecoder(bytes.NewReader(manifest))
 	d.DisallowUnknownFields()
 	if err := d.Decode(&m); err != nil || d.Decode(new(any)) != io.EOF {
@@ -241,7 +286,7 @@ func validateAppUpdateFile(f *os.File, m appReleaseManifest) error {
 		return err
 	}
 	if !st.Mode().IsRegular() || st.Size() != m.Size {
-		return errors.New("размер файла не соответствует подписи")
+		return errors.New("размер файла не соответствует данным выпуска")
 	}
 	return validateAppUpdateImage(f, m)
 }
@@ -262,7 +307,7 @@ func validateAppUpdateImage(f appUpdateImageReader, m appReleaseManifest) error 
 		return err
 	}
 	if n != m.Size || hex.EncodeToString(h.Sum(nil)) != m.SHA256 {
-		return errors.New("контрольная сумма файла не совпадает с подписанной")
+		return errors.New("контрольная сумма файла не совпадает с данными выпуска")
 	}
 	p, err := pe.NewFile(f)
 	if err != nil {
@@ -465,8 +510,11 @@ func appUpdateSizedBinaryRequest(ctx context.Context, c *http.Client, link strin
 }
 
 type appGitHubAsset struct {
-	Name string `json:"name"`
-	Size int64  `json:"size"`
+	Name               string `json:"name"`
+	Size               int64  `json:"size"`
+	State              string `json:"state"`
+	Digest             string `json:"digest"`
+	BrowserDownloadURL string `json:"browser_download_url"`
 }
 
 type appGitHubRelease struct {
@@ -481,6 +529,13 @@ func appDownloadURL(t appUpdateTrust, tag, asset string) string {
 }
 
 func checkAppRelease(ctx context.Context, c *http.Client, t appUpdateTrust, current string) (*appRelease, error) {
+	if appReleaseIsGitHubPortable(current) {
+		return checkAppGitHubPortableRelease(ctx, c, t, current)
+	}
+	return checkAppLegacySignedRelease(ctx, c, t, current)
+}
+
+func checkAppLegacySignedRelease(ctx context.Context, c *http.Client, t appUpdateTrust, current string) (*appRelease, error) {
 	cv, ok := parseAppReleaseVersion(current)
 	if !ok {
 		return nil, errors.New("не определена текущая версия XProxy")
@@ -498,7 +553,7 @@ func checkAppRelease(ctx context.Context, c *http.Client, t appUpdateTrust, curr
 	for _, r := range releases {
 		v := strings.TrimPrefix(r.Tag, "v")
 		parsed, ok := parseAppReleaseVersion(v)
-		if r.Draft || !ok || (parsed[3] != 1_000_000_000) != r.Prerelease ||
+		if appReleaseIsGitHubPortable(v) || r.Draft || !ok || (parsed[3] != 1_000_000_000) != r.Prerelease ||
 			cv[3] == 1_000_000_000 && r.Prerelease || !appIsNewer(v, latest) {
 			continue
 		}
@@ -581,4 +636,119 @@ func checkAppRelease(ctx context.Context, c *http.Client, t appUpdateTrust, curr
 		return nil, errors.New("неверный формат подписи установщика XProxy")
 	}
 	return &appRelease{appReleaseManifest: m, tag: tag, manifest: manifest.Bytes(), signature: sig.Bytes(), setupSize: setupSize, setupSignature: setupSig.Bytes()}, nil
+}
+
+// appGitHubPortableManifest accepts a digest supplied by GitHub's official
+// release API, not a manifest file uploaded by an independent release author.
+// The requested version, exact canonical tag, stable/preview channel, name,
+// size and canonical browser_download_url are bound before a download starts.
+func appGitHubPortableManifest(t appUpdateTrust, r appGitHubRelease, version string) (appReleaseManifest, error) {
+	var zero appReleaseManifest
+	v, ok := parseAppReleaseVersion(version)
+	if !ok || !appReleaseIsGitHubPortable(version) || !appUpdateRepoPattern.MatchString(t.repo) ||
+		r.Tag != "v"+version || r.Draft || r.Prerelease != (v[3] != 1_000_000_000) {
+		return zero, errors.New("GitHub вернул неподходящий выпуск XProxy")
+	}
+	name := appReleaseAssetName(version)
+	var selected appGitHubAsset
+	count := 0
+	for _, a := range r.Assets {
+		if a.Name == name {
+			selected = a
+			count++
+		}
+	}
+	if count != 1 || selected.State != "uploaded" || selected.Size < 1024 || selected.Size > appUpdateMaxBinary ||
+		selected.BrowserDownloadURL != appDownloadURL(t, r.Tag, name) ||
+		!strings.HasPrefix(selected.Digest, "sha256:") || !appUpdateDigestPattern.MatchString(strings.TrimPrefix(selected.Digest, "sha256:")) {
+		return zero, errors.New("GitHub не подтвердил файл XProxy и его контрольную сумму")
+	}
+	return appReleaseManifest{Repo: t.repo, Version: version, OS: "windows", Arch: "amd64", Asset: name,
+		SHA256: strings.TrimPrefix(selected.Digest, "sha256:"), Size: selected.Size}, nil
+}
+
+// readAppGitHubRelease obtains a fresh authoritative digest for one exact tag.
+// Use this for verification across a privilege boundary; never trust a digest
+// simply because it came from an unsigned manifest or user-supplied path.
+func readAppGitHubRelease(ctx context.Context, c *http.Client, t appUpdateTrust, version string) (appReleaseManifest, error) {
+	var m appReleaseManifest
+	if !appReleaseIsGitHubPortable(version) || !appUpdateRepoPattern.MatchString(t.repo) {
+		return m, errors.New("недопустимая версия или источник обновления XProxy")
+	}
+	var raw bytes.Buffer
+	if err := appUpdateRequest(ctx, c, "https://api.github.com/repos/"+t.repo+"/releases/tags/v"+version, &raw, 2<<20); err != nil {
+		return m, err
+	}
+	var release appGitHubRelease
+	if err := json.Unmarshal(raw.Bytes(), &release); err != nil {
+		return m, errors.New("не удалось прочитать выпуск XProxy от GitHub")
+	}
+	return appGitHubPortableManifest(t, release, version)
+}
+
+// verifyAppGitHubRelease authenticates the proposed manifest by comparing it
+// with a new request to the exact official HTTPS API endpoint. This is not a
+// publisher signature; the configured GitHub repository is the trust root.
+func verifyAppGitHubRelease(ctx context.Context, c *http.Client, t appUpdateTrust, raw []byte) (appReleaseManifest, error) {
+	m, err := parseAppReleaseManifestBytes(t, raw)
+	if err != nil || !appReleaseIsGitHubPortable(m.Version) {
+		return appReleaseManifest{}, errors.New("неверные данные переносного выпуска XProxy")
+	}
+	verified, err := readAppGitHubRelease(ctx, c, t, m.Version)
+	if err != nil {
+		return appReleaseManifest{}, err
+	}
+	if verified != m {
+		return appReleaseManifest{}, errors.New("данные выпуска XProxy не совпали с официальным выпуском GitHub")
+	}
+	return verified, nil
+}
+
+func checkAppGitHubPortableRelease(ctx context.Context, c *http.Client, t appUpdateTrust, current string) (*appRelease, error) {
+	cv, ok := parseAppReleaseVersion(current)
+	if !ok || !appReleaseIsGitHubPortable(current) || !appUpdateRepoPattern.MatchString(t.repo) {
+		return nil, errors.New("не определена текущая версия или источник обновления XProxy")
+	}
+	var raw bytes.Buffer
+	if err := appUpdateRequest(ctx, c, "https://api.github.com/repos/"+t.repo+"/releases?per_page=30", &raw, 2<<20); err != nil {
+		return nil, err
+	}
+	var releases []appGitHubRelease
+	if err := json.Unmarshal(raw.Bytes(), &releases); err != nil {
+		return nil, errors.New("не удалось прочитать список выпусков")
+	}
+	latest := current
+	var chosen *appGitHubRelease
+	duplicate := false
+	for i := range releases {
+		r := &releases[i]
+		version := strings.TrimPrefix(r.Tag, "v")
+		v, valid := parseAppReleaseVersion(version)
+		if !valid || r.Tag != "v"+version || !appReleaseIsGitHubPortable(version) || r.Draft ||
+			r.Prerelease != (v[3] != 1_000_000_000) || cv[3] == 1_000_000_000 && r.Prerelease || !appIsNewer(version, current) {
+			continue
+		}
+		if version == latest && chosen != nil {
+			duplicate = true
+		} else if appIsNewer(version, latest) {
+			latest, chosen, duplicate = version, r, false
+		}
+	}
+	if chosen == nil {
+		return nil, nil
+	}
+	if duplicate {
+		return nil, errors.New("GitHub вернул неоднозначный выпуск XProxy")
+	}
+	// Do not silently downgrade to an intermediate version when the newest
+	// advertised release is incomplete or has no usable GitHub checksum.
+	m, err := appGitHubPortableManifest(t, *chosen, latest)
+	if err != nil {
+		return nil, err
+	}
+	manifest, err := json.Marshal(m)
+	if err != nil {
+		return nil, err
+	}
+	return &appRelease{appReleaseManifest: m, tag: chosen.Tag, manifest: manifest}, nil
 }
