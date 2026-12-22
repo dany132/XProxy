@@ -33,29 +33,18 @@ function Write-CleanupResult([int]$status,[string]$details) {
     }
 }
 
-function Wait-CleanupConsole {
-    if ($xcWait -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected) {
-        try {
-            [Console]::WriteLine('Нажмите любую клавишу, чтобы закрыть окно.')
-            [void][Console]::ReadKey($true)
-        } catch { }
-    }
-}
-
 # BEGIN CLEANUP SELF STAGE
 #~ Scope these actions to the stage this invocation created, never old stages.
 #~ Ordinary users cannot modify any ancestor or leaf after these ACL checks.
-function Remove-VerifiedCleanupStage([string]$programFiles,[string]$root,[string]$stage,
+function Remove-VerifiedCleanupStage([string]$programData,[string]$stage,
     [array]$files,[string]$reportHash,[string]$dirSDDL,[string]$fileSDDL,[string]$reportSDDL) {
-    if ($root -cne [IO.Path]::Combine($programFiles,'XProxyCleanup') -or
-        [IO.Path]::GetDirectoryName($stage) -cne $root -or
-        [IO.Path]::GetFileName($stage) -cnotmatch '^stage-[0-9a-f]{32}$' -or
+    if ([IO.Path]::GetDirectoryName($stage) -cne $programData -or
+        [IO.Path]::GetFileName($stage) -cnotmatch '^XProxyCleanup-stage-[0-9a-f]{32}$' -or
         $files.Count -ne 5 -or $reportHash -cnotmatch '^[0-9a-f]{64}$') {
         throw 'Cleanup stage changed.'
     }
     Assert-OrdinaryDirectoryTree $stage
-    Assert-WindowsProgramFilesACL $programFiles
-    Assert-ExactACL $root $true $dirSDDL
+    Assert-CleanupParents $programData
     Assert-ExactACL $stage $true $dirSDDL
 
     $expected = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -88,9 +77,6 @@ function Remove-VerifiedCleanupStage([string]$programFiles,[string]$root,[string
     foreach ($f in $files) { [IO.File]::Delete([IO.Path]::Combine($stage,$f.Target)) }
     [IO.File]::Delete($report)
     [IO.Directory]::Delete($stage,$false)
-    #~ Leaving a common root with earlier reports or concurrent stages is
-    #~ expected. A non-recursive removal can succeed only when it is empty.
-    try { [IO.Directory]::Delete($root,$false) } catch { }
 }
 
 function Finish-CleanupStage([int]$exitCode,[string]$details,[string]$report,[scriptblock]$removeArtifacts) {
@@ -117,6 +103,7 @@ function Finish-CleanupStage([int]$exitCode,[string]$details,[string]$report,[sc
 }
 # END CLEANUP SELF STAGE
 
+$anchor = [Collections.Generic.List[Microsoft.Win32.SafeHandles.SafeFileHandle]]::new()
 try {
     if (-not [Environment]::Is64BitProcess -or -not $xcBatchPath) { throw 'Use the official signed XProxy cleanup BAT for Windows x64.' }
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -128,8 +115,10 @@ try {
         [IO.Path]::GetExtension($batPath) -ine '.bat') { throw 'Use an ordinary local Windows BAT file.' }
     $source = [IO.Path]::GetDirectoryName($batPath)
     $programFiles = [IO.Path]::GetFullPath([Environment]::GetFolderPath('ProgramFiles'))
-    $dirSDDL = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
-    $fileSDDL = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)'
+    $programData = [IO.Path]::GetFullPath([Environment]::GetFolderPath('CommonApplicationData'))
+    if ([IO.Path]::GetPathRoot($programData) -ine [IO.Path]::GetPathRoot($programFiles)) { throw 'Unexpected ProgramData volume.' }
+    $dirSDDL = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+    $fileSDDL = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)'
     $accessOwner = [Security.AccessControl.AccessControlSections]::Access -bor [Security.AccessControl.AccessControlSections]::Owner
     $dirACL = [Security.AccessControl.DirectorySecurity]::new()
     $dirACL.SetSecurityDescriptorSddlForm($dirSDDL, $accessOwner)
@@ -150,27 +139,23 @@ try {
         }
     }
 
-    function Assert-WindowsProgramFilesACL([string]$path) {
-        #~ The protected child alone cannot protect against a writable parent.
-        #~ Allow Windows' standard owners and only trusted administrators,
-        #~ LocalSystem or TrustedInstaller to manipulate this parent.
+    function Assert-CleanupParents([string]$path) {
         $trusted = @('S-1-5-32-544','S-1-5-18','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
         $p = [IO.DirectoryInfo]::new($path)
         $first = $true
         while ($p) {
-            $acl = [IO.Directory]::GetAccessControl($p.FullName, $accessOwner)
-            if ($trusted -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) {
-                throw 'The Windows program directory does not have a trusted owner.'
-            }
-            $danger = [int64]0x100D0040 # GENERIC_ALL | WRITE_DAC | WRITE_OWNER | DELETE_CHILD | DELETE
-            if ($first) { $danger = $danger -bor 0x40000116 } # GENERIC_WRITE and direct file/dir writes
-            foreach ($ace in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
-                if ($ace.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and
-                    -not ($ace.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
-                    (([int64]$ace.FileSystemRights -band $danger) -ne 0) -and
-                    $trusted -notcontains $ace.IdentityReference.Value) {
-                    throw 'The Windows program directory permits unexpected writes. Cleanup cancelled.'
-                }
+            $acl = [Security.AccessControl.RawSecurityDescriptor]::new(
+                ([IO.Directory]::GetAccessControl($p.FullName,$accessOwner)).GetSecurityDescriptorBinaryForm(),0)
+            if (!$acl.Owner -or !$acl.DiscretionaryAcl -or $trusted -notcontains $acl.Owner.Value) { throw 'Unexpected ProgramData owner.' }
+            $mask = 0x500d0150
+            if ($first) { $mask = $mask -bor 6 }
+            foreach ($ace in $acl.DiscretionaryAcl) {
+                if ($ace -isnot [Security.AccessControl.CommonAce]) { throw 'Unexpected ProgramData ACL.' }
+                if ($ace.AceQualifier -cne 'AccessAllowed' -or ([int]$ace.AceFlags -band 8) -or
+                    ($ace.AccessMask -band $mask) -eq 0 -or $trusted -contains $ace.SecurityIdentifier.Value) { continue }
+                if ($first -and $ace.AccessMask -eq 0x116 -and [int]$ace.AceFlags -eq 2 -and
+                    $ace.SecurityIdentifier.Value -ceq 'S-1-5-32-545') { continue }
+                throw 'Unexpected ProgramData ACL.'
             }
             $first = $false
             $p = $p.Parent
@@ -210,6 +195,26 @@ try {
         [bool],[type[]]@([IntPtr],[IntPtr]),$call,$unicode)
     $m.SetImplementationFlags($m.GetMethodImplementationFlags() -bor [Reflection.MethodImplAttributes]::PreserveSig)
     $native = $type.CreateType()
+
+    #~ Hold the stock Microsoft child and each parent against rename/delete.
+    #~ ProgramData stays nonempty and cannot acquire a reparse point.
+    function Hold-CleanupAnchor([string]$path) {
+        $dirs = [Collections.Generic.Stack[string]]::new()
+        for ($d = [IO.DirectoryInfo]::new($path); $d; $d = $d.Parent) { $dirs.Push($d.FullName) }
+        $info = [Runtime.InteropServices.Marshal]::AllocHGlobal(52)
+        try {
+            foreach ($item in $dirs) {
+                $h = $native::CreateFile($item,0x81,3,[IntPtr]::Zero,3,0x02200000,[IntPtr]::Zero)
+                $safe = [Microsoft.Win32.SafeHandles.SafeFileHandle]::new($h,$true)
+                $anchor.Add($safe)
+                if ($safe.IsInvalid -or -not $native::GetFileInformationByHandle($h,$info) -or
+                    ([Runtime.InteropServices.Marshal]::ReadInt32($info,0) -band 0x450) -ne 0x10) {
+                    throw 'ProgramData directory is missing or redirected.'
+                }
+            }
+        } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($info) }
+    }
+
 
     function Get-CleanupSHA([byte[]]$bytes) {
         $sha = [Security.Cryptography.SHA256]::Create()
@@ -294,8 +299,9 @@ try {
 @@XPROXY_FILES@@
     )
     Assert-OrdinaryDirectoryTree $source
-    Assert-OrdinaryDirectoryTree $programFiles
-    Assert-WindowsProgramFilesACL $programFiles
+    Assert-OrdinaryDirectoryTree $programData
+    Hold-CleanupAnchor ([IO.Path]::Combine($programData,'Microsoft'))
+    Assert-CleanupParents $programData
     $payload = @{}
     #~ Authenticate the compressed frame before inflation and all five members
     #~ before creating any directory. There are no archive paths to extract.
@@ -316,11 +322,7 @@ try {
         }
         if ($gzip.ReadByte() -ne -1) { throw 'Unexpected extra embedded cleanup data.' }
     } finally { $reader.Dispose(); $gzip.Dispose(); $payloadStream.Dispose() }
-    $root = [IO.Path]::Combine($programFiles,'XProxyCleanup')
-    if (-not [IO.Directory]::Exists($root)) { [void][IO.Directory]::CreateDirectory($root,$dirACL) }
-    Assert-OrdinaryDirectoryTree $root
-    Assert-ExactACL $root $true $dirSDDL
-    $stage = [IO.Path]::Combine($root,('stage-'+[Guid]::NewGuid().ToString('N')))
+    $stage = [IO.Path]::Combine($programData,('XProxyCleanup-stage-'+[Guid]::NewGuid().ToString('N')))
     if ([IO.Directory]::Exists($stage) -or [IO.File]::Exists($stage)) { throw 'A unique cleanup stage already exists.' }
     [void][IO.Directory]::CreateDirectory($stage,$dirACL)
     Assert-OrdinaryDirectoryTree $stage
@@ -338,7 +340,6 @@ try {
         Assert-Bytes (Read-OrdinaryFile $p $f.Length $f.Length) $f.Length $f.Hash
     }
     $helper = [IO.Path]::Combine($stage,'XProxyCleanup.exe')
-    [Console]::WriteLine('XProxy protected cleanup stage: '+$stage)
     #~ No shell association, path search or user-module cmdlet is involved in
     #~ executing the authenticated, protected helper under this elevated token.
     $start = [Diagnostics.ProcessStartInfo]::new()
@@ -352,7 +353,7 @@ try {
     finally { $run.Dispose() }
 
     $report = [IO.Path]::Combine($stage,'cleanup-report.txt')
-    $reportSDDL = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)'
+    $reportSDDL = $fileSDDL
     $reportHash = ''
     $details = ''
     if ([IO.File]::Exists($report)) {
@@ -364,13 +365,15 @@ try {
         } catch { }
     }
     $exitCode = Finish-CleanupStage $exitCode $details $report {
-        Remove-VerifiedCleanupStage $programFiles $root $stage $files $reportHash $dirSDDL $fileSDDL $reportSDDL
+        Remove-VerifiedCleanupStage $programData $stage $files $reportHash $dirSDDL $fileSDDL $reportSDDL
     }
-    Wait-CleanupConsole
+    if ([IO.Directory]::Exists([IO.Path]::Combine($programFiles,'XProxyCleanup')) -or
+        [IO.Directory]::Exists([IO.Path]::Combine($programFiles,'XProxyLegacyVendorCleanup'))) {
+        Write-CleanupLine 'Прежние служебные папки в Program Files сохранены: их содержимое не проверено.'
+    }
     exit $exitCode
 } catch {
-    [Console]::Error.WriteLine('XProxy cleanup was not started or could not finish: '+$_.Exception.Message)
+    [Console]::Error.WriteLine('Очистка не запущена: не подтверждены временная папка или данные BAT.')
     Write-CleanupResult 2 ''
-    Wait-CleanupConsole
     exit 2
-}
+} finally { foreach ($h in $anchor) { $h.Dispose() } }

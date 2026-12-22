@@ -326,15 +326,7 @@ func appSpecialNDISTrustedStage() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	root := filepath.Join(filepath.Dir(base), "XProxyCleanup")
-	dir := filepath.Dir(ownExe)
-	if !strings.EqualFold(filepath.Dir(dir), root) || !appUpdateStagePattern.MatchString(filepath.Base(dir)) ||
-		!strings.EqualFold(filepath.Base(ownExe), "XProxyCleanup.exe") ||
-		appUpdateProtectedDir(root, false) != nil || appUpdateProtectedDir(dir, false) != nil ||
-		appUpdateVerifyPortableFile(ownExe) != nil {
-		return "", errors.New("Не подтверждён защищённый помощник специального BAT")
-	}
-	return dir, nil
+	return appLegacyCleanupVerifyOrigin(base, ownExe)
 }
 
 func appSpecialNDISSystemTool(tool string) (string, error) {

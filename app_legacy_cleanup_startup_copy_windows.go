@@ -74,13 +74,13 @@ func appLegacyCleanupCurrentStartupProof(base, stage string) appSetupProof {
 	// appLegacyCleanupDispatch already authenticated both the binary and the
 	// special role before supplying this stage. Recheck the receipt paths;
 	// these are public signed metadata, not arbitrary binaries.
-	root := filepath.Join(filepath.Dir(base), appLegacyCleanupRootName)
-	if !strings.EqualFold(filepath.Dir(stage), root) || !appUpdateStagePattern.MatchString(filepath.Base(stage)) ||
-		appUpdateProtectedDir(root, false) != nil || appUpdateProtectedDir(stage, false) != nil {
+	closeStage, err := appLegacyCleanupHoldStage(base, stage)
+	if err != nil {
 		return appSetupProof{}
 	}
+	defer closeStage()
 	manifest, sig := filepath.Join(stage, appUpdateManifestAsset), filepath.Join(stage, appUpdateSignatureAsset)
-	if appUpdateVerifyPortableFile(manifest) != nil || appUpdateVerifyPortableFile(sig) != nil {
+	if appLegacyCleanupVerifyPrivateFile(manifest) != nil || appLegacyCleanupVerifyPrivateFile(sig) != nil {
 		return appSetupProof{}
 	}
 	raw, e1 := appUpdateReadLocal(manifest, appUpdateMaxManifest)

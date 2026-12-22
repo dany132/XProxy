@@ -19,7 +19,6 @@ import (
 
 const (
 	appLegacyCleanupFlag       = "--xproxy-legacy-cleanup"
-	appLegacyCleanupRootName   = "XProxyCleanup"
 	appLegacyCleanupExeName    = "XProxyCleanup.exe"
 	appLegacyCleanupReportName = "cleanup-report.txt"
 	appLegacyCleanupRoleAsset  = "xproxy-cleanup-authorization-windows-amd64.json"
@@ -80,42 +79,59 @@ func appLegacyCleanupOnlyPlan(args []string) (bool, error) {
 }
 
 func appLegacyCleanupVerifyOrigin(base, exe string) (string, error) {
-	root := filepath.Join(filepath.Dir(base), appLegacyCleanupRootName)
-	stage := filepath.Dir(exe)
-	if !strings.EqualFold(filepath.Dir(stage), root) || !appUpdateStagePattern.MatchString(filepath.Base(stage)) ||
-		!strings.EqualFold(filepath.Base(exe), appLegacyCleanupExeName) ||
-		appUpdateProtectedDir(root, false) != nil || appUpdateProtectedDir(stage, false) != nil {
-		return "", errors.New("Запускайте специальную очистку только из проверенной папки, созданной её BAT")
+	stage, closeStage, err := appLegacyCleanupHoldOrigin(base, exe)
+	if err == nil {
+		closeStage()
 	}
+	return stage, err
+}
+
+func appLegacyCleanupHoldOrigin(base, exe string) (string, func(), error) {
+	stage := filepath.Dir(exe)
+	if filepath.Base(exe) != appLegacyCleanupExeName {
+		return "", nil, errLegacyCleanupStageUnsafe
+	}
+	closeStage, err := appLegacyCleanupHoldStage(base, stage)
+	if err != nil {
+		return "", nil, err
+	}
+	if err := appLegacyCleanupVerifyEnvelope(exe, stage); err != nil {
+		closeStage()
+		return "", nil, err
+	}
+	return stage, closeStage, nil
+}
+
+func appLegacyCleanupVerifyEnvelope(exe, stage string) error {
 	manifest, sig := filepath.Join(stage, appUpdateManifestAsset), filepath.Join(stage, appUpdateSignatureAsset)
 	role, roleSig := filepath.Join(stage, appLegacyCleanupRoleAsset), filepath.Join(stage, appLegacyCleanupRoleAsset+".sig")
 	for _, f := range []string{exe, manifest, sig, role, roleSig} {
-		if err := appUpdateVerifyPortableFile(f); err != nil {
-			return "", errors.New("Файл специальной очистки или его подпись не защищены")
+		if err := appLegacyCleanupVerifyPrivateFile(f); err != nil {
+			return errors.New("Файл специальной очистки или его подпись не защищены")
 		}
 	}
 	m, err := appUpdateReadLocal(manifest, appUpdateMaxManifest)
 	if err != nil {
-		return "", err
+		return err
 	}
 	s, err := appUpdateReadLocal(sig, 256)
 	if err != nil {
-		return "", err
+		return err
 	}
 	proof, err := appSetupVerifyFileProof(exe, appSetupProof{m, s})
 	if err != nil || proof.Version != appVersion {
-		return "", errors.New("Подпись и версия специального инструмента очистки не подтверждены")
+		return errors.New("Подпись и версия специального инструмента очистки не подтверждены")
 	}
 	trust, err := configuredAppUpdate()
 	if err != nil {
-		return "", err
+		return err
 	}
 	rawRole, e1 := appUpdateReadLocal(role, appUpdateMaxManifest)
 	roleSignature, e2 := appUpdateReadLocal(roleSig, 256)
 	if e1 != nil || e2 != nil || appLegacyCleanupVerifyRole(trust, proof, rawRole, roleSignature) != nil {
-		return "", errors.New("Специальное разрешение подписанного инструмента очистки не подтверждено")
+		return errors.New("Специальное разрешение подписанного инструмента очистки не подтверждено")
 	}
-	return stage, nil
+	return nil
 }
 
 func appLegacyCleanupSetupSnapshot(base string) (appLegacyCleanupSetupPlan, error) {
@@ -699,10 +715,11 @@ func appLegacyCleanupDispatch(args []string) int {
 	if err != nil {
 		return 2
 	}
-	stage, err := appLegacyCleanupVerifyOrigin(base, ownExe)
+	stage, closeStage, err := appLegacyCleanupHoldOrigin(base, ownExe)
 	if err != nil {
 		return 2
 	}
+	defer closeStage()
 	only, argErr := appLegacyCleanupOnlyPlan(args)
 	// Reserve the private report before any effect, never overwrite a file
 	// supplied by a prior run. The trusted BAT uses a fresh random stage.

@@ -388,3 +388,42 @@ func TestAppLegacyCleanupKnownRetainedSeparatesPartialFromIntentionalKeeps(t *te
 		})
 	}
 }
+
+func TestCleanupProgramDataStageScope(t *testing.T) {
+	const data = `C:\ProgramData`
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{data + `\XProxyCleanup-stage-0123456789abcdef0123456789abcdef`, true},
+		{`C:\Program Files\XProxyCleanup\stage-0123456789abcdef0123456789abcdef`, false},
+		{data + `\XProxyCleanup-stage-0123456789abcdef0123456789abcdef:stream`, false},
+		{data + `\elsewhere\XProxyCleanup-stage-0123456789abcdef0123456789abcdef`, false},
+		{data + `\XProxyCleanup-stage-0123456789abcdef0123456789abcdef\..`, false},
+	} {
+		if got := appLegacyCleanupStagePath(data, tc.path); got != tc.want {
+			t.Errorf("%s: allowed = %v; want %v", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestCleanupProgramDataACLOnlyAllowsStockCreate(t *testing.T) {
+	users := []byte{1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 33, 2, 0, 0}
+	for _, tc := range []struct {
+		mask  uint32
+		flags byte
+		want  bool
+	}{
+		{0x1200a9, 0, true}, {0x116, 2, true}, {0x116, 0, false},
+		{0x40, 2, false}, {0x10000, 2, false}, {0x40000, 2, false}, {0x80000, 2, false},
+	} {
+		acl := make([]byte, 16+len(users))
+		acl[0], acl[4], acl[9], acl[10] = 2, 1, tc.flags, byte(8+len(users))
+		binary.LittleEndian.PutUint16(acl[2:4], uint16(len(acl)))
+		binary.LittleEndian.PutUint32(acl[12:16], tc.mask)
+		copy(acl[16:], users)
+		if got := appLegacyCleanupProgramDataACL(acl); got != tc.want {
+			t.Errorf("%x/%x: allowed = %v; want %v", tc.mask, tc.flags, got, tc.want)
+		}
+	}
+}

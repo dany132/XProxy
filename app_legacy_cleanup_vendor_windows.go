@@ -18,7 +18,6 @@ import (
 	"unsafe"
 )
 
-const legacyVendorDirectory = "XProxyLegacyVendorCleanup"
 const legacyVendorLogName = "ProxiFyre-uninstall.log"
 const legacyVendorPrivateLogs = "private-logs"
 
@@ -447,12 +446,8 @@ func legacyProxiPayload(ctx context.Context, p legacyProxiPackageFile) ([]byte, 
 }
 
 func legacyVendorStage() (string, error) {
-	base, err := appUpdateBasePath()
+	root, err := appSpecialNDISTrustedStage()
 	if err != nil {
-		return "", err
-	}
-	root := filepath.Join(filepath.Dir(base), legacyVendorDirectory)
-	if err := appUpdateProtectedDir(root, true); err != nil {
 		return "", err
 	}
 	var token [16]byte
@@ -493,6 +488,7 @@ func legacyProxiPrepare(ctx context.Context, key string) (func(context.Context, 
 	name, _, _, _ := p.spec()
 	path := filepath.Join(dir, name)
 	logDir := filepath.Join(dir, legacyVendorPrivateLogs)
+	var discardLog bool
 	cleanup := func() {
 		if appUpdateProtectedDir(dir, false) != nil {
 			return
@@ -501,6 +497,12 @@ func legacyProxiPrepare(ctx context.Context, key string) (func(context.Context, 
 			_ = os.Remove(path)
 		}
 		if filterUpdatePrivateDir(logDir, false) == nil {
+			if discardLog {
+				log := filepath.Join(logDir, legacyVendorLogName)
+				if appFullUninstallCorePrivate(log, false) {
+					_ = os.Remove(log) // Only the explicitly selected vendor log.
+				}
+			}
 			_ = os.Remove(logDir) // Remove only an empty private directory; preserve diagnostic logs.
 		}
 		_ = os.Remove(dir) // Never recursively delete diagnostic data or third-party files.
@@ -524,7 +526,9 @@ func legacyProxiPrepare(ctx context.Context, key string) (func(context.Context, 
 		if actual != key {
 			return false, nil, errors.New("Подготовленный пакет ProxiFyre не соответствует проверенной установке")
 		}
-		return legacyProxiRemoveStaged(ctx, proof, dir)
+		reboot, notes, err := legacyProxiRemoveStaged(ctx, proof, dir)
+		discardLog = err == nil && !reboot
+		return reboot, notes, err
 	}, cleanup, nil
 }
 
@@ -537,7 +541,7 @@ func legacyProxiVerifyStaged(p legacyProxiPackageFile, dir string) error {
 }
 
 func legacyProxiOpenStaged(p legacyProxiPackageFile, dir string) (func(), error) {
-	if appUpdateProtectedDir(filepath.Dir(dir), false) != nil || appUpdateProtectedDir(dir, false) != nil {
+	if filterUpdatePrivateDir(filepath.Dir(dir), false) != nil || appUpdateProtectedDir(dir, false) != nil {
 		return nil, errors.New("Не подтверждён защищённый каталог пакета ProxiFyre")
 	}
 	name, _, digest, size := p.spec()

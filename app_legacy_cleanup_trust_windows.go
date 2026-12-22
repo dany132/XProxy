@@ -5,16 +5,127 @@ package main
 import (
 	"bytes"
 	"crypto/ed25519"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"unicode"
 	"unsafe"
 )
+
+const cleanupPrivateFileSDDL = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)"
+
+var appLegacyCleanupStagePattern = regexp.MustCompile("^XProxyCleanup-stage-[a-f0-9]{32}$")
+var errLegacyCleanupStageUnsafe = errors.New("Не подтверждена безопасная временная папка очистки в ProgramData")
+
+func appLegacyCleanupStagePath(data, stage string) bool {
+	return appFullUninstallCorePathValid(data) && appFullUninstallCorePathValid(stage) &&
+		strings.EqualFold(filepath.Dir(stage), data) && appLegacyCleanupStagePattern.MatchString(filepath.Base(stage))
+}
+
+func appLegacyCleanupProgramDataACL(acl []byte) bool {
+	if len(acl) < 8 {
+		return false
+	}
+	n := int(binary.LittleEndian.Uint16(acl[4:6]))
+	for off, i := 8, 0; i < n; i++ {
+		if off > len(acl)-8 {
+			return false
+		}
+		p := acl[off:]
+		size := int(binary.LittleEndian.Uint16(p[2:4]))
+		if size < 16 || size > len(p) || p[0] > 1 {
+			return false
+		}
+		off += size
+		mask := binary.LittleEndian.Uint32(p[4:8])
+		if p[0] == 1 || p[1]&8 != 0 || mask&0x500d0156 == 0 || appSetupTrustedSID(uintptr(unsafe.Pointer(&p[8]))) {
+			continue
+		}
+		// Exact stock BUILTIN Users grant. It cannot remove a child or
+		// rewrite this directory's ACL. The held Microsoft child keeps
+		// ProgramData nonempty, so the grant cannot turn it into a junction.
+		bu := []byte{1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 33, 2, 0, 0}
+		if p[1] != 2 || mask != 0x116 || !bytes.Equal(p[8:size], bu) {
+			return false
+		}
+	}
+	return true
+}
+
+// Hold a real, ordinary Microsoft child and every ancestor until the
+// elevated caller is done. NTFS cannot attach a reparse point to a
+// nonempty directory, and the held child cannot be renamed or removed.
+func appLegacyCleanupHoldStage(base, stage string) (func(), error) {
+	if !appLegacyCleanupStagePattern.MatchString(filepath.Base(stage)) {
+		return nil, errLegacyCleanupStageUnsafe
+	}
+	data, err := legacyProgramData()
+	if err != nil || !appLegacyCleanupStagePath(data, stage) ||
+		!strings.EqualFold(filepath.VolumeName(data), filepath.VolumeName(base)) {
+		return nil, errLegacyCleanupStageUnsafe
+	}
+	root := filepath.VolumeName(data) + "\\"
+	drive, _, _ := kernel.NewProc("GetDriveTypeW").Call(uintptr(unsafe.Pointer(utf(root))))
+	if drive != 3 {
+		return nil, errLegacyCleanupStageUnsafe
+	}
+	anchor, err := profileOpenDirectoryChain(filepath.Join(data, "Microsoft"))
+	if err != nil {
+		return nil, errLegacyCleanupStageUnsafe
+	}
+	fail := func() (func(), error) { anchor(); return nil, errLegacyCleanupStageUnsafe }
+	for p := filepath.Dir(data); ; p = filepath.Dir(p) {
+		if appSetupCommonDirectoryACL(p, false) != nil {
+			return fail()
+		}
+		if filepath.Dir(p) == p {
+			break
+		}
+	}
+	h, _, releaseData, err := appFullUninstallCoreOpenAccess(data, true, false, true, false)
+	if err != nil {
+		return fail()
+	}
+	defer releaseData()
+	sd, err := bootstrapRootSecurity(h)
+	if err != nil {
+		return fail()
+	}
+	owner, acl, _ := appUpdateACLParts(sd)
+	safe := appSetupTrustedSID(owner) && appLegacyCleanupProgramDataACL(acl)
+	kernel.NewProc("LocalFree").Call(sd)
+	if !safe || filterUpdatePrivateDir(stage, false) != nil {
+		return fail()
+	}
+	releaseStage, err := profileOpenDirectoryChain(stage)
+	if err != nil {
+		return fail()
+	}
+	return func() { releaseStage(); anchor() }, nil
+}
+
+func appLegacyCleanupVerifyPrivateFile(path string) error {
+	var sd uintptr
+	ok, _, err := appUpdateSecurity.NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW").Call(
+		uintptr(unsafe.Pointer(utf(cleanupPrivateFileSDDL))), 1, uintptr(unsafe.Pointer(&sd)), 0)
+	if ok == 0 || sd == 0 {
+		return err
+	}
+	defer kernel.NewProc("LocalFree").Call(sd)
+	h, err := syscall.CreateFile(utf(path), 0x20080, syscall.FILE_SHARE_READ, nil, syscall.OPEN_EXISTING, syscall.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return err
+	}
+	defer syscall.CloseHandle(h)
+	return appUpdateValidatePortableFileHandle(h, sd)
+}
 
 type appLegacyCleanupRole struct {
 	Format  int    `json:"format"`
@@ -50,10 +161,9 @@ func appLegacyCleanupVerifyRole(trust appUpdateTrust, payload appReleaseManifest
 }
 
 func appLegacyCleanupCreatePrivateReport(path string) (*os.File, error) {
-	const private = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)"
 	var sd uintptr
 	ok, _, err := appUpdateSecurity.NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW").Call(
-		uintptr(unsafe.Pointer(utf(private))), 1, uintptr(unsafe.Pointer(&sd)), 0)
+		uintptr(unsafe.Pointer(utf(cleanupPrivateFileSDDL))), 1, uintptr(unsafe.Pointer(&sd)), 0)
 	if ok == 0 || sd == 0 {
 		return nil, errors.New("не удалось подтвердить ограниченные права файла отчёта")
 	}

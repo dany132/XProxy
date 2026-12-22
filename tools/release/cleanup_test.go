@@ -153,14 +153,13 @@ func TestCleanupBATPreservesUpdaterAndPinsAllInputs(t *testing.T) {
 	_, right, ok := strings.Cut(w, "$cmd=")
 	expr, _, end := strings.Cut(right, ";$enc=")
 	if !ok || !end || len(expr) < 2 || expr[0] != 0x27 || expr[len(expr)-1] != 0x27 ||
-		strings.Count(expr, "'+$a+'") != 1 || strings.Count(expr, "'+$d+'") != 1 || strings.Count(expr, "'+$v+'") != 1 ||
+		strings.Count(expr, "'+$a+'") != 1 || strings.Count(expr, "'+$d+'") != 1 ||
 		!strings.Contains(w, "$xcBatchPath.Length -gt 520") || !strings.Contains(w, "$ps.Length -gt 520") ||
 		!strings.Contains(w, flags) || !strings.Contains(w, "$enc.Length -gt 28000") {
 		t.Fatal("cannot prove size for the actual UAC loader and both path limits")
 	}
 	expr = strings.Replace(expr, "'+$a+'", strings.Repeat("A", base64Length(2*maxSourceCodeUnits)), 1)
 	expr = strings.Replace(expr, "'+$d+'", strings.Repeat("A", base64Length(compressed.Len())), 1)
-	expr = strings.Replace(expr, "'+$v+'", "1", 1)
 	exactLoader := strings.ReplaceAll(expr[1:len(expr)-1], "''", "'")
 	required := base64Length(2 * len(exactLoader))
 	fullCommand := required + len(flags) + maxSystemExeCodeUnits + 4 // quotes, separator, final NUL
@@ -343,7 +342,7 @@ func TestSetupOnlyCleanupRequiresPrivateApplicationAndExactPublicAssets(t *testi
 	}
 }
 
-func TestCleanupBATReportsTrustedOutcomeWithoutPausingPipes(t *testing.T) {
+func TestCleanupBATReportsTrustedOutcomeWithoutPausing(t *testing.T) {
 	plan, _, key := cleanupFixture(t)
 	bat, err := buildCleanupBAT(plan, key)
 	if err != nil {
@@ -359,14 +358,14 @@ func TestCleanupBATReportsTrustedOutcomeWithoutPausingPipes(t *testing.T) {
 		t.Fatal("missing cleanup stage boundary")
 	}
 	for _, source := range []string{string(stage), string(prefix[:start])} {
-		if !strings.Contains(source, "[Console]::IsInputRedirected") ||
-			!strings.Contains(source, "[Console]::IsOutputRedirected") || !strings.Contains(source, "[Console]::ReadKey($true)") {
-			t.Fatal("completion must wait on an interactive console only")
+		if strings.Contains(source, "ReadKey(") || strings.Contains(source, "Wait-CleanupConsole") ||
+			strings.Contains(strings.ToLower(source), "pause") {
+			t.Fatal("manual cleanup must exit without waiting for any key")
 		}
 	}
 	for _, required := range []string{
 		"Assert-ExactACL $report $false $reportSDDL",
-		"$reportSDDL = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)'",
+		"$reportSDDL = $fileSDDL",
 		"Read-OrdinaryFile $report 1 65536",
 		"if ($exitCode -eq 0 -and -not (Test-CleanupSuccessProfile $details)) {",
 		`'\AПрофили XProxy: (удалены|не найдены)\.\r?\n'`,
@@ -397,12 +396,12 @@ func TestCleanupBATSelfStageRunsOnlyAfterVerifiedHelperExit(t *testing.T) {
 		"$run.WaitForExit(); $exitCode = $run.ExitCode",
 		"$reportHash = Get-CleanupSHA $reportBytes",
 		"$exitCode = Finish-CleanupStage $exitCode $details $report {",
-		"Remove-VerifiedCleanupStage $programFiles $root $stage $files $reportHash",
-		"    Wait-CleanupConsole\n    exit $exitCode",
+		"Remove-VerifiedCleanupStage $programData $stage $files $reportHash",
+		"    exit $exitCode",
 	} {
 		i := strings.LastIndex(s, required)
 		if i <= last {
-			t.Fatalf("helper exit, bounded verified report, self-cleanup and pause must be ordered: %q", required)
+			t.Fatalf("helper exit, bounded verified report, self-cleanup and exit must be ordered: %q", required)
 		}
 		last = i
 	}
@@ -413,15 +412,17 @@ func TestCleanupBATSelfStageRunsOnlyAfterVerifiedHelperExit(t *testing.T) {
 		"Assert-Bytes (Read-OrdinaryFile $p $f.Length $f.Length) $f.Length $f.Hash",
 		"(Get-CleanupSHA (Read-OrdinaryFile $report 1 65536)) -cne $reportHash",
 		"[IO.Directory]::Delete($stage,$false)",
-		"[IO.Directory]::Delete($root,$false)",
+		"Hold-CleanupAnchor ([IO.Path]::Combine($programData,'Microsoft'))",
+		"$stage = [IO.Path]::Combine($programData,('XProxyCleanup-stage-'+",
 	} {
 		if !strings.Contains(s, required) {
 			t.Fatalf("missing scoped cleanup check: %q", required)
 		}
 	}
-	found := bytes.Index(prefix, []byte(cleanupCRLF+cleanupStageBegin+cleanupCRLF))
-	if found < 0 || !strings.Contains(string(prefix[:found]), "if($rc -ne 0){[Console]::WriteLine('Administrator report location (if retained):") {
-		t.Fatal("successful elevated cleanup must not print a report location that was removed")
+	if strings.Contains(s, "[IO.Directory]::CreateDirectory($root") ||
+		strings.Contains(s, "[IO.Directory]::Delete($programData") ||
+		strings.Contains(s, "Remove-Item") || strings.Contains(s, "GetTempPath") {
+		t.Fatal("the BAT may touch only its protected stage, never Program Files or the shared ProgramData root")
 	}
 }
 
@@ -458,7 +459,7 @@ Set-StrictMode -Version 2
 function Assert-OrdinaryDirectoryTree([string]$path) {
     if (-not [IO.Directory]::Exists($path)) { throw 'missing fixture directory' }
 }
-function Assert-WindowsProgramFilesACL([string]$path) { }
+function Assert-CleanupParents([string]$path) { }
 function Assert-ExactACL([string]$path,[bool]$dir,[string]$sddl) { }
 function Get-CleanupSHA([byte[]]$data) {
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -478,9 +479,8 @@ function Write-CleanupLine([string]$line) { }
 function Assert-Fixture([bool]$good,[string]$message) { if (-not $good) { throw $message } }
 
 foreach ($case in @('ok','shared-root','worker-failed','fake-success','duplicate-profile','reboot-pending','unexpected','changed-member','changed-report')) {
-    $tempProgramFiles = [IO.Path]::Combine($temp,$case)
-    $root = [IO.Path]::Combine($tempProgramFiles,'XProxyCleanup')
-    $stage = [IO.Path]::Combine($root,'stage-00000000000000000000000000000001')
+    $root = [IO.Path]::Combine($temp,$case)
+    $stage = [IO.Path]::Combine($root,'XProxyCleanup-stage-00000000000000000000000000000001')
     [void][IO.Directory]::CreateDirectory($stage)
     $report = [IO.Path]::Combine($stage,'cleanup-report.txt')
     $payload = [Text.Encoding]::UTF8.GetBytes('inert test file')
@@ -500,7 +500,7 @@ foreach ($case in @('ok','shared-root','worker-failed','fake-success','duplicate
     if ($case -eq 'changed-member') { [IO.File]::WriteAllText([IO.Path]::Combine($stage,'XProxyCleanup.exe'),'modified') }
     if ($case -eq 'changed-report') { [IO.File]::AppendAllText($report,'modified') }
     if ($case -eq 'shared-root') {
-        $other = [IO.Path]::Combine($root,'stage-00000000000000000000000000000002')
+        $other = [IO.Path]::Combine($root,'XProxyCleanup-stage-00000000000000000000000000000002')
         [void][IO.Directory]::CreateDirectory($other)
         [IO.File]::WriteAllText([IO.Path]::Combine($other,'cleanup-report.txt'),'prior report')
     }
@@ -511,11 +511,11 @@ foreach ($case in @('ok','shared-root','worker-failed','fake-success','duplicate
     $rc = Finish-CleanupStage $rc $details $report {
         Assert-Fixture $script:summaryPrinted 'attempted before immutable summary'
         $script:attempts++
-        Remove-VerifiedCleanupStage $tempProgramFiles $root $stage $files $reportHash 'd' 'f' 'r'
+        Remove-VerifiedCleanupStage $root $stage $files $reportHash 'd' 'f' 'r'
     }
     if ($case -eq 'ok' -or $case -eq 'shared-root') {
         Assert-Fixture ($rc -eq 0 -and $script:attempts -eq 1 -and -not [IO.Directory]::Exists($stage)) ('success '+$case)
-        Assert-Fixture ([IO.Directory]::Exists($root) -eq ($case -eq 'shared-root')) ('shared root retention '+$case)
+        Assert-Fixture ([IO.Directory]::Exists($root)) ('shared root retention '+$case)
         if ($case -eq 'shared-root') {
             Assert-Fixture ([IO.File]::ReadAllText([IO.Path]::Combine($other,'cleanup-report.txt')) -ceq 'prior report') 'prior report modified'
         }
