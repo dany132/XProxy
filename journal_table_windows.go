@@ -30,6 +30,12 @@ func classifyJournal(stamp, raw string, failed bool) journalEntry {
 		entry.event = "Ошибка"
 	}
 	switch {
+	case strings.HasPrefix(raw, siteActivityLabel+" → ") && (strings.Contains(raw, " · Маршрут: через прокси") ||
+		strings.Contains(raw, " · Маршрут: напрямую")):
+		entry.event, entry.details, entry.component = "Маршрут выбран", strings.TrimPrefix(raw, siteActivityLabel+" → "), "Xray"
+		if failed {
+			entry.event = "Ошибка маршрута сайта"
+		}
 	case strings.HasSuffix(raw, " · Маршрут: прокси") && strings.Count(raw, " · ") >= 2 && strings.Contains(raw, " → "):
 		entry.event, entry.details, entry.component = "Передано прокси", strings.TrimSuffix(raw, " · Маршрут: прокси"), "Xray"
 	case failed && strings.Contains(raw, " → ") && (strings.Contains(raw, " · TCP · Ошибка: ") || strings.Contains(raw, " · UDP · Ошибка: ")):
@@ -446,7 +452,7 @@ const journalCopyWarning = "В буфер обмена попадёт весь �
 // The live log contains unredacted details and can outlive the application in
 // clipboard history. The caller must receive an explicit Yes before copying.
 func copyJournalAfterConfirmation(entries []journalEntry, ask func(string, uintptr) uintptr, copyToClipboard func(string) error) error {
-	const flags = 0x0004 | 0x0030 | 0x0100 // MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 (No).
+	const flags = 0x0004 | 0x0030 | 0x0100                        // MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 (No).
 	if len(entries) == 0 || ask(journalCopyWarning, flags) != 6 { // IDYES
 		return nil
 	}

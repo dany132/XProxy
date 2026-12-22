@@ -183,3 +183,36 @@ func TestJournalStructuredRender(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSiteJournalNativeFlowAndErrorsOnly(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	before := journalTable
+	h, cleanup := nativeJournalFixture(t, 1000)
+	defer func() { cleanup(); journalTable = before }()
+
+	w := newActivityWriter(nil)
+	writeSiteJournalRoute(w, 1, siteDomainProxyRuleTag, "out-fixture", "tcp", "proxy.example:443")
+	writeSiteJournalRoute(w, 2, siteDirectTag, siteDirectTag, "udp", "[2001:db8::3]:443")
+	writeSiteJournalFailure(w, 2, "connection refused https://private:SomeSecret@target.example/path")
+	pollActivity(&coreRun{activity: w, exitReported: true})
+	entries := journalTable.entries
+	if len(entries) != 3 || entries[0].event != "Маршрут выбран" || entries[1].event != "Маршрут выбран" ||
+		entries[2].event != "Ошибка маршрута сайта" || !entries[2].failed || entries[0].component != "Xray" ||
+		len(entries[0].stamp) != 8 {
+		t.Fatalf("writer→poll→native table misclassified: %+v", entries)
+	}
+	full := textOf(h)
+	for _, s := range []string{"proxy.example:443", "[2001:db8::3]:443", "TCP", "UDP", "через прокси", "напрямую"} {
+		if !strings.Contains(full, s) {
+			t.Fatalf("hidden native journal missing %q in %q", s, full)
+		}
+	}
+	journalTable.errorsOnly = true
+	journalTable.render(h)
+	errorOnly := textOf(h)
+	if strings.Contains(errorOnly, "proxy.example") || strings.Contains(errorOnly, "Маршрут выбран") ||
+		strings.Contains(errorOnly, "SomeSecret") || !strings.Contains(errorOnly, "Ошибка маршрута сайта") {
+		t.Fatalf("errors-only filter changed: %q", errorOnly)
+	}
+}

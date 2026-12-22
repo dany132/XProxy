@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -207,7 +208,7 @@ func TestActivityDiagnosticsAllowlistedSiteRoute(t *testing.T) {
 		t.Fatal("unknown protocol retained stale attribution")
 	}
 	if len(w.events) != 0 {
-		t.Fatal("site route unexpectedly added to unredacted activity feed")
+		t.Fatal("unverified synthetic detour unexpectedly added to the activity feed")
 	}
 }
 
@@ -300,6 +301,172 @@ func TestActivityFailureClassificationAvoidsIDsAndNames(t *testing.T) {
 	} {
 		if got := connectionFailureCode(tt.input); got != tt.code {
 			t.Errorf("%q: code %d, want %d", tt.input, got, tt.code)
+		}
+	}
+}
+
+func writeSiteJournalRoute(w io.Writer, id int, rule, outbound, protocol, destination string) {
+	fmt.Fprintf(w, "2026/12/21 01:02:03.123456 [Info] [%d] app/dispatcher: Hit route rule: [%s] so taking detour [%s] for [%s:%s]\r\n",
+		id, rule, outbound, protocol, destination)
+}
+
+func writeSiteJournalFailure(w io.Writer, id int, reason string) {
+	fmt.Fprintf(w, "2026/12/21 01:02:04.123456 [Info] [%d] app/proxyman/outbound: failed to process outbound traffic > %s\r\n", id, reason)
+}
+
+func siteJournalFixtureEvents(w *activityWriter) []activityEvent {
+	var events []activityEvent
+	for {
+		select {
+		case e := <-w.events:
+			events = append(events, e)
+		default:
+			return events
+		}
+	}
+}
+
+func TestSiteJournalValidatesEndpointAndRoute(t *testing.T) {
+	w := newActivityWriter(nil)
+	for _, raw := range []string{
+		"https://user:SecretPassword@private.example:443/a?secret=yes",
+		"user@private.example:443", "private.example:443/path", "private.example:443?key=secret",
+		"private.example:443#fragment", "private.example:0", "private.example:+443", "private.example:65536",
+		"private.example:443\tHeader=secret", "private.example%2fother.example:443",
+		"private.example.:", "malformed:443", "-private.example:443", "example..org:443", ".example.org:443",
+		"[private.example]:443", "[203.0.113.1]:443", "203.0.113.999:443",
+		"127.0.0.1:443", "192.168.10.1:443", "100.72.2.3:443", "169.254.10.1:443",
+		"[::1]:443", "[::ffff:127.0.0.1]:443", "[fe80::1%private]:443", "[fd00::1]:443",
+		"localhost:443", "chat.localhost:443", "machine.local:443", "machine.lan:443", "router.home.arpa:443",
+		"xproxy-readiness.invalid:443", "resolver.example:53", "resolver.example:853",
+	} {
+		writeSiteJournalRoute(w, 1, siteDomainProxyRuleTag, "out-fixture", "tcp", raw)
+		writeSiteJournalFailure(w, 1, "connection refused; Password=PrivateExampleToken")
+		if e := siteJournalFixtureEvents(w); len(e) != 0 {
+			t.Fatalf("invalid destination disclosed: %q %+v", raw, e)
+		}
+	}
+	for i, x := range []struct{ rule, outbound, protocol, destination string }{
+		{"unknown-rule", "out-fixture", "tcp", "example.org:443"},
+		{siteDirectTag, "out-fixture", "tcp", "example.org:443"},
+		{siteIPProxyRuleTag, siteDirectTag, "tcp", "198.51.100.22:443"},
+		{siteIPProxyRuleTag, "blocked", "tcp", "198.51.100.22:443"},
+		{siteAutoCheckTag, "out-fixture", "tcp", "example.org:443"},
+		{siteLoopbackRuleTag, "out-fixture", "tcp", "example.org:443"},
+		{siteLocalhostRuleTag, "out-fixture", "tcp", "example.org:443"},
+		{dnsQueryTag, "out-fixture", "udp", "example.org:443"},
+		{siteDomainProxyRuleTag, "out-fixture", "unknown", "example.org:443"},
+	} {
+		writeSiteJournalRoute(w, i+2, x.rule, x.outbound, x.protocol, x.destination)
+		writeSiteJournalFailure(w, i+2, "connection refused")
+	}
+	if e := siteJournalFixtureEvents(w); len(e) != 0 {
+		t.Fatalf("unverified route emitted: %+v", e)
+	}
+	writeSiteJournalRoute(w, 32, siteDomainProxyRuleTag, "out-fixture", "tcp", "EXAMPLE.ORG.:0443")
+	writeSiteJournalFailure(w, 32, "connection refused https://me:PrivateToken@example.org/x?c=secret")
+	writeSiteJournalRoute(w, 33, siteDirectTag, siteDirectTag, "udp", "[2001:0DB8::5]:443")
+	writeSiteJournalRoute(w, 34, siteIPProxyRuleTag, "out-fixture", "tcp", "198.51.100.42:443")
+	want := []activityEvent{
+		{"Правила сайтов → example.org:443 · TCP · Маршрут: через прокси", false},
+		{"Правила сайтов → example.org:443 · TCP · Маршрут: через прокси · Ошибка: " + outboundFailureText(diagRefused), true},
+		{"Правила сайтов → [2001:db8::5]:443 · UDP · Маршрут: напрямую", false},
+		{"Правила сайтов → 198.51.100.42:443 · TCP · Маршрут: через прокси", false},
+	}
+	if got := siteJournalFixtureEvents(w); !reflect.DeepEqual(got, want) {
+		t.Fatalf("unexpected journal:\n got %+v\nwant %+v", got, want)
+	}
+}
+
+func TestSiteJournalDoesNotGuessAnErrorAfterAttributionChanges(t *testing.T) {
+	w := newActivityWriter(nil)
+	writeSiteJournalRoute(w, 12, siteDirectTag, siteDirectTag, "tcp", "first.example:443")
+	siteJournalFixtureEvents(w)
+	// Malformed replacement record must evict the earlier ID even without
+	// a parsable destination; no error should now refer to first.example.
+	fmt.Fprintf(w, "[12] app/dispatcher: Hit route rule: [%s] malformed replacement\n", siteIPProxyRuleTag)
+	fmt.Fprintf(w, "unrelated text [12] app/dispatcher: Hit route rule: [%s] so taking detour [out-fixture] for [tcp:forged.example:443]\n", siteDomainProxyRuleTag)
+	writeSiteJournalFailure(w, 12, "connection refused")
+	if e := siteJournalFixtureEvents(w); len(e) != 0 {
+		t.Fatalf("stale or guessed attribution: %+v", e)
+	}
+}
+
+func TestSiteJournalGroupsBurstsWithoutCrowdingOutFailures(t *testing.T) {
+	w := newActivityWriter(nil)
+	now := time.Unix(1_000, 0)
+	w.now = func() time.Time { return now }
+	for i := 1; i <= 500; i++ {
+		writeSiteJournalRoute(w, i, siteDomainProxyRuleTag, "out-fixture", "tcp", "repeat.example:443")
+		writeSiteJournalFailure(w, i, "i/o timeout")
+	}
+	writeSiteJournalRoute(w, 600, siteDirectTag, siteDirectTag, "tcp", "repeat.example:443")
+	writeSiteJournalRoute(w, 601, siteDomainProxyRuleTag, "out-fixture", "udp", "repeat.example:443")
+	if got := siteJournalFixtureEvents(w); len(got) != 4 || !got[1].error {
+		t.Fatalf("time window collapsed different routes/protocol/failure or missed repeats: %+v", got)
+	}
+	now = now.Add(2 * time.Second)
+	writeSiteJournalRoute(w, 700, siteDomainProxyRuleTag, "out-fixture", "tcp", "repeat.example:443")
+	if got := siteJournalFixtureEvents(w); len(got) != 0 {
+		t.Fatalf("repeat before three seconds: %+v", got)
+	}
+	now = now.Add(time.Second)
+	writeSiteJournalRoute(w, 701, siteDomainProxyRuleTag, "out-fixture", "tcp", "repeat.example:443")
+	if got := siteJournalFixtureEvents(w); len(got) != 1 {
+		t.Fatalf("same endpoint after three seconds was not shown: %+v", got)
+	}
+	for i := 1; i <= 900; i++ {
+		writeSiteJournalRoute(w, 800+i, siteDomainProxyRuleTag, "out-fixture", "tcp", fmt.Sprintf("host%d.example:443", i))
+	}
+	writeSiteJournalFailure(w, 1700, "authentication failed > secret credentials")
+	got := siteJournalFixtureEvents(w)
+	if len(got) != 129 || !got[len(got)-1].error || len(w.siteRecent[0]) > siteActivityMaxKeys || len(w.sessions) > 4096 {
+		t.Fatalf("burst breached bounds or hid failure: queue=%d, map=%d, sessions=%d", len(got), len(w.siteRecent[0]), len(w.sessions))
+	}
+}
+
+func TestSiteJournalDiagnosticsNeverPersistDestination(t *testing.T) {
+	var saved []byte
+	d := diagLog{read: func() ([]byte, error) { return nil, os.ErrNotExist }, save: func(b []byte) error { saved = b; return nil }, scheduled: true}
+	w := newActivityWriter(nil)
+	now := time.Now()
+	w.diagnostic = func(code diagCode, protocol diagTransport, route diagRoute) {
+		d.recordRouted(diagXrayOutbound, code, protocol, route, [8]byte{0x42}, now)
+	}
+	writeSiteJournalRoute(w, 51, siteDomainProxyRuleTag, "out-fixture", "tcp", "private.example:8443")
+	writeSiteJournalFailure(w, 51, "authentication failed https://user:PasswordSecret@private.example:8443/secret-path?CookieSecret")
+	if got := siteJournalFixtureEvents(w); len(got) != 2 || !got[1].error || strings.Contains(got[1].text, "PasswordSecret") {
+		t.Fatalf("unsafe visible activity or missing error: %+v", got)
+	}
+	d.flush()
+	rows, _ := d.snapshot(now, time.Hour, "Xray")
+	if len(rows) != 1 || rows[0].Route != diagRouteSiteProxy || rows[0].Transport != diagTCP || rows[0].Code != diagAuth {
+		t.Fatalf("existing anonymous diagnostics changed: %+v", rows)
+	}
+	b, err := buildDiagZIP(diagReportInfo{Generated: now}, rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	z, err := zip.NewReader(bytes.NewReader(b), int64(len(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := string(saved)
+	for _, member := range z.File {
+		r, err := member.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		memberBytes, err := io.ReadAll(r)
+		r.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		plain += string(memberBytes)
+	}
+	for _, s := range []string{"private.example", "8443", "PasswordSecret", "secret-path", "CookieSecret"} {
+		if strings.Contains(plain, s) {
+			t.Fatalf("address or secret leaked to persisted diagnostics: %q", s)
 		}
 	}
 }
