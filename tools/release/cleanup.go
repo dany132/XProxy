@@ -74,15 +74,20 @@ func cleanupBatSignaturePayload(prefix []byte) []byte {
 	return []byte(fmt.Sprintf("XProxy manual cleanup BAT v1\n%s\n%s\n%s\n%d\n%s\n", publisherRepo, cleanupVersion, cleanupBatName(), len(prefix), cleanupSHA(prefix)))
 }
 
-// The ordinary updater manifest and seven signed release artifacts are not
-// modified or extended. The optional BAT binds their exact portable bytes.
+// The ordinary updater manifest is unchanged. The BAT binds the exact
+// portable payload from the five-asset stable distribution.
 func cleanupRequirements(plan releasePlan) (cleanupRoleAuthorization, []cleanupMember, error) {
 	var zero cleanupRoleAuthorization
-	if plan.tag != "v"+cleanupVersion || plan.preview || len(plan.files) != 7 {
-		return zero, nil, errors.New("manual cleanup requires the exact ordinary stable XProxy " + cleanupVersion + " release")
+	expected := map[string]bool{assetName(cleanupVersion): true, manifestName: true, signatureName: true, "LICENSE": true, "THIRD_PARTY.md": true}
+	if plan.tag != "v"+cleanupVersion || plan.preview || len(plan.files) != len(expected) {
+		return zero, nil, errors.New("manual cleanup requires the exact stable portable-only XProxy " + cleanupVersion + " release")
 	}
-	files := make(map[string][]byte, 7)
+	files := make(map[string][]byte, len(expected))
 	for _, f := range plan.files {
+		if !expected[f.name] || len(f.data) == 0 {
+			return zero, nil, errors.New("manual cleanup rejects unexpected or duplicate ordinary release assets")
+		}
+		delete(expected, f.name)
 		files[f.name] = f.data
 	}
 	exe := files[assetName(cleanupVersion)]

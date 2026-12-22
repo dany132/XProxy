@@ -171,6 +171,19 @@ func writeNew(path string, b []byte) error {
 	return nil
 }
 
+// Starting with 0.7.25, the release uses the same signed portable EXE
+// for manual use and installed updates. Existing installed copies keep
+// their updater, rollback and uninstall handlers in this executable.
+func releasePortableOnly(version string) bool {
+	if !canonicalVersion.MatchString(version) {
+		return false
+	}
+	stable, _, _ := strings.Cut(version, "-preview.")
+	var major, minor, patch int
+	n, _ := fmt.Sscanf(stable, "%d.%d.%d", &major, &minor, &patch)
+	return n == 3 && (major > 0 || minor > 7 || minor == 7 && patch >= 25)
+}
+
 func buildAndSign(source, outDir, repo, goTool, key string, priv ed25519.PrivateKey, out io.Writer) error {
 	if !validRepo(repo) || outDir == "" {
 		return errors.New("set canonical -repo owner/name and -out to a new directory")
@@ -256,8 +269,10 @@ func buildAndSign(source, outDir, repo, goTool, key string, priv ed25519.Private
 			return e
 		}
 	}
-	if e = buildSetup(stage, s, goTool, ld, repo, version, exe, raw, sig, priv, out); e != nil {
-		return e
+	if !releasePortableOnly(version) {
+		if e = buildSetup(stage, s, goTool, ld, repo, version, exe, raw, sig, priv, out); e != nil {
+			return e
+		}
 	}
 	if e = os.Rename(stage, d); e != nil {
 		return e

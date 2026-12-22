@@ -31,8 +31,6 @@ func cleanupFixture(t *testing.T) (releasePlan, ed25519.PublicKey, ed25519.Priva
 	for _, f := range []cleanupMember{
 		{m.Asset, exe}, {manifestName, raw}, {signatureName, cleanupSig(key, raw)},
 		{"LICENSE", []byte("license")}, {"THIRD_PARTY.md", []byte("license notes")},
-		{setupAssetName(cleanupVersion), []byte("verified setup fixture")},
-		{setupAssetName(cleanupVersion) + ".sig", []byte("verified setup proof fixture")},
 	} {
 		p.files = append(p.files, releaseFile{f.name, f.data, "sha256:" + cleanupSHA(f.data)})
 	}
@@ -61,8 +59,8 @@ func TestCleanupBATPreservesUpdaterAndPinsAllInputs(t *testing.T) {
 	if e := verifyCleanupBAT(plan, bat, pub); e != nil {
 		t.Fatal(e)
 	}
-	if len(plan.files) != 7 {
-		t.Fatal("cleanup package changed the ordinary seven artifacts")
+	if len(plan.files) != 5 {
+		t.Fatal("cleanup package changed the ordinary five artifacts")
 	}
 	x, err := buildCleanupBAT(plan, key)
 	if err != nil || !bytes.Equal(bat, x) {
@@ -260,7 +258,7 @@ func TestCleanupOneReleaseAssetAndNoteBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	x, err := cleanupExtraReleaseFiles(plan, path, pub)
-	if err != nil || len(x) != 1 || len(plan.files) != 7 || x[0].name != "XProxy-Cleanup-0.7.25-x64.bat" ||
+	if err != nil || len(x) != 1 || len(plan.files) != 5 || x[0].name != "XProxy-Cleanup-0.7.25-x64.bat" ||
 		x[0].digest != fmt.Sprintf("sha256:%s", cleanupSHA(bat)) {
 		t.Fatalf("wrong optional asset set: count=%d error=%v", len(x), err)
 	}
@@ -277,7 +275,19 @@ func TestCleanupOneReleaseAssetAndNoteBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(p1.files) != 8 || p0.body == p1.body {
+	if len(p1.files) != 6 || p0.body == p1.body {
 		t.Fatal("publication identity does not bind the optional one-file BAT")
+	}
+}
+
+func TestCleanupBATRequiresExactlyFivePortableReleaseFiles(t *testing.T) {
+	plan, _, key := cleanupFixture(t)
+	for _, name := range []string{"XProxy-Setup-0.7.25-x64.exe", manifestName} {
+		modified := plan
+		modified.files = append([]releaseFile(nil), plan.files...)
+		modified.files[len(modified.files)-1].name = name
+		if _, err := buildCleanupBAT(modified, key); err == nil {
+			t.Fatalf("unexpected or duplicate asset accepted in place of a license: %s", name)
+		}
 	}
 }

@@ -91,9 +91,30 @@ func TestSetupPublisherRequiresWholeSignedArtifactAndExactPayload(t *testing.T) 
 
 // This invokes the same offline build and publisher check used for a real
 // release, with an ephemeral key and a new temp output folder.
+func TestPortableOnlyReleasePolicy(t *testing.T) {
+	for version, want := range map[string]bool{
+		"0.7.23": false, "0.7.24": false, "0.7.25": true, "0.7.25-preview.1": true, "0.7.26": true,
+		"0.8.0": true, "1.0.0": true, "not-a-version": false,
+	} {
+		if got := releasePortableOnly(version); got != want {
+			t.Errorf("%s portable-only=%t, want %t", version, got, want)
+		}
+	}
+}
+
+// Use the actual Go release builder and real signed Windows executables with
+// a scratch key, without executing Setup, the app or the cleanup BAT.
+func TestPortableOnlyOfflineReleaseBuild(t *testing.T) {
+	testOfflineReleaseBuild(t, "0.7.25", false)
+}
+
 func TestSetupOfflineReleaseBuild(t *testing.T) {
+	testOfflineReleaseBuild(t, "0.7.24", true)
+}
+
+func testOfflineReleaseBuild(t *testing.T, version string, wantSetup bool) {
 	if os.Getenv("XPROXY_TEST_SETUP_BUILD") != "1" {
-		t.Skip("set XPROXY_TEST_SETUP_BUILD=1 to compile two real Windows PE fixtures")
+		t.Skip("set XPROXY_TEST_SETUP_BUILD=1 to compile the real Windows release fixtures")
 	}
 	s, e := filepath.Abs(filepath.Join("..", ".."))
 	if e != nil {
@@ -118,6 +139,7 @@ func TestSetupOfflineReleaseBuild(t *testing.T) {
 		}
 		writeFixture(t, dst, b)
 	}
+	writeFixture(t, filepath.Join(stage, "app_version.go"), []byte("package main\nconst appVersion = \""+version+"\"\n"))
 	if blobs, e := stagedBlobs(stage); e != nil || len(blobs) < 2 {
 		t.Fatalf("real public-source allowlist: %d / %v", len(blobs), e)
 	}
@@ -150,7 +172,45 @@ func TestSetupOfflineReleaseBuild(t *testing.T) {
 	}
 	notes := filepath.Join(t.TempDir(), "notes")
 	writeFixture(t, notes, []byte("Build entry point test.\n"))
-	if plan, e := signedReleasePlan(s, d, fixtureCommitSHA, notes, pub); e != nil || len(plan.files) != 7 {
+	wantCount := 5
+	if wantSetup {
+		wantCount = 7
+	}
+	if plan, e := signedReleasePlan(s, d, fixtureCommitSHA, notes, pub); e != nil || len(plan.files) != wantCount {
 		t.Fatalf("real release publisher: %d / %v", len(plan.files), e)
 	}
+	if !wantSetup {
+		plan, e := signedReleasePlan(s, d, fixtureCommitSHA, notes, pub)
+		if e != nil {
+			t.Fatal(e)
+		}
+		for _, member := range []string{setupAssetName(version), setupAssetName(version) + ".sig"} {
+			path := filepath.Join(d, member)
+			if _, e := os.Lstat(path); !os.IsNotExist(e) {
+				t.Fatalf("portable-only builder emitted %s", member)
+			}
+			writeFixture(t, path, []byte("would not be a release asset"))
+			if _, e := signedReleasePlan(s, d, fixtureCommitSHA, notes, pub); e == nil {
+				t.Fatalf("portable-only publisher accepted %s", member)
+			}
+			if e := os.Remove(path); e != nil {
+				t.Fatal(e)
+			}
+		}
+		bat, e := buildCleanupBAT(plan, priv)
+		if e != nil {
+			t.Fatal(e)
+		}
+		v, e := verifyBuiltBATFixture(t, plan, bat, pub)
+		if e != nil || len(v) != 1 || v[0].name != cleanupBatName() {
+			t.Fatalf("portable-only build did not produce the expected sixth BAT asset: %+v %v", v, e)
+		}
+	}
+}
+
+func verifyBuiltBATFixture(t *testing.T, plan releasePlan, bat []byte, pub ed25519.PublicKey) ([]releaseFile, error) {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), cleanupBatName())
+	writeFixture(t, p, bat)
+	return cleanupExtraReleaseFiles(plan, p, pub)
 }

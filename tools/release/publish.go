@@ -264,13 +264,17 @@ func signedReleasePlan(source, dist, commit, notes string, pub ed25519.PublicKey
 		return plan, errors.New("staged source declares a different XProxy version")
 	}
 	names := map[string]bool{manifestName: true, signatureName: true, m.Asset: true, "LICENSE": true, "THIRD_PARTY.md": true}
-	// New source requires both Setup assets; a legacy checkout without
-	// the Setup source keeps its original five-asset contract.
-	_, setupSrcErr := os.Lstat(filepath.Join(s, "tools", "release", "setup.go"))
-	if setupSrcErr != nil && !errors.Is(setupSrcErr, os.ErrNotExist) {
-		return plan, setupSrcErr
+	// Validate historical Setup releases without requiring or allowing
+	// any Setup asset in a portable-only distribution. Source for earlier
+	// installs, removal and transactional recovery stays in the tree.
+	hasSetup := false
+	if !releasePortableOnly(m.Version) {
+		_, setupSrcErr := os.Lstat(filepath.Join(s, "tools", "release", "setup.go"))
+		if setupSrcErr != nil && !errors.Is(setupSrcErr, os.ErrNotExist) {
+			return plan, setupSrcErr
+		}
+		hasSetup = setupSrcErr == nil
 	}
-	hasSetup := setupSrcErr == nil
 	setup := setupAssetName(m.Version)
 	if hasSetup {
 		names[setup], names[setup+".sig"] = true, true
@@ -347,14 +351,8 @@ type releaseDownload struct {
 }
 
 func showReleaseDownloads(plan releasePlan) bool {
-	version := strings.TrimPrefix(plan.tag, "v")
-	if plan.preview || !canonicalVersion.MatchString(version) || strings.Contains(version, "-") {
-		return false
-	}
-	var major, minor, patch int
-	n, _ := fmt.Sscanf(version, "%d.%d.%d", &major, &minor, &patch)
 	// Preserve the exact descriptions and metadata of already published releases.
-	return n == 3 && (major > 0 || minor > 7 || minor == 7 && patch >= 25)
+	return !plan.preview && releasePortableOnly(strings.TrimPrefix(plan.tag, "v"))
 }
 
 func releaseBATAssetName(plan releasePlan) string {
@@ -367,8 +365,7 @@ func releasePrimaryDownloads(plan releasePlan) []releaseDownload {
 	}
 	v := strings.TrimPrefix(plan.tag, "v")
 	return []releaseDownload{
-		{assetName(v), "Портативная версия", "без установки"},
-		{setupAssetName(v), "Установщик", "обычная установка Windows"},
+		{assetName(v), "Портативная версия", "один EXE, запускается из любой обычной папки, в том числе с рабочего стола"},
 		{releaseBATAssetName(plan), "Полная очистка (.bat)", "отдельный ручной запуск; удаляет настройки и профили XProxy"},
 	}
 }
@@ -420,7 +417,7 @@ func releaseDownloadText(plan releasePlan, notes string) string {
 	b.WriteString("\n")
 	b.WriteString(notes)
 	b.WriteString("\n\n<details>\n<summary>Служебные файлы: подписи, контрольные суммы и лицензии</summary>\n\n")
-	b.WriteString("Для обычной установки или обновления отдельно скачивать их не нужно. Они остаются доступны в списке Assets; программа использует подписанный манифест для проверки обновлений.\n\n")
+	b.WriteString("Для запуска XProxy отдельно скачивать их не нужно. Они остаются доступны в списке Assets; программа использует подписанный манифест для проверки обновлений.\n\n")
 	for _, f := range plan.files {
 		if files[f.name] {
 			fmt.Fprintf(&b, "- [%s](%s)\n", f.name, releaseAssetDownloadURL(plan, f.name))

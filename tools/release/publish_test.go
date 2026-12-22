@@ -418,7 +418,7 @@ func TestPublisherStableReleaseIsNotPreview(t *testing.T) {
 func publisherUserDownloadsFixture() releasePlan {
 	p := mockPlanForTag("v0.7.25")
 	for _, name := range []string{
-		"XProxy-Setup-0.7.25-x64.exe", "XProxy-Setup-0.7.25-x64.exe.sig", "XProxy-Cleanup-0.7.25-x64.bat",
+		"XProxy-Cleanup-0.7.25-x64.bat",
 	} {
 		raw := []byte("fixture " + name)
 		digest := sha256.Sum256(raw)
@@ -442,23 +442,22 @@ func TestPublisherDownloadLinksAndTechnicalSection(t *testing.T) {
 	const base = "https://github.com/dany132/XProxy/releases/download/v0.7.25/"
 	for _, pair := range []struct{ label, name string }{
 		{"Портативная версия", "XProxy-0.7.25-x64.exe"},
-		{"Установщик", "XProxy-Setup-0.7.25-x64.exe"},
 		{"Полная очистка (.bat)", "XProxy-Cleanup-0.7.25-x64.bat"},
 	} {
 		if !strings.Contains(top, "["+pair.label+"]("+base+pair.name+")") {
 			t.Fatalf("missing public download: %v", pair)
 		}
 	}
-	for _, name := range []string{"xproxy-update-windows-amd64.json", "xproxy-update-windows-amd64.json.sig", "XProxy-Setup-0.7.25-x64.exe.sig", "LICENSE", "THIRD_PARTY.md"} {
+	for _, name := range []string{"xproxy-update-windows-amd64.json", "xproxy-update-windows-amd64.json.sig", "LICENSE", "THIRD_PARTY.md"} {
 		if strings.Contains(top, base+name+")") || !strings.Contains(details, base+name+")") {
 			t.Fatalf("technical link not collapsed: %s", name)
 		}
 	}
-	if strings.Contains(planned.body, ".zip") || !strings.Contains(details, "SHA-256 BAT: "+printableDigest(want.files[len(want.files)-1].digest)) ||
+	if strings.Contains(planned.body, ".zip") || strings.Contains(planned.body, "XProxy-Setup-") || !strings.Contains(details, "SHA-256 BAT: "+printableDigest(want.files[len(want.files)-1].digest)) ||
 		!strings.Contains(details, "</details>\n\n<!-- xproxy-release-publisher:v1 sha256:") {
 		t.Fatal(planned.body)
 	}
-	// The seven-asset plan is checked before the package is built. It must
+	// The five-asset plan is checked before the package is built. It must
 	// not present a broken link to an asset that has not been verified yet.
 	ordinary := want
 	ordinary.files = ordinary.files[:len(ordinary.files)-1]
@@ -476,12 +475,12 @@ func TestPublisherChecksLabelsAndURLsBeforeAndAfterPublish(t *testing.T) {
 	p := publisherUserDownloadsFixture()
 	mock := publisherMock{t: t, plan: p}
 	c := publisherHTTP{publisherClient(publisherRoundTrip(mock.roundTrip)), "synthetic"}
-	if err := c.publish(context.Background(), p); err != nil || mock.patches != 1 || len(mock.release.Assets) != 8 {
+	if err := c.publish(context.Background(), p); err != nil || mock.patches != 1 || len(mock.release.Assets) != 6 {
 		t.Fatalf("new release metadata was not verified: %v", err)
 	}
 	for _, a := range mock.release.Assets {
 		switch a.Name {
-		case "XProxy-0.7.25-x64.exe", "XProxy-Setup-0.7.25-x64.exe", "XProxy-Cleanup-0.7.25-x64.bat":
+		case "XProxy-0.7.25-x64.exe", "XProxy-Cleanup-0.7.25-x64.bat":
 			if a.Label == "" || !strings.HasSuffix(a.BrowserDownloadURL, "/v0.7.25/"+a.Name) {
 				t.Fatalf("would change the visible name or direct URL: %+v", a)
 			}
