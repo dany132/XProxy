@@ -328,6 +328,15 @@ func createAppUpdateStage(ctx context.Context, trust appUpdateTrust, r appReleas
 		return "", "", err
 	}
 	mode := appUpdateModeForExecutable(ownExe, base)
+	if appReleaseIsGitHubPortable(r.Version) {
+		stage, err := appUpdatePrepareGitHubPortable(ctx, base, trust, r, func(f *os.File, m appReleaseManifest) error {
+			if m != r.appReleaseManifest {
+				return errors.New("предложение обновления не совпадает с выпуском GitHub")
+			}
+			return receiveAppUpdatePayload(ctx, f, trust, r, progress, verifying)
+		})
+		return stage, appUpdatePortableMode, err
+	}
 	if appUpdateRequiresSetup(r.Version) && mode != appUpdateReplaceMode {
 		return "", mode, errAppUpdateSetupRequired
 	}

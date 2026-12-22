@@ -137,7 +137,7 @@ func startAppUpdateCheckMode(manual, startup bool) {
 	}
 	go func() {
 		var readCurrent func(context.Context) (*appUpdatePortableProof, error)
-		if base, e := appUpdateBasePath(); e == nil && appUpdateModeForExecutable(ownExe, base) == appUpdatePortableMode {
+		if base, e := appUpdateBasePath(); appUpdateNeedsCurrentOriginProof(appVersion) && e == nil && appUpdateModeForExecutable(ownExe, base) == appUpdatePortableMode {
 			readCurrent = func(ctx context.Context) (*appUpdatePortableProof, error) {
 				return appUpdatePortableReadCurrentProof(ctx, trust)
 			}

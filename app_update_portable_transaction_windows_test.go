@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -316,5 +317,73 @@ func TestPortableShellTokenNativeSplitUAC(t *testing.T) {
 	})
 	if err != nil || !entered || called != 1 {
 		t.Fatalf("ordinary shell token did not become the same-user medium thread token: entered=%v calls=%d err=%v", entered, called, err)
+	}
+}
+
+func TestAppUpdateGitHubPortableNoPreviousPublishedReleaseRequired(t *testing.T) {
+	oldRepo, oldKey := appUpdateRepo, appUpdatePublicKey
+	defer func() { appUpdateRepo, appUpdatePublicKey = oldRepo, oldKey }()
+	appUpdateRepo, appUpdatePublicKey = "dany132/XProxy", ""
+	payload := bytes.Repeat([]byte{4}, 2048)
+	id := appUpdatePortableFileIdentity{Size: int64(len(payload)), SHA: sha256.Sum256(payload)}
+	plan := appUpdatePortablePlan{Target: "C:\\Users\\A\\Desktop\\XProxy.exe", Identity: id}
+	// A new portable origin may outlive its published release. Actual
+	// replacement must still pass the captured identity/limited-token
+	// transaction. Historical origins still require an authenticated proof.
+	if appUpdateNeedsCurrentOriginProof("0.7.34") || !appUpdateNeedsCurrentOriginProof("0.7.33") {
+		t.Fatal("current release lookup must not need the removed previous tag")
+	}
+	if err := appUpdatePortableVerifyOriginProof(plan, "0.7.34"); err != nil {
+		t.Fatal(err)
+	}
+	if err := appUpdatePortableVerifyOriginProof(plan, "0.7.33"); err == nil {
+		t.Fatal("legacy proof unexpectedly optional")
+	}
+	m := appReleaseManifest{Repo: "dany132/XProxy", Version: "0.7.34", OS: "windows", Arch: "amd64",
+		Asset: appReleaseAssetName("0.7.34"), SHA256: hex.EncodeToString(id.SHA[:]), Size: id.Size}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.Proof = appUpdatePortableProof{Manifest: raw}
+	if err := appUpdatePortableVerifyOriginProof(plan, "0.7.34"); err != nil {
+		t.Fatal(err)
+	}
+	plan.Identity.SHA[0] ^= 0xff
+	if err := appUpdatePortableVerifyOriginProof(plan, "0.7.34"); err == nil {
+		t.Fatal("present origin proof does not match but was accepted")
+	}
+}
+
+func TestAppUpdateGitHubPortableContextDigestBindsPrivateHandoff(t *testing.T) {
+	v := appUpdatePortableContext{
+		Plan: appUpdatePortablePlan{
+			Target: "C:\\Users\\A\\Desktop\\XProxy.exe", Parent: "C:\\Users\\A\\Desktop\\XProxy.exe",
+			SID: "test-SID", Identity: appUpdatePortableFileIdentity{Volume: 4, High: 3, Low: 2, Size: 1024, SHA: [32]byte{7}},
+		},
+		Integrity: appUpdateProfileIntegrity{1}, Resume: appUpdateResume{2},
+	}
+	want, err := appUpdatePortableContextDigest(v)
+	if err != nil || len(want) != 64 || appUpdateCheckPortableContextDigest(v, want) != nil {
+		t.Fatalf("protected context not reproduced: %v", err)
+	}
+	for _, mutate := range []func(*appUpdatePortableContext){
+		func(x *appUpdatePortableContext) { x.Plan.Target += ".exe" },
+		func(x *appUpdatePortableContext) { x.Plan.Parent += ".exe" },
+		func(x *appUpdatePortableContext) { x.Plan.SID += "other" },
+		func(x *appUpdatePortableContext) { x.Plan.Identity.Low++ },
+		func(x *appUpdatePortableContext) { x.Plan.Identity.SHA[0]++ },
+		func(x *appUpdatePortableContext) { x.Plan.Proof.Manifest = []byte("different") },
+		func(x *appUpdatePortableContext) { x.Integrity[0]++ },
+		func(x *appUpdatePortableContext) { x.Resume[0]++ },
+	} {
+		bad := v
+		mutate(&bad)
+		if appUpdateCheckPortableContextDigest(bad, want) == nil {
+			t.Fatal("forged context accepted")
+		}
+	}
+	if appUpdateCheckPortableContextDigest(v, nil) == nil {
+		t.Fatal("missing protected context accepted")
 	}
 }

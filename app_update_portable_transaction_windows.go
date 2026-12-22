@@ -34,7 +34,7 @@ const (
 )
 
 // Set only after validating the private restart handoff from a protected,
-// signed stage (or a separately verified startup receipt).
+// authenticated stage (or a separately verified startup receipt).
 var appUpdatePortableOriginPath string
 
 type appUpdatePortableFileIdentity struct {
@@ -303,38 +303,70 @@ func appUpdatePortableIdentity(f *os.File) (appUpdatePortableFileIdentity, error
 }
 
 func appUpdatePortableReadCurrentProof(ctx context.Context, trust appUpdateTrust) (*appUpdatePortableProof, error) {
-	// After a protected-stage restart, the existing signed envelope is
-	// already sufficient. Otherwise fetch only the small current-release
-	// manifest and detached signature from the fixed official tag.
+	// A protected stage created by the verified update transaction is an
+	// offline receipt. Its parent/leaf ACLs, canonical paths and exact bytes
+	// are independently checked before use.
 	if m, e := appUpdateVerifyPortableStageExecutable(ownExe); e == nil && m.Version == appVersion {
+		if appReleaseIsGitHubPortable(m.Version) {
+			b, e := json.Marshal(m)
+			if e != nil {
+				return nil, e
+			}
+			return &appUpdatePortableProof{b, nil}, nil
+		}
 		dir := filepath.Dir(ownExe)
-		b, e := appUpdateReadLocal(filepath.Join(dir, appUpdateManifestAsset), appUpdateMaxManifest)
+		b, e := appUpdateReadProtectedPortableFile(filepath.Join(dir, appUpdateManifestAsset), appUpdateMaxManifest)
 		if e != nil {
 			return nil, e
 		}
-		s, e := appUpdateReadLocal(filepath.Join(dir, appUpdateSignatureAsset), 256)
+		s, e := appUpdateReadProtectedPortableFile(filepath.Join(dir, appUpdateSignatureAsset), 256)
 		if e != nil {
 			return nil, e
 		}
 		return &appUpdatePortableProof{b, s}, nil
 	}
+	// The portable startup copy uses a protected receipt rather than an
+	// arbitrary origin sidecar. A copied current GUI must still match it.
+	if appReleaseIsGitHubPortable(appVersion) {
+		if base, e := appUpdateBasePath(); e == nil && isStartupScheduledCopy(base, ownExe) {
+			if sid, e := startupUser(); e == nil {
+				r, m, _, _, e := startupPortableReceiptReadAt(base, ownExe, sid, appVersion, trust)
+				if e == nil && startupPortableCopyMatches(ownExe, m) {
+					return &appUpdatePortableProof{r.Manifest, r.Signature}, nil
+				}
+			}
+		}
+		// A manually downloaded file has no local receipt. Obtain its
+		// exact version, size and digest from the official GitHub API.
+		m, e := readAppGitHubRelease(ctx, appUpdateClient(), trust, appVersion)
+		if e != nil {
+			return nil, e
+		}
+		b, e := json.Marshal(m)
+		if e != nil {
+			return nil, e
+		}
+		return &appUpdatePortableProof{b, nil}, nil
+	}
+	// The historical signed channel is retained for existing receipts and
+	// cleanup. New portable releases do not publish those two assets.
 	if _, ok := parseAppReleaseVersion(appVersion); !ok {
 		return nil, errors.New("неизвестная версия XProxy")
 	}
-	var b, s bytes.Buffer
+	var b, sig bytes.Buffer
 	c := appUpdateClient()
 	tag := "v" + appVersion
 	if e := appUpdateRequest(ctx, c, appDownloadURL(trust, tag, appUpdateManifestAsset), &b, appUpdateMaxManifest); e != nil {
 		return nil, e
 	}
-	if e := appUpdateRequest(ctx, c, appDownloadURL(trust, tag, appUpdateSignatureAsset), &s, 256); e != nil {
+	if e := appUpdateRequest(ctx, c, appDownloadURL(trust, tag, appUpdateSignatureAsset), &sig, 256); e != nil {
 		return nil, e
 	}
-	m, e := verifyAppRelease(trust, b.Bytes(), s.Bytes())
+	m, e := verifyAppRelease(trust, b.Bytes(), sig.Bytes())
 	if e != nil || m.Version != appVersion {
 		return nil, errors.New("не подтверждена подпись текущей версии XProxy")
 	}
-	return &appUpdatePortableProof{b.Bytes(), s.Bytes()}, nil
+	return &appUpdatePortableProof{b.Bytes(), sig.Bytes()}, nil
 }
 
 func appUpdatePortableVerifyProof(proof appUpdatePortableProof, version string, id appUpdatePortableFileIdentity) error {
@@ -343,6 +375,22 @@ func appUpdatePortableVerifyProof(proof appUpdatePortableProof, version string, 
 		return e
 	}
 	return verifyAppUpdatePortableProof(trust, proof, version, &appUpdatePortableProofIdentity{Size: id.Size, SHA: id.SHA})
+}
+
+// The user's own original path is never executed elevated by automatic
+// update, and replacement uses only the same user's restricted token. New
+// portable versions do not need a publicly retained previous release: launch
+// identity, pinned path and the protected parent handoff bind that file.
+// If a proof is available, it must nevertheless match exactly.
+func appUpdateNeedsCurrentOriginProof(version string) bool {
+	return !appReleaseIsGitHubPortable(version)
+}
+
+func appUpdatePortableVerifyOriginProof(plan appUpdatePortablePlan, version string) error {
+	if !appUpdateNeedsCurrentOriginProof(version) && len(plan.Proof.Manifest) == 0 && len(plan.Proof.Signature) == 0 {
+		return nil
+	}
+	return appUpdatePortableVerifyProof(plan.Proof, version, plan.Identity)
 }
 
 func initializeAppUpdatePortableLaunchIdentity() {
@@ -400,9 +448,12 @@ func captureAppUpdatePortablePlan() (appUpdatePortablePlan, error) {
 		return out, appUpdatePortableLaunchProblem
 	}
 	if appUpdatePortableCurrentProof == nil {
-		return out, errAppPortableUpdateProof
+		if appUpdateNeedsCurrentOriginProof(appVersion) {
+			return out, errAppPortableUpdateProof
+		}
+	} else {
+		out.Proof = *appUpdatePortableCurrentProof
 	}
-	out.Proof = *appUpdatePortableCurrentProof
 	err := appUpdateWithPortableUpdaterToken("", func(sid string) error {
 		out.SID = sid
 		pinned, err := appUpdatePortablePinParents(out.Target)
@@ -426,7 +477,7 @@ func captureAppUpdatePortablePlan() (appUpdatePortablePlan, error) {
 		if err != nil {
 			return fmt.Errorf("%w: %w", errAppPortableUpdatePath, err)
 		}
-		if e := appUpdatePortableVerifyProof(out.Proof, appVersion, out.Identity); e != nil {
+		if e := appUpdatePortableVerifyOriginProof(out, appVersion); e != nil {
 			return e
 		}
 		if strings.EqualFold(out.Target, ownExe) {
@@ -529,36 +580,65 @@ func appUpdateVerifyPortableStageExecutable(path string) (appReleaseManifest, er
 		return zero, err
 	}
 	stage := filepath.Dir(path)
-	if !strings.EqualFold(filepath.Base(path), appUpdateInstalledName) ||
-		!appUpdatePortableStageTrusted(appUpdatePortableBase(base), stage, appUpdateProtectedDir) {
-		return zero, errors.New("подписанный файл находится вне защищённой папки обновления")
+	if !strings.EqualFold(filepath.Base(path), appUpdateInstalledName) {
+		return zero, errors.New("файл находится вне защищённой папки обновления")
 	}
-	for _, name := range []string{appUpdateInstalledName, appUpdateManifestAsset, appUpdateSignatureAsset} {
-		if err = appUpdateVerifyPortableFile(filepath.Join(stage, name)); err != nil {
-			return zero, err
-		}
+	closeChain, err := profileOpenDirectoryChain(stage)
+	if err != nil {
+		return zero, err
+	}
+	defer closeChain()
+	if !appUpdatePortableStageTrusted(appUpdatePortableBase(base), stage, appUpdateProtectedDir) {
+		return zero, errors.New("файл находится вне защищённой папки обновления")
+	}
+	if err = appUpdateVerifyPortableFile(path); err != nil {
+		return zero, err
 	}
 	trust, err := configuredAppUpdate()
 	if err != nil {
 		return zero, err
 	}
-	b, err := appUpdateReadLocal(filepath.Join(stage, appUpdateManifestAsset), appUpdateMaxManifest)
+	b, err := appUpdateReadProtectedPortableFile(filepath.Join(stage, appUpdateManifestAsset), appUpdateMaxManifest)
 	if err != nil {
 		return zero, err
 	}
-	sig, err := appUpdateReadLocal(filepath.Join(stage, appUpdateSignatureAsset), 256)
+	// Parsing JSON does not authenticate a release. For the new channel,
+	// only the exact protected cache and entire admin-owned parent chain
+	// give the local receipt the authority of the process that fetched the
+	// official GitHub metadata. No file in the user's desktop is trusted.
+	m, err := parseAppReleaseManifestBytes(trust, b)
 	if err != nil {
 		return zero, err
 	}
-	m, err := verifyAppRelease(trust, b, sig)
-	if err != nil {
-		return zero, err
+	if appReleaseIsGitHubPortable(m.Version) {
+		releaseParents, e := holdProtectedStartupParents(base)
+		if e != nil {
+			return zero, errors.New("не подтверждён системный путь защищённого временного файла обновления")
+		}
+		defer releaseParents()
+		// This is an unsigned receipt, not a bypass for a damaged legacy
+		// envelope. Old versions must follow their original signed path.
+		if _, e := os.Lstat(filepath.Join(stage, appUpdateSignatureAsset)); !os.IsNotExist(e) {
+			return zero, errors.New("неверный формат защищённого описания обновления")
+		}
+	} else {
+		sig, e := appUpdateReadProtectedPortableFile(filepath.Join(stage, appUpdateSignatureAsset), 256)
+		if e != nil {
+			return zero, e
+		}
+		m, err = verifyAppRelease(trust, b, sig)
+		if err != nil {
+			return zero, err
+		}
 	}
-	f, err := os.Open(path)
+	f, err := appUpdatePortableOpenOriginal(path, false)
 	if err != nil {
 		return zero, err
 	}
 	defer f.Close()
+	if !appUpdatePortableCanonicalDOS(syscall.Handle(f.Fd()), path) {
+		return zero, errors.New("защищённый путь изменился")
+	}
 	if err = validateAppUpdateFile(f, m); err != nil {
 		return zero, err
 	}
@@ -593,6 +673,48 @@ func appUpdateGuardPortableStage(path string) (func(), appReleaseManifest, error
 	return closeAll, m, nil
 }
 
+// The current channel has no signature on a public manifest. Establish the
+// *private handoff* authority with a protected digest of the complete
+// context after the parent has fetched/proved the original file and pinned
+// the source. Store only a hash (not a user's path, SID or profile) in the
+// readable stage. The child never trusts an unsigned caller-supplied digest.
+func appUpdatePortableContextDigest(v appUpdatePortableContext) ([]byte, error) {
+	b, err := json.Marshal(v)
+	if err != nil || len(b) > appUpdatePortablePipeMax {
+		return nil, errors.New("контекст переносного обновления слишком велик")
+	}
+	sum := sha256.Sum256(b)
+	return []byte(hex.EncodeToString(sum[:])), nil
+}
+
+func appUpdateBindPortableContext(stage string, v appUpdatePortableContext) error {
+	digest, err := appUpdatePortableContextDigest(v)
+	if err != nil {
+		return err
+	}
+	return appUpdateWriteProtectedPortableFile(appUpdateSecurePortableStorage, filepath.Join(stage, appUpdatePortableContextDigestLeaf),
+		func(f *os.File) error {
+			_, err := f.Write(digest)
+			return err
+		})
+}
+
+func appUpdateCheckPortableContextDigest(v appUpdatePortableContext, want []byte) error {
+	got, err := appUpdatePortableContextDigest(v)
+	if err != nil || !bytes.Equal(got, want) {
+		return errors.New("контекст переносного обновления не совпадает с защищённой записью")
+	}
+	return nil
+}
+
+func appUpdateCheckBoundPortableContext(stage string, v appUpdatePortableContext) error {
+	want, err := appUpdateReadProtectedPortableFile(filepath.Join(stage, appUpdatePortableContextDigestLeaf), 64)
+	if err != nil {
+		return errors.New("не подтверждена защищённая запись контекста переносного обновления")
+	}
+	return appUpdateCheckPortableContextDigest(v, want)
+}
+
 func startAppUpdatePortableInstaller(stage string, origin appUpdateOrigin, plan appUpdatePortablePlan) error {
 	path := filepath.Join(stage, appUpdateInstalledName)
 	releaseStage, m, err := appUpdateGuardPortableStage(path)
@@ -617,6 +739,11 @@ func startAppUpdatePortableInstaller(stage string, origin appUpdateOrigin, plan 
 	}
 	defer syscall.CloseHandle(inherit)
 	ctx := appUpdatePortableContext{Plan: plan, Integrity: origin.integrity, Resume: origin.resume}
+	if appReleaseIsGitHubPortable(m.Version) {
+		if err := appUpdateBindPortableContext(stage, ctx); err != nil {
+			return err
+		}
+	}
 	pipe, err := appUpdatePortableContextPipe(ctx)
 	if err != nil {
 		return err
@@ -906,7 +1033,12 @@ func runAppUpdatePortableInstaller(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err = appUpdatePortableVerifyProof(v.Plan.Proof, args[1], v.Plan.Identity); err != nil {
+	if appReleaseIsGitHubPortable(m.Version) {
+		if err = appUpdateCheckBoundPortableContext(filepath.Dir(ownExe), v); err != nil {
+			return err
+		}
+	}
+	if err = appUpdatePortableVerifyOriginProof(v.Plan, args[1]); err != nil {
 		return err
 	}
 	parentPath, err := appUpdatePortableParentPath(h)
@@ -985,13 +1117,16 @@ func appUpdatePortableRestartHandle(args []string) (h syscall.Handle, resume app
 		defer releaseStage()
 	}
 	if err != nil || m.Version != appVersion {
-		return fail(errors.New("не удалось подтвердить подписанный файл перезапуска"))
+		return fail(errors.New("не удалось подтвердить файл перезапуска"))
 	}
 	h, err = parseAppUpdateHandle(args[1])
 	if err != nil {
 		return fail(err)
 	}
 	v, err := consumeAppUpdatePortableContext(args[2], h)
+	if err == nil && appReleaseIsGitHubPortable(m.Version) {
+		err = appUpdateCheckBoundPortableContext(filepath.Dir(ownExe), v)
+	}
 	if err != nil {
 		syscall.CloseHandle(h)
 		return fail(err)

@@ -4,6 +4,10 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -16,10 +20,15 @@ func TestAppUpdatePortableDoesNotMigrateOrDisturbSession(t *testing.T) {
 	base := filepath.Join(root, appUpdateInstalledDir)
 	installed := filepath.Join(base, appUpdateInstalledName)
 	portable := filepath.Join(root, "Моя папка", "XProxy.exe")
-	if appUpdateModeForExecutable(portable, base) != appUpdatePortableMode ||
-		appUpdateModeForExecutable(strings.ToUpper(installed), base) != appUpdateReplaceMode ||
-		appUpdateModeForExecutable(appUpdateScheduledCopy(base), base) != appUpdatePortableMode {
-		t.Fatal("only the exact installed EXE should use automatic replacement")
+	if appUpdateModeForVersion("0.7.33", portable, base) != appUpdatePortableMode ||
+		appUpdateModeForVersion("0.7.33", strings.ToUpper(installed), base) != appUpdateReplaceMode ||
+		appUpdateModeForVersion("0.7.33", appUpdateScheduledCopy(base), base) != appUpdatePortableMode {
+		t.Fatal("only the exact legacy installed EXE should use installation replacement")
+	}
+	for _, path := range []string{portable, installed, appUpdateScheduledCopy(base)} {
+		if appUpdateModeForVersion("0.7.34", path, base) != appUpdatePortableMode {
+			t.Fatalf("new portable release attempted installation: %s", path)
+		}
 	}
 	if err := os.Mkdir(filepath.Dir(portable), 0700); err != nil {
 		t.Fatal(err)
@@ -216,5 +225,119 @@ func TestAppUpdateRejectsUnknownInstallerModeBeforeStopping(t *testing.T) {
 		if got := chooseAppUpdateNextStep(r, origin, origin, nil, false); got != appUpdateAbort {
 			t.Fatalf("unexpected %q installer mode reached step %v", mode, got)
 		}
+	}
+}
+
+func TestAppUpdateGitHubPortableStagesRawExecutableWithoutSignature(t *testing.T) {
+	base := filepath.Join(t.TempDir(), appUpdateInstalledDir)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(payload)
+	m := appReleaseManifest{Repo: "dany132/XProxy", Version: "0.7.34", OS: "windows", Arch: "amd64",
+		Asset: appReleaseAssetName("0.7.34"), SHA256: hex.EncodeToString(sum[:]), Size: int64(len(payload))}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The production HTTPS exact-tag authority has already been checked
+	// at the caller boundary; exercise byte verification, stage naming and
+	// cleanup through the same staging entry with isolated temp storage.
+	stage, err := appUpdatePreparePortableVerified(base, m, raw, nil, func(dst *os.File, want appReleaseManifest) error {
+		if want != m {
+			return errors.New("wrong metadata")
+		}
+		_, err := dst.Write(payload)
+		return err
+	}, testPortableUpdateStorage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(stage, appUpdateInstalledName)); err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("new portable EXE missing/wrong: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(stage, appUpdateManifestAsset)); err != nil || !bytes.Equal(got, raw) {
+		t.Fatalf("protected metadata missing/wrong: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stage, appUpdateSignatureAsset)); !os.IsNotExist(err) {
+		t.Fatalf("unexpected signature: %v", err)
+	}
+	if _, err := os.Stat(base); !os.IsNotExist(err) {
+		t.Fatalf("legacy installation directory created: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(stage, appUpdatePortableContextDigestLeaf), bytes.Repeat([]byte{'a'}, 64), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cache := appUpdatePortableBase(base)
+	appUpdateRemovePortableStageIn(cache, stage, testPortableUpdateDirectory)
+	if _, err := os.Stat(stage); !os.IsNotExist(err) {
+		t.Fatalf("verified stage was not cleaned: %v", err)
+	}
+	// A mismatched raw payload must not acquire the executable filename.
+	stage, err = appUpdatePreparePortableVerified(base, m, raw, nil, func(dst *os.File, _ appReleaseManifest) error {
+		_, err := dst.Write(bytes.Repeat([]byte{7}, len(payload)))
+		return err
+	}, testPortableUpdateStorage)
+	if err == nil || stage != "" {
+		t.Fatal("tampered raw payload accepted")
+	}
+	entries, err := os.ReadDir(cache)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("failed raw download left a staged file: %v %v", entries, err)
+	}
+}
+
+func TestAppUpdateGitHubPortableStageRechecksOfficialTagBeforeAnyWrite(t *testing.T) {
+	base := filepath.Join(t.TempDir(), appUpdateInstalledDir)
+	trust := appUpdateTrust{repo: "dany132/XProxy"}
+	payload := appUpdateSetupFixturePE(t, 84)
+	// Intentionally list the next release but not the previous tag; the
+	// production stage must make only the exact *incoming* tag request.
+	const version = "1.0.0"
+	official := appTestGitHubPortableRelease(trust, version, payload)
+	exact := "https://api.github.com/repos/" + trust.repo + "/releases/tags/v" + version
+	m, err := appGitHubPortableManifest(trust, official, version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged := m
+	forged.SHA256 = strings.Repeat("a", 64)
+	var requests []string
+	c := appTestGitHubPortableHTTP(t, map[string][]byte{exact: appTestGitHubPortableJSON(t, official)}, &requests)
+	holds, writes := 0, 0
+	hold := func(path string) (func(), error) {
+		if path != base {
+			t.Fatalf("unexpected stage parent: %s", path)
+		}
+		holds++
+		return func() {}, nil
+	}
+	write := func(f *os.File, _ appReleaseManifest) error {
+		writes++
+		_, err := f.Write(payload)
+		return err
+	}
+	r := appRelease{appReleaseManifest: forged, tag: "v" + version, manifest: appTestGitHubPortableJSON(t, forged)}
+	if stage, err := appUpdatePrepareGitHubPortableWith(context.Background(), c, base, trust, r, write, testPortableUpdateStorage, hold); err == nil || stage != "" || holds != 0 || writes != 0 {
+		t.Fatal("forged incoming manifest reached protected storage")
+	}
+	if len(requests) != 1 || requests[0] != exact {
+		t.Fatalf("did not authenticate exact incoming tag: %v", requests)
+	}
+	if _, err := os.Stat(appUpdatePortableBase(base)); !os.IsNotExist(err) {
+		t.Fatalf("forged metadata created a cache: %v", err)
+	}
+	r = appRelease{appReleaseManifest: m, tag: "v" + version, manifest: appTestGitHubPortableJSON(t, m)}
+	stage, err := appUpdatePrepareGitHubPortableWith(context.Background(), c, base, trust, r, write, testPortableUpdateStorage, hold)
+	if err != nil || stage == "" || holds != 1 || writes != 1 {
+		t.Fatalf("official stage not created: %v %d %d", err, holds, writes)
+	}
+	if len(requests) != 2 || requests[1] != exact {
+		t.Fatalf("unexpected extra request to previous version: %v", requests)
 	}
 }

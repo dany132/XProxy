@@ -4,8 +4,11 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,11 +18,12 @@ import (
 )
 
 const (
-	appUpdateReplaceMode       = "replace"
-	appUpdatePortableMode      = "portable"
-	appUpdateLegacyInstallMode = "install"
-	appUpdatePortableDir       = "XProxyPortableDownloads"
-	appUpdatePortablePartial   = "payload.download"
+	appUpdateReplaceMode               = "replace"
+	appUpdatePortableMode              = "portable"
+	appUpdateLegacyInstallMode         = "install"
+	appUpdatePortableDir               = "XProxyPortableDownloads"
+	appUpdatePortablePartial           = "payload.download"
+	appUpdatePortableContextDigestLeaf = "origin-context.sha256"
 	// Set the administrator group as owner as well as protecting the DACL.
 	// An ordinary user is otherwise allowed to modify an object they own.
 	appUpdatePortableFileSDDL = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)"
@@ -28,7 +32,14 @@ const (
 // Only the exact installed XProxy continues into the elevated updater.
 // A portable program is never elevated or overwritten by this handoff.
 func appUpdateModeForExecutable(exe, installedBase string) string {
-	if strings.EqualFold(exe, filepath.Join(installedBase, appUpdateInstalledName)) {
+	return appUpdateModeForVersion(appVersion, exe, installedBase)
+}
+
+func appUpdateModeForVersion(version, exe, installedBase string) string {
+	// Starting with the portable-only channel, even an EXE copied into
+	// the former install location remains a portable file. Never silently
+	// recreate an installer/registered application.
+	if !appReleaseIsGitHubPortable(version) && strings.EqualFold(exe, filepath.Join(installedBase, appUpdateInstalledName)) {
 		return appUpdateReplaceMode
 	}
 	return appUpdatePortableMode
@@ -73,6 +84,47 @@ func appUpdatePreparePortableWithStorage(installedBase string, trust appUpdateTr
 	if err != nil {
 		return "", err
 	}
+	return appUpdatePreparePortableVerified(installedBase, m, manifest, signature, write, storage)
+}
+
+// Unlike signed legacy releases, unsigned current metadata is authentic only
+// when fetched from the official GitHub API by this process. Re-check the
+// exact tag before writing data into an executable privileged stage. The
+// on-disk manifest is not a distributable signature or general trust token.
+func appUpdatePrepareGitHubPortable(ctx context.Context, installedBase string, trust appUpdateTrust, r appRelease,
+	write func(*os.File, appReleaseManifest) error) (string, error) {
+	return appUpdatePrepareGitHubPortableWith(ctx, appUpdateClient(), installedBase, trust, r, write,
+		appUpdateSecurePortableStorage, holdProtectedStartupParents)
+}
+
+func appUpdatePrepareGitHubPortableWith(ctx context.Context, client *http.Client, installedBase string, trust appUpdateTrust, r appRelease,
+	write func(*os.File, appReleaseManifest) error, storage appUpdatePortableStorage, holdParents func(string) (func(), error)) (string, error) {
+	if !appReleaseIsGitHubPortable(r.Version) || len(r.signature) != 0 || r.tag != "v"+r.Version ||
+		!appIsNewer(r.Version, appVersion) {
+		return "", errors.New("недопустимый выпуск переносного XProxy")
+	}
+	proofCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	m, err := verifyAppGitHubRelease(proofCtx, client, trust, r.manifest)
+	cancel()
+	if err != nil || m != r.appReleaseManifest {
+		return "", errors.New("описание файла на GitHub изменилось; повторите проверку обновления")
+	}
+	// The receipt obtained from HTTPS is meaningful offline only inside a
+	// directory whose entire privileged parent chain ordinary users cannot
+	// replace, delete or reconfigure. Hold the chain until staging finishes.
+	releaseParents, err := holdParents(installedBase)
+	if err != nil {
+		return "", errors.New("не подтверждён системный путь защищённого временного файла обновления")
+	}
+	defer releaseParents()
+	return appUpdatePreparePortableVerified(installedBase, m, r.manifest, nil, write, storage)
+}
+
+// Internal only: callers must have authenticated m via a signed historical
+// envelope or a fresh exact-tag HTTPS GitHub response in the current process.
+// Tests supply isolated storage after this authority boundary.
+func appUpdatePreparePortableVerified(installedBase string, m appReleaseManifest, manifest, signature []byte,
+	write func(*os.File, appReleaseManifest) error, storage appUpdatePortableStorage) (string, error) {
 	cache := appUpdatePortableBase(installedBase)
 	if err := storage.protectDir(cache, true); err != nil {
 		return "", err
@@ -105,6 +157,9 @@ func appUpdatePreparePortableWithStorage(installedBase string, trust appUpdateTr
 		name string
 		data []byte
 	}{{appUpdateManifestAsset, manifest}, {appUpdateSignatureAsset, signature}} {
+		if item.name == appUpdateSignatureAsset && len(signature) == 0 {
+			continue // current releases publish no detached signature
+		}
 		if err := appUpdateWriteProtectedPortableFile(storage, filepath.Join(stage, item.name), func(f *os.File) error {
 			_, err := f.Write(item.data)
 			return err
@@ -156,8 +211,8 @@ func appUpdateRemovePortableStageIn(cache, stage string, protect func(string, bo
 	if !appUpdatePortableStageTrusted(cache, stage, protect) {
 		return
 	}
-	// The mapped payload may be the current GUI or its helper. Do not remove
-	// the signed envelope while that image cannot be deleted.
+	// The mapped payload may be the current GUI or its helper. Retain the
+	// authenticated stage record while that image cannot be deleted.
 	payload := filepath.Join(stage, appUpdateInstalledName)
 	if _, e := os.Lstat(payload); e == nil {
 		if appUpdatePathCheck(payload, false) != nil || os.Remove(payload) != nil {
@@ -166,7 +221,7 @@ func appUpdateRemovePortableStageIn(cache, stage string, protect func(string, bo
 	} else if !os.IsNotExist(e) {
 		return
 	}
-	for _, name := range []string{appUpdatePortablePartial, appUpdateManifestAsset, appUpdateSignatureAsset} {
+	for _, name := range []string{appUpdatePortablePartial, appUpdateManifestAsset, appUpdateSignatureAsset, appUpdatePortableContextDigestLeaf} {
 		path := filepath.Join(stage, name)
 		if appUpdatePathCheck(path, false) == nil {
 			_ = os.Remove(path)
@@ -256,6 +311,35 @@ func appUpdateVerifyPortableFile(path string) error {
 	}
 	defer syscall.CloseHandle(h)
 	return appUpdateValidatePortableFileHandle(h, sd)
+}
+
+// Read a protected internal receipt through a single read-locked handle.
+// The caller separately pins/verifies the parent directory chain. A digest
+// in a user-writable file is never accepted just because its JSON parses.
+func appUpdateReadProtectedPortableFile(path string, limit int64) ([]byte, error) {
+	sd, err := appUpdatePortableFileDescriptor()
+	if err != nil {
+		return nil, err
+	}
+	defer kernel.NewProc("LocalFree").Call(sd)
+	h, err := syscall.CreateFile(utf(path), syscall.GENERIC_READ|0x20000 /* READ_CONTROL */, syscall.FILE_SHARE_READ,
+		nil, syscall.OPEN_EXISTING, syscall.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(h), path)
+	defer f.Close()
+	if err := appUpdateValidatePortableFileHandle(h, sd); err != nil {
+		return nil, err
+	}
+	if !appUpdatePortableCanonicalDOS(h, path) {
+		return nil, errors.New("защищённый путь данных обновления изменился")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || int64(len(b)) > limit {
+		return nil, errors.New("не удалось прочитать данные обновления")
+	}
+	return b, nil
 }
 
 func appUpdateValidatePortableFileHandle(h syscall.Handle, expected uintptr) error {
