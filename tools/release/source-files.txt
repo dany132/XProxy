@@ -187,6 +187,7 @@ app_special_ndis_msi_windows.go
 app_special_ndis_windows_test.go
 app_legacy_cleanup_trust_windows.go
 app_legacy_cleanup_profile_windows.go
+app_legacy_cleanup_profile_windows_test.go
 app_legacy_cleanup_registry_windows.go
 app_legacy_cleanup_startup_windows.go
 app_legacy_cleanup_startup_copy_windows.go
