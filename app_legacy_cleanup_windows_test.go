@@ -212,7 +212,7 @@ func TestAppLegacyCleanupStockInstalledRecordRequiresLiveSignedCanonicalAnchor(t
 			t.Fatalf("known Setup version %s excluded", v)
 		}
 	}
-	for _, v := range []string{"", "0.7.20", "0.7.29", "0.7.24-beta", "0.7.25-beta", "0.7.26-preview.1", "0.7.26.0"} {
+	for _, v := range []string{"", "0.7.20", "0.7.30", "0.7.24-beta", "0.7.25-beta", "0.7.26-preview.1", "0.7.26.0"} {
 		if appLegacyCleanupKnownStockRegistryVersion(v) {
 			t.Fatalf("unknown version %q eligible for the stock ACL case", v)
 		}
