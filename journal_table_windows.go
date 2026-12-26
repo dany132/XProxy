@@ -180,6 +180,35 @@ func fitJournalCell(dc uintptr, text string, width int32) string {
 	return string(r[:low]) + "…"
 }
 
+func wrapJournalDetails(dc uintptr, text string, width int32) []string {
+	text = journalCleanCell(text)
+	var lines []string
+	for len(text) > 0 {
+		// Bound measurement work even for a long URL with no spaces.
+		r := []rune(text)
+		n := min(len(r), 512)
+		prefix := string(r[:n])
+		fit := fitJournalCell(dc, prefix, width)
+		if fit != prefix {
+			n = max(1, len([]rune(strings.TrimSuffix(fit, "…"))))
+		}
+		if n < len(r) {
+			for i := n - 1; i >= n/2; i-- {
+				if r[i] == ' ' {
+					n = i + 1
+					break
+				}
+			}
+		}
+		lines = append(lines, strings.TrimSpace(string(r[:n])))
+		text = strings.TrimSpace(string(r[n:]))
+	}
+	if len(lines) == 0 {
+		return []string{""}
+	}
+	return lines
+}
+
 func journalTableLine(e journalEntry, dc uintptr, cols journalColumns) string {
 	cells := [4]string{e.stamp, e.event, e.details, e.component}
 	if strings.HasPrefix(e.raw, appUpdateProgressPrefix) {
@@ -198,14 +227,28 @@ func journalTableLine(e journalEntry, dc uintptr, cols journalColumns) string {
 		cells[3] = "—"
 	}
 	const separator = "\t"
+	var extra []string
 	for i, value := range cells {
 		width := cols[i+1] - cols[i]
 		// RichEdit's shaping (including Cyrillic fallback) may advance
 		// farther than GDI text measurement. Leave explicit cell clearance.
 		gutter := max(int32(max(2, scaleMain(9))), width*12/100)
+		if i == 2 {
+			parts := wrapJournalDetails(dc, value, width-gutter)
+			cells[i] = parts[0]
+			extra = parts[1:]
+			continue
+		}
 		cells[i] = fitJournalCell(dc, value, cols[i+1]-cols[i]-gutter)
 	}
-	return strings.Join(cells[:], separator)
+	var b strings.Builder
+	b.WriteString(strings.Join(cells[:], separator))
+	for _, part := range extra {
+		b.WriteString("\r\n\t\t")
+		b.WriteString(part)
+		b.WriteString("\t")
+	}
+	return b.String()
 }
 
 type journalTextFont struct {
@@ -357,11 +400,15 @@ func (v *journalTableView) render(h uintptr) {
 			if line != 0 {
 				rows.WriteString("\r\n")
 			}
-			rows.WriteString(journalTableLine(e, dc, v.cols))
-			if e.failed {
-				failed = append(failed, line)
+			row := journalTableLine(e, dc, v.cols)
+			rows.WriteString(row)
+			count := 1 + strings.Count(row, "\n")
+			for i := 0; i < count; i++ {
+				if e.failed {
+					failed = append(failed, line)
+				}
+				line++
 			}
-			line++
 		}
 		v.placeholder = line == 0
 		if v.placeholder {

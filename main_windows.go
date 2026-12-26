@@ -216,6 +216,8 @@ func makeUI() {
 	updateSiteCard()
 }
 
+var localBuild string
+
 func mainWindowTitle() string { return "XProxy " + appVersion }
 func uiFont(size, weight uintptr) uintptr {
 	h, _, _ := gdi.NewProc("CreateFontW").Call(^size+1, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(utf("Segoe UI"))))

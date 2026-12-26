@@ -387,13 +387,7 @@ func socksInbound(tag string, port int) obj {
 
 func configsWithActivity(s State, ports map[string]int, activity map[string]activityRoute, ownExe string) (obj, obj, error) {
 	in, out, route, pr := []obj{}, []obj{{"tag": "blocked", "protocol": "blackhole"}}, []obj{}, []obj{}
-	dnsProfile := globalServer(s)
-	if err := s.DNS.validate(); err != nil {
-		return nil, nil, err
-	}
-	dnsForPrograms := s.DNS.Enabled && len(s.Rules) != 0
-	dnsForSites := s.proxyDNSForSites()
-	dnsEnabled := dnsForPrograms || dnsForSites
+	s.DNS = DNSSettings{}
 	seen := map[string]bool{}
 	excludes := append([]string(nil), filterProcessExclusions[:]...)
 	pm := map[string]Profile{}
@@ -430,9 +424,7 @@ func configsWithActivity(s State, ports map[string]int, activity map[string]acti
 		if a, ok := activity[activityKey(r.Path)]; ok {
 			port = a.port
 			inbound, outbound := socksInbound(a.tag, port), "out-"+r.ProfileID
-			if dnsForPrograms && r.ProfileID == dnsProfile {
-				inbound, outbound = dnsAppInbound(a.tag, port), appDNSOutbound
-			}
+
 			in = append(in, inbound)
 			route = append(route, obj{"type": "field", "ruleTag": a.tag, "inboundTag": []string{a.tag}, "outboundTag": outbound})
 		}
@@ -450,9 +442,7 @@ func configsWithActivity(s State, ports map[string]int, activity map[string]acti
 		used[port] = true
 		it, ot := "in-"+p.ID, "out-"+p.ID
 		inbound, target := socksInbound(it, port), ot
-		if dnsForPrograms && p.ID == dnsProfile && len(activity) == 0 {
-			inbound, target = dnsAppInbound(it, port), appDNSOutbound
-		}
+
 		in = append(in, inbound)
 		out = append(out, outboundFor(p, ot))
 		route = append(route, obj{"type": "field", "inboundTag": []string{it}, "outboundTag": target})
@@ -460,32 +450,13 @@ func configsWithActivity(s State, ports map[string]int, activity map[string]acti
 	if len(in) == 0 {
 		return nil, nil, fmt.Errorf("Нет активных профилей")
 	}
-	if dnsEnabled {
-		if ports[dnsProfile] == 0 {
-			return nil, nil, fmt.Errorf("Нет активного сервера для DNS")
-		}
-		if dnsForPrograms {
-			o := outboundFor(pm[dnsProfile], appDNSOutbound)
-			o["targetStrategy"] = "ForceIP"
-			out = append(out, o)
-		}
-		if dnsForSites {
-			// This clone receives only destinations that already matched a
-			// site domain rule. Never send the resolver's own HTTPS to it.
-			o := outboundFor(pm[dnsProfile], siteDNSOutbound)
-			o["targetStrategy"] = "ForceIP"
-			out = append(out, o)
-		}
-		route = append(route, obj{"type": "field", "inboundTag": []string{dnsQueryTag}, "outboundTag": "out-" + dnsProfile})
-	}
+
 	level := "warning"
 	if len(activity) != 0 || s.Sites.Enabled {
 		level = "info"
 	}
 	x := obj{"log": obj{"loglevel": level, "access": "none"}, "inbounds": in, "outbounds": out, "routing": obj{"domainStrategy": "AsIs", "rules": route}}
-	if dnsEnabled {
-		x["dns"] = obj{"tag": dnsQueryTag, "servers": []string{s.DNS.endpoint()}}
-	}
+
 	f := obj{"logLevel": "Info", "bypassLan": true, "dns": obj{"mode": "Direct"}, "proxies": pr, "excludes": excludes}
 	if err := attachSiteRouting(s, x); err != nil {
 		return nil, nil, err

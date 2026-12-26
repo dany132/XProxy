@@ -145,6 +145,21 @@ func githubComponentClient(download bool) *http.Client {
 	}}
 }
 
+type downloadCallbackKey struct{}
+type componentProgressReader struct {
+	io.Reader
+	n, total int64
+	report   func(int32)
+}
+
+func (r *componentProgressReader) Read(b []byte) (int, error) {
+	n, err := r.Reader.Read(b)
+	r.n += int64(n)
+	if n > 0 {
+		r.report(int32(min(100, r.n*100/r.total)))
+	}
+	return n, err
+}
 func readComponentResponse(ctx context.Context, c *http.Client, address string, limit int64, isAPI bool) ([]byte, error) {
 	req, e := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if e != nil {
@@ -170,7 +185,13 @@ func readComponentResponse(ctx context.Context, c *http.Client, address string, 
 	if limit < 1 || rsp.ContentLength > limit {
 		return nil, fmt.Errorf("ответ превышает допустимый размер")
 	}
-	b, e := io.ReadAll(io.LimitReader(rsp.Body, limit+1))
+	var source io.Reader = rsp.Body
+	if report, ok := ctx.Value(downloadCallbackKey{}).(func(int32)); ok && !isAPI && rsp.ContentLength > 0 {
+		report(0)
+		source = &componentProgressReader{Reader: source, total: rsp.ContentLength, report: report}
+		defer report(-1)
+	}
+	b, e := io.ReadAll(io.LimitReader(source, limit+1))
 	if e != nil {
 		return nil, componentLifecycleProblem{"не удалось прочитать ответ в допустимом размере", componentLifecycleFailure(e)}
 	}
@@ -300,4 +321,17 @@ func (n *startupUpdateNotice) take(expired bool) (string, bool) {
 		items = append(items, "ProxiFyre "+n.filterVersion)
 	}
 	return strings.Join(items, ", "), true
+}
+
+type componentPortKey struct{}
+
+// Scope the route to this operation. Keep the existing TLS, redirect and
+// digest checks and never inherit machine proxy settings.
+func routedComponentClient(ctx context.Context, download bool) *http.Client {
+	c := githubComponentClient(download)
+	if port, ok := ctx.Value(componentPortKey{}).(int); ok {
+		t := c.Transport.(*http.Transport)
+		t.Proxy = http.ProxyURL(&url.URL{Scheme: "socks5", Host: "127.0.0.1:" + strconv.Itoa(port)})
+	}
+	return c
 }

@@ -10,12 +10,11 @@ import (
 	"unsafe"
 )
 
-// Monitoring is advisory. Only the successful, applied routes are compared,
-// and no result is allowed to change filtering or the saved program rules.
-const programPathWatchInterval = 60 * time.Second
+const programPathWatchInterval = 15 * time.Second
 const programPathWatchBatch = 16
 
 type programPathWatchProbe struct {
+	expected string
 	anchor   string
 	applied  string
 	identity programPackageIdentity
@@ -165,8 +164,30 @@ func pollProgramPathWatch(now time.Time, run *coreRun, allowed bool) {
 	case r := <-programPathWatchResults:
 		programPathWatchPending = false
 		if usable {
+			var confirmed []programPathWatchProbe
+			if r.watch == watch && r.offset >= 0 && r.offset+len(r.observations) <= len(watch.probes) {
+				for i, o := range r.observations {
+					p := watch.probes[r.offset+i]
+					if o.next != "" && o.confirmedAgain(watch.seen[activityKey(p.anchor)]) {
+						p.expected = o.next
+						confirmed = append(confirmed, p)
+					}
+				}
+			}
 			if watch.accept(r) {
-				log("Путь к программе из правил изменился или больше недоступен. Проверьте правила, затем отключите и снова подключите XProxy.")
+				watch.warned = false
+				watch.seen = make(map[string]programPathWatchObservation)
+				watch.offset = (r.offset + len(r.observations)) % len(watch.probes)
+				watch.next = now.Add(time.Minute)
+				if !exitRequested && !componentInstallInProgress && !pendingUpdateStartupCopy.pending() && componentOverviewWindow == 0 {
+					next := cloneState()
+					paths := resolveStateProgramRules(next, windowsProgramRuleResolver())
+					if refreshMovedRules(&next, confirmed, paths) {
+						startProgramRuleApply(run, cloneState(), next, "Пути обновлённых программ восстановлены", "")
+						return
+					}
+				}
+				log("Путь программы пока не подтверждён. Правило сохранено, проверка повторится автоматически.")
 			}
 		} else if watch != nil && r.watch == watch {
 			// A check overlapping another UI operation isn't a consecutive observation.
@@ -202,4 +223,28 @@ func pollProgramPathWatch(now time.Time, run *coreRun, allowed bool) {
 		}
 		programPathWatchResults <- programPathWatchResult{watch: watch, offset: offset, observations: observations}
 	}()
+}
+
+func refreshMovedRules(next *State, probes []programPathWatchProbe, paths programRulePaths) bool {
+	if _, err := paths.effectiveState(*next); err != nil {
+		return false
+	}
+	changed := false
+	for i, rule := range next.Rules {
+		got := paths.lookup(rule.Path)
+		if got.path == "" || got.ambiguous || got.waiting || got.accessDenied || got.unconfirmed {
+			continue
+		}
+		for _, p := range probes {
+			if strings.EqualFold(p.anchor, rule.Path) && strings.EqualFold(p.expected, got.path) && !strings.EqualFold(p.applied, got.path) && strings.EqualFold(filepath.Base(p.applied), filepath.Base(got.path)) {
+				next.Rules[i].Path = got.path
+				changed = true
+				break
+			}
+		}
+	}
+	if changed {
+		*next, _ = windowsProgramRuleResolver().withConfirmedPackageIdentities(*next)
+	}
+	return changed
 }

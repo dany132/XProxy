@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 )
 
 // The UI owns these fields. The task worker only observes its context and
@@ -63,7 +64,21 @@ func recoverPendingFilterComponentUpdates() error {
 
 // The only entry point is the Components window. Its warning is already
 // visible next to this explicit action; never start from launch/check alone.
-func startComponentInstall(plan componentInstallPlan) {
+var componentDownloadPercent, componentPreparingRow atomic.Int32
+var componentSelectedRows componentInstallPlan
+
+func componentChoice(plan componentInstallPlan, id int) componentInstallPlan {
+	switch id {
+	case idComponentOverviewCore:
+		return componentInstallPlan{xray: plan.xray}
+	case idComponentOverviewFilter:
+		return componentInstallPlan{filter: plan.filter, externalFilter: plan.externalFilter}
+	case idComponentOverviewInstall:
+		return plan
+	}
+	return componentInstallPlan{}
+}
+func startComponentInstall(plan componentInstallPlan, id int) {
 	owner, current := componentOverviewWindow, active
 	if owner == 0 || call("IsWindowVisible", owner) == 0 || componentOverviewWarnedRun != current ||
 		!componentInstallAllowed() || !plan.available() || plan != componentOverviewRenderedPlan ||
@@ -71,10 +86,22 @@ func startComponentInstall(plan componentInstallPlan) {
 		renderComponentOverview()
 		return
 	}
+	plan = componentChoice(plan, id)
+	if !plan.available() {
+		return
+	}
+	componentSelectedRows = plan
+	componentPreparingRow.Store(0)
+	componentDownloadPercent.Store(-1)
 	ctx, cancel := context.WithCancel(context.Background())
 	saved := cloneState()
 	gate := &componentPreparationGate{}
 	target := win
+	ctx = context.WithValue(ctx, downloadCallbackKey{}, func(p int32) {
+		if componentDownloadPercent.Swap(p) != p {
+			call("PostMessageW", target, wmComponentInstallPhase, 0, 0)
+		}
+	})
 	componentInstallInProgress = true
 	componentInstallGate = gate
 	componentInstallCancel = cancel
@@ -84,6 +111,10 @@ func startComponentInstall(plan componentInstallPlan) {
 	siteApplyCancel = cancel
 	siteApplyStopRequested = false
 	siteApplyOperation = "Обновляем компоненты…"
+	if current != nil {
+		componentInstallOverviewStatus = "Загрузка через XProxy. После проверки пакетов соединение перезапустится."
+		siteApplyOperation = componentInstallOverviewStatus
+	}
 	log(siteApplyOperation)
 	task(func() taskResult { return runComponentInstall(ctx, current, saved, gate, target, plan) })
 	renderComponentOverview()
@@ -99,11 +130,7 @@ func finishComponentInstallUI(result taskResult) bool {
 	componentOverviewResult = nil // Never allow a second install from the consumed offer.
 	componentInstallOverviewStatus = result.msg
 	if result.err != nil {
-		cause, remainder, multiple := strings.Cut(result.err.Error(), "\n")
-		componentInstallOverviewStatus = "Обновление не завершено: " + cause
-		if multiple && remainder != "" {
-			componentInstallOverviewStatus += ". Остальные подробности в журнале."
-		}
+		componentInstallOverviewStatus = "Обновление не завершено: " + strings.ReplaceAll(result.err.Error(), "\n", "\r\n")
 	}
 	if result.err == nil && result.msg == "" {
 		componentInstallOverviewStatus = "Обновление завершено. Можно проверить версии."
@@ -115,7 +142,7 @@ func finishComponentInstallUI(result taskResult) bool {
 	} else {
 		renderComponentOverview()
 	}
-	return componentOverviewWindow != 0
+	return result.err == nil && componentOverviewWindow != 0
 }
 
 func cancelComponentInstallFromOverview() {
@@ -172,6 +199,11 @@ func runComponentInstall(ctx context.Context, current *coreRun, saved State, gat
 		if current.cmd == nil || current.cmd.Path == "" {
 			return taskResult{err: errors.New("не удалось подтвердить путь запущенного Xray")}
 		}
+		port := current.ports[globalServer(saved)]
+		if !current.alive() || port < 1 || port > 65535 {
+			return taskResult{err: errors.New("У выбранного сервера нет активного SOCKS-порта. Загрузка остановлена, подключение не менялось.")}
+		}
+		ctx = context.WithValue(ctx, componentPortKey{}, port)
 		oldBinary = filepath.Clean(current.cmd.Path)
 		if !strings.EqualFold(oldBinary, selectedBinary()) {
 			return taskResult{err: errors.New("запущенное ядро Xray отличается от выбранного; сначала отключите XProxy и проверьте выбранное ядро")}
@@ -208,7 +240,15 @@ func runComponentInstall(ctx context.Context, current *coreRun, saved State, gat
 	var last taskResult
 	var stopped, recoveryNeeded, sessionVerified bool
 	if xray.installable() {
+		componentPreparingRow.Store(1)
+		call("PostMessageW", target, wmComponentInstallPhase, 0, 0)
 		candidate, err := prepareComponentCore(ctx, xray, saved.Sites)
+		if err == nil && candidate != nil && current != nil && !cancelled() {
+			if err = candidate.testLiveConfig(ctx, current); err != nil {
+				candidate.Discard()
+				candidate = nil
+			}
+		}
 		if cancelled() {
 			if candidate != nil {
 				candidate.Discard()
@@ -229,6 +269,8 @@ func runComponentInstall(ctx context.Context, current *coreRun, saved State, gat
 		})
 	}
 	if filter.Found {
+		componentPreparingRow.Store(2)
+		call("PostMessageW", target, wmComponentInstallPhase, 0, 0)
 		candidate, err := stageFilterComponentUpdateContext(ctx, filter)
 		if cancelled() {
 			if candidate != nil {
@@ -250,6 +292,8 @@ func runComponentInstall(ctx context.Context, current *coreRun, saved State, gat
 		})
 	}
 	if externalFilter.Found {
+		componentPreparingRow.Store(2)
+		call("PostMessageW", target, wmComponentInstallPhase, 0, 0)
 		candidate, err := stageExternalFilterComponentUpdate(ctx, externalFilter)
 		if cancelled() {
 			if candidate != nil {

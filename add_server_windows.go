@@ -96,25 +96,6 @@ func showSOCKSResults() {
 	}
 }
 
-func saveDNSSettings() error {
-	next := cloneState()
-	dns, err := dnsSettingsFromEditor(send(dnsMode, 0xf0, 0, 0) == 1, send(dnsSitesMode, 0xf0, 0, 0) == 1, textOf(addInput))
-	if err != nil {
-		return err
-	}
-	next.DNS = dns
-	if err := saveState(next); err != nil {
-		return fmt.Errorf("Не удалось сохранить DNS: %w", err)
-	}
-	state = next
-	if active != nil {
-		log("Настройки DNS сохранены. Изменения вступят в силу при следующем подключении.")
-	} else {
-		log("Настройки DNS сохранены")
-	}
-	return nil
-}
-
 var addClassRegistered bool
 
 func addProfileLinks(input string) error {
@@ -247,10 +228,7 @@ func addServerWnd(h, m, w, l uintptr) uintptr {
 		case idAdd:
 			var err error
 			title := "Добавить сервер"
-			if editingDNS {
-				title = dnsSettingsTitle
-				err = saveDNSSettings()
-			} else if editingSOCKS {
+			if editingSOCKS {
 				title = "Настроить SOCKS5"
 				err = saveManualSOCKS()
 			} else {
@@ -283,7 +261,7 @@ func openAddServer() {
 	defer func() { socksEditing = nil }()
 	openSOCKSAfter = false
 	openSubscriptionsAfter = false
-	openEditorMode(false, false)
+	openEditorMode(false)
 	if openSubscriptionsAfter {
 		openSubscriptionsAfter = false
 		openSubscriptions()
@@ -291,13 +269,12 @@ func openAddServer() {
 	}
 	if openSOCKSAfter {
 		openSOCKSAfter = false
-		openEditorMode(false, true)
+		openEditorMode(true)
 	}
 }
 
-func openEditor(dns bool) { openEditorMode(dns, false) }
-
-func openEditorMode(dns, socks bool) {
+func openEditorMode(socks bool) {
+	const dns = false
 	editingSOCKS = socks
 	socksGeneration++
 	editingDNS = dns

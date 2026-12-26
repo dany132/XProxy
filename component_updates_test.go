@@ -69,7 +69,7 @@ func TestComponentUpdateStableAndOfficial(t *testing.T) {
 		}
 	}
 	p := releaseFixture(t, filterRepo, "v2.11.0", "ProxiFyre-2.11.0-win-x64-setup.exe", []byte("fixture"))
-	update = getComponentUpdate(ctx, releaseFixtureClient(t, filterRepo, p), filterRepo, embeddedFilterVersion)
+	update = getComponentUpdate(ctx, releaseFixtureClient(t, filterRepo, p), filterRepo, "2.10.1")
 	if !update.Found || update.installable() {
 		t.Fatalf("expected a notification-only ProxiFyre update: %+v", update)
 	}

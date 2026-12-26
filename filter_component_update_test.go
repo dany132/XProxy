@@ -54,9 +54,13 @@ func filterTransactionFixture(t *testing.T, official []byte) (*filterComponentUp
 	}
 	tx.plan = filterComponentPlan{
 		Token:    "0123456789abcdef01234567",
-		Previous: identifyFilterPackage(embeddedFilterVersion, []byte("fixture-old-ZIP"), old),
+		Previous: identifyFilterPackage("2.10.1", []byte("fixture-old-ZIP"), old),
 		Next:     identifyFilterPackage("2.11.0", nextArchive, next),
 	}
+	// Match the synthetic marker-less package only for this serial fixture.
+	originalLegacy := fullFilterLegacyPackage
+	fullFilterLegacyPackage = tx.plan.Previous
+	t.Cleanup(func() { fullFilterLegacyPackage = originalLegacy })
 	if err := os.Mkdir(tx.live(), 0700); err != nil {
 		t.Fatal(err)
 	}

@@ -253,7 +253,7 @@ func runtimeLegacyRepairIdle(w *runtimeWorkspace, sid string) error {
 		return errRuntimeWorkspaceRepairPending
 	}
 	if err := appFullUninstallCoreBlockJournal(filepath.Join(localDir(), "browser-proxy-recovery.dpapi"),
-		filepath.Join(w.root, "session.json"), filterUpdateJournalPath(w.root), externalFilterJournal(w.root),
+		filterUpdateJournalPath(w.root), externalFilterJournal(w.root),
 		filepath.Join(w.root, componentCoreSelection)); err != nil {
 		return errRuntimeWorkspaceRepairPending
 	}
@@ -343,9 +343,82 @@ func holdRuntimeLegacyCore(root, sid string) (func(), func(bool) bool, error) {
 	return closeAll, verify, nil
 }
 
-// Called solely from an explicit Connect action. The strict startup/mutation
-// guards never repair a folder, the installer never adopts a writable folder,
-// and an unexpected owner or DACL is retained without changes.
+// Only adopt an exact, stopped, managed session with no previous bytes to
+// restore. Never carry writable legacy payloads into privileged recovery.
+func legacySessionMatches(root string, s service, raw, cfg []byte) bool {
+	if s.State != "Stopped" || !ownsBootstrapFilter(root, s) {
+		return false
+	}
+	normalized := comparableFilterConfig(cfg)
+	if normalized == nil {
+		return false
+	}
+	expected := journal{ConfigPath: filepath.Join(root, managedFilterDirName, filterConfigFile), NewHash: hash(cfg), NormalizedHash: hash(normalized)}
+	return bytes.Equal(raw, jsonBytes(expected))
+}
+
+var errLegacySessionMismatch = errors.New("Не удалось подтвердить журнал прежнего сеанса и конфигурацию ProxiFyre. Файлы сохранены. Проверьте службу и конфигурацию фильтра")
+
+func holdLegacySession(root string) (func(), error) {
+	path := filepath.Join(root, "session.json")
+	if _, err := os.Lstat(path); os.IsNotExist(err) {
+		return nil, nil
+	}
+	h, info, closeLog, err := appFullUninstallCoreOpenAccess(path, false, false, true, true)
+	if err != nil {
+		return nil, errLegacySessionMismatch
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			closeLog()
+		}
+	}()
+	if info.FileSizeHigh != 0 || info.FileSizeLow > 4096 {
+		return nil, errLegacySessionMismatch
+	}
+	sd, err := bootstrapRootSecurity(h)
+	if err != nil {
+		return nil, errLegacySessionMismatch
+	}
+	owner, _, _ := appUpdateACLParts(sd)
+	trusted := bootstrapOwnerTrusted(owner)
+	kernel.NewProc("LocalFree").Call(sd)
+	if !trusted {
+		return nil, errLegacySessionMismatch
+	}
+	s, err := getService()
+	if err != nil || !ownsBootstrapFilter(root, s) || s.State != "Stopped" {
+		return nil, errLegacySessionMismatch
+	}
+	dir := filepath.Join(root, managedFilterDirName)
+	p := filepath.Join(dir, filterConfigFile)
+	ch, ci, closeCfg, err := appFullUninstallCoreOpenAccess(p, false, false, true, true)
+	if err != nil {
+		return nil, errLegacySessionMismatch
+	}
+	defer func() {
+		if !ok {
+			closeCfg()
+		}
+	}()
+	if ci.FileSizeHigh != 0 || ci.FileSizeLow > 16<<20 || !runtimeConfidentialObject(dir, true, false) || !appFullUninstallCorePrivateHandle(ch) {
+		return nil, errLegacySessionMismatch
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, errLegacySessionMismatch
+	}
+	cfg, err := os.ReadFile(p)
+	defer clear(cfg)
+	if err != nil || !legacySessionMatches(root, s, raw, cfg) {
+		return nil, errLegacySessionMismatch
+	}
+	ok = true
+	return func() { closeCfg(); closeLog() }, nil
+}
+
+// Invoked with consent at startup or on Connect.
 func repairRuntimeWorkspaceWithConsent(approve func() bool) error {
 	w := guiRuntimeWorkspace
 	if w == nil || w.root == "" {
@@ -403,6 +476,19 @@ func repairRuntimeWorkspaceWithConsent(approve func() bool) error {
 	if err := runtimeLegacyRepairIdle(w, sid); err != nil {
 		return err
 	}
+	releaseSession, err := holdLegacySession(w.root)
+	if err != nil {
+		return err
+	}
+	pending := releaseSession != nil
+	defer func() {
+		if releaseSession != nil {
+			releaseSession()
+		}
+	}()
+	if err := runtimeLegacyRepairIdle(w, sid); err != nil {
+		return err
+	}
 	if err := tightenLegacyBootstrapACL(h, userSID); err != nil {
 		return errRuntimeWorkspaceUnsafe
 	}
@@ -412,7 +498,18 @@ func repairRuntimeWorkspaceWithConsent(approve func() bool) error {
 	if err := runtimeLegacyRepairIdle(w, sid); err != nil {
 		return err
 	}
-	return requireRuntimeWorkspace()
+	if err := requireRuntimeWorkspace(); err != nil {
+		return err
+	}
+	if !pending {
+		return appFullUninstallCoreBlockJournal(filepath.Join(w.root, "session.json"))
+	}
+	if !runtimeConfidentialObject(filepath.Join(w.root, "session.json"), false, false) {
+		return errRuntimeWorkspaceUnsafe
+	}
+	releaseSession()
+	releaseSession = nil
+	return restoreFilterSession()
 }
 
 func openRuntimeChildDir(path string) (func(), error) {
@@ -1096,7 +1193,7 @@ func startCoreWithMode(s State, ids []string, incident [8]byte, existingOnly boo
 		if !ok {
 			return nil, nil, fmt.Errorf("подготовленное ядро Xray недоступно")
 		}
-		return startCoreBinary(s, ids, incident, binary)
+		return startCoreBinary(s, ids, incident, binary, trial.candidate.Version)
 	}
 	ensure := ensureXray
 	if existingOnly {
@@ -1106,14 +1203,14 @@ func startCoreWithMode(s State, ids []string, incident [8]byte, existingOnly boo
 		if existingOnly && appUpdateCorePresent(binary) != nil {
 			return nil, nil, fmt.Errorf("выбранное ядро Xray недоступно")
 		}
-		r, f, e := startCoreBinary(s, ids, incident, binary)
+		r, f, e := startCoreBinary(s, ids, incident, binary, selected.Version)
 		if e == nil {
 			return r, f, nil
 		}
 		if e = ensure(); e != nil {
 			return nil, nil, fmt.Errorf("новый Xray не запустился и встроенное ядро недоступно")
 		}
-		r, f, e = startCoreBinary(s, ids, incident, coreExe())
+		r, f, e = startCoreBinary(s, ids, incident, coreExe(), embeddedXrayVersion)
 		if e != nil {
 			return nil, nil, fmt.Errorf("новый Xray не запустился; встроенное ядро тоже не запустилось: %w", e)
 		}
@@ -1126,9 +1223,9 @@ func startCoreWithMode(s State, ids []string, incident [8]byte, existingOnly boo
 	if e := ensure(); e != nil {
 		return nil, nil, fmt.Errorf("Не удалось подготовить Xray: %w", e)
 	}
-	return startCoreBinary(s, ids, incident, coreExe())
+	return startCoreBinary(s, ids, incident, coreExe(), embeddedXrayVersion)
 }
-func startCoreBinary(s State, ids []string, incident [8]byte, binary string) (*coreRun, obj, error) {
+func startCoreBinary(s State, ids []string, incident [8]byte, binary, version string) (*coreRun, obj, error) {
 	unlock, err := holdRuntimeCoreExecutable(binary)
 	if err != nil {
 		return nil, nil, err
@@ -1215,7 +1312,12 @@ func startCoreBinary(s State, ids []string, incident [8]byte, binary string) (*c
 		}
 	}()
 	cfg := filepath.Join(dir, "config.json")
-	if e = atomicWrite(cfg, jsonBytes(x)); e != nil {
+	runtimeJSON, e := coreConfigBytes(jsonBytes(x), version)
+	if e != nil {
+		return nil, nil, e
+	}
+	defer clear(runtimeJSON)
+	if e = atomicWrite(cfg, runtimeJSON); e != nil {
 		return nil, nil, e
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

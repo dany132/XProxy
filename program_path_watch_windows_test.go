@@ -83,7 +83,7 @@ func TestAppliedProgramPathWatchPollHandoff(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		programPathWatchResults <- programPathWatchResult{watch: w, observations: changed}
 		pollProgramPathWatch(now, run, true)
-		if w.warned != (i == 1) {
+		if w.warned || (i == 1 && (!w.next.After(now) || len(w.seen) != 0)) {
 			t.Fatalf("unexpected alert on check %d", i)
 		}
 	}

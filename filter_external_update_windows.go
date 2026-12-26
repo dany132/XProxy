@@ -460,7 +460,7 @@ func stageExternalFilterComponentUpdate(ctx context.Context, offer componentUpda
 
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	c := githubComponentClient(true)
+	c := routedComponentClient(ctx, true)
 	var packages [2][]byte
 	for i, p := range [...]externalFilterPackage{externalFilterFrom, externalFilterTo} {
 		observe.emit(diagUpdateExternalFilter, diagUpdateDownload, diagUpdateStarted)

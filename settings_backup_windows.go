@@ -220,6 +220,7 @@ func decodeLocalProfile(raw localSettingsRaw) (State, error) {
 		json.Unmarshal(b, &s) != nil {
 		return State{}, errSettingsInvalid
 	}
+	s.DNS = DNSSettings{}
 	return s, nil
 }
 

@@ -241,3 +241,9 @@ xproxy.ico
 xproxy_windows_amd64.syso
 xray_update_windows.go
 xray_update_windows_test.go
+component_route_test.go
+component_socks_windows_test.go
+core_config_test.go
+core_config.go
+legacy_session_windows_test.go
+revision37_windows_test.go

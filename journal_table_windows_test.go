@@ -151,12 +151,13 @@ func testJournalStructuredNative(t *testing.T, face string) {
 		call("SetWindowPos", h, 0, 0, 0, uintptr(width), 160, 0x14)
 		resizeJournalInset()
 		restoreJournalResize(saved)
-		if n := send(h, 0xba, 0, 0); n != 3 {
-			t.Fatalf("width=%d table row wrapped: %d; %s", width, n, fmtJournalGeometryDiagnostic(t, h, 0, 8))
+		n := send(h, 0xba, 0, 0)
+		if n <= 3 {
+			t.Fatalf("width=%d long details not wrapped: %d; %s", width, n, fmtJournalGeometryDiagnostic(t, h, 0, 8))
 		}
 		raw := journalTestNativeRaw(t, h)
 		padding := journalTextBounds(windowRect{}).left
-		for row := uintptr(0); row < 3; row++ {
+		for row := uintptr(0); row < n; row++ {
 			// Use tab character offsets from the same native UTF-16 stream
 			// as EM_LINEINDEX and EM_POSFROMCHAR. WM_GETTEXT may expand
 			// paragraph separators; do not combine separate index systems.
@@ -173,6 +174,9 @@ func testJournalStructuredNative(t *testing.T, face string) {
 					continue
 				}
 				col++
+				if col == 3 && i+1 == len(line) && line[0] == 9 {
+					continue
+				}
 				if col > 3 || i+1 >= len(line) {
 					t.Fatalf("width=%d row=%d invalid native columns: %q", width, row, string(utf16.Decode(line)))
 				}
@@ -191,8 +195,8 @@ func testJournalStructuredNative(t *testing.T, face string) {
 
 	}
 	setJournalErrorsOnly(true)
-	if v := textOf(h); strings.Contains(v, "Запуск") || !strings.Contains(v, "Ошибка") || strings.Contains(v, "Telegram") || !strings.Contains(v, "…") {
-		t.Fatalf("failed-only filter or clipping not visible: %q", v)
+	if v := textOf(h); strings.Contains(v, "Запуск") || !strings.Contains(v, "Ошибка") || strings.Contains(v, "Telegram") || strings.Contains(v, "…") || strings.Count(strings.Join(strings.Fields(v), ""), "вытеснятькомпонент") != 50 {
+		t.Fatalf("incomplete wrapped error: %q", v)
 	}
 	journalLine("Обычная строка", false)
 	journalLine("Ошибка: сбой теста", true)

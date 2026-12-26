@@ -427,7 +427,7 @@ func prepareComponentCore(ctx context.Context, u componentUpdate, sites SiteRule
 	}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	b, e := fetchVerifiedCore(ctx, githubComponentClient(true), u)
+	b, e := fetchVerifiedCore(ctx, routedComponentClient(ctx, true), u)
 	if e != nil {
 		return nil, e
 	}
@@ -525,6 +525,43 @@ func revertComponentCore() error {
 	// Replace the selection atomically; keep old versions and the embedded copy.
 	if e = atomicWrite(target, []byte("{}")); e != nil {
 		return fmt.Errorf("не удалось вернуть встроенный Xray")
+	}
+	return nil
+}
+
+// Test the complete live configuration before the transaction may stop it.
+// stdin keeps the candidate configuration out of the command line and off disk.
+func (t *componentCoreTransaction) testLiveConfig(ctx context.Context, live *coreRun) error {
+	binary, ok := componentCoreBinary(t.root, t.candidate)
+	if !ok || !live.alive() || live.dir == "" {
+		return fmt.Errorf("Не удалось подтвердить ядро или активный сеанс")
+	}
+	release, err := holdRuntimeCoreExecutable(binary)
+	if err != nil {
+		return err
+	}
+	defer release()
+	raw, err := appUpdateReadLocal(filepath.Join(live.dir, "config.json"), 16<<20)
+	if err != nil {
+		return fmt.Errorf("Не удалось прочитать конфигурацию активного Xray")
+	}
+	defer clear(raw)
+	body, err := coreConfigBytes(raw, t.candidate.Version)
+	if err != nil {
+		return err
+	}
+	defer clear(body)
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	cmd := hidden(ctx, binary, "run", "-test", "-format", "json", "-c", "stdin:")
+	cmd.Dir = filepath.Dir(binary)
+	cmd.Env = append(os.Environ(), "XRAY_LOCATION_ASSET="+cmd.Dir)
+	cmd.Stdin = bytes.NewReader(body)
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("Xray %s не прошёл проверку полной конфигурации (%w)", t.candidate.Version, err)
 	}
 	return nil
 }

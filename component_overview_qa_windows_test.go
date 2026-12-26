@@ -123,7 +123,7 @@ func TestComponentOverviewControlStatesDoNotAccidentallyInstall(t *testing.T) {
 // Exercise real disabled/enabled Win32 controls in one hidden dialog. Don't
 // open the modal loop, click through confirmation, touch a live session, or
 // start a background check. All result/phase transitions here are synthetic.
-func TestComponentOverviewNativeWindowKeepsOneActionAndOneHandle(t *testing.T) {
+func TestComponentOverviewNativeWindowKeepsIndependentActionsAndOneHandle(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	t.Setenv("ProgramFiles", t.TempDir())
@@ -154,10 +154,10 @@ func TestComponentOverviewNativeWindowKeepsOneActionAndOneHandle(t *testing.T) {
 			call("DestroyWindow", h)
 		}
 	}()
-	for _, removed := range []uintptr{411, 412, 413} {
-		if call("GetDlgItem", h, removed) != 0 {
-			t.Fatalf("legacy per-component download control with id %d still exists", removed)
-		}
+	coreButton := call("GetDlgItem", h, idComponentOverviewCore)
+	filterButton := call("GetDlgItem", h, idComponentOverviewFilter)
+	if coreButton == 0 || filterButton == 0 {
+		t.Fatal("missing separate actions")
 	}
 	check := call("GetDlgItem", h, idComponentOverviewCheck)
 	update := call("GetDlgItem", h, idComponentOverviewInstall)
@@ -168,7 +168,7 @@ func TestComponentOverviewNativeWindowKeepsOneActionAndOneHandle(t *testing.T) {
 	var client windowRect
 	call("GetClientRect", h, uintptr(unsafe.Pointer(&client)))
 	var rects []windowRect
-	for _, b := range []uintptr{check, update, closeButton} {
+	for _, b := range []uintptr{check, update, closeButton, coreButton, filterButton} {
 		r := dashboardChildRect(h, b)
 		if r.left < client.left || r.top < client.top || r.right > client.right || r.bottom > client.bottom || r.left >= r.right || r.top >= r.bottom {
 			t.Fatalf("dialog button outside visible client area: %v / %v", r, client)
@@ -191,6 +191,16 @@ func TestComponentOverviewNativeWindowKeepsOneActionAndOneHandle(t *testing.T) {
 		}
 	}
 	assert("initial checking", false, false)
+	before := dashboardChildRect(h, componentOverviewCoreOffer)
+	call("SetWindowPos", h, 0, 0, 0, 1100, 550, 0x14)
+	layoutOverview(h)
+	after := dashboardChildRect(h, componentOverviewCoreOffer)
+	if after.right-after.left <= before.right-before.left && client.right < 1050 {
+		t.Fatal("column did not grow")
+	}
+	if after.right >= dashboardChildRect(h, coreButton).left {
+		t.Fatal("status overlaps action")
+	}
 	componentCheckPending = false
 	componentOverviewResult = &componentCheckResult{}
 	renderComponentOverview()
@@ -204,7 +214,7 @@ func TestComponentOverviewNativeWindowKeepsOneActionAndOneHandle(t *testing.T) {
 	}
 	renderComponentOverview()
 	assert("confirmed 2.11.0 has no repeat install", true, false)
-	shown := textOf(componentOverviewFilter)
+	shown := textOf(componentOverviewFilterOffer)
 	if !strings.Contains(shown, "Установлен: 2.11.0.") || !strings.Contains(shown, "Нет доступных автообновлений") ||
 		strings.Contains(shown, "2.1.0.") || strings.Contains(shown, "не удалось") {
 		t.Fatalf("wrong status for the confirmed current bundle: %q", shown)
@@ -213,7 +223,7 @@ func TestComponentOverviewNativeWindowKeepsOneActionAndOneHandle(t *testing.T) {
 	componentOverviewResult.filter.Issue = "требуется восстановление прерванного обновления"
 	renderComponentOverview()
 	assert("pending recovery does not offer a repeat install", true, false)
-	shown = textOf(componentOverviewFilter)
+	shown = textOf(componentOverviewFilterOffer)
 	if !strings.Contains(shown, "Установлен: 2.11.0.") || !strings.Contains(shown, "требуется восстановление") {
 		t.Fatalf("pending recovery discarded locally confirmed version: %q", shown)
 	}
@@ -223,7 +233,7 @@ func TestComponentOverviewNativeWindowKeepsOneActionAndOneHandle(t *testing.T) {
 	}
 	renderComponentOverview()
 	assert("unconfirmed installation has no offer", true, false)
-	shown = textOf(componentOverviewFilter)
+	shown = textOf(componentOverviewFilterOffer)
 	if !strings.Contains(shown, "Версия в файле службы: 2.11.0") || !strings.Contains(shown, "отдельная установка не подтверждена") {
 		t.Fatalf("unverified version was not qualified: %q", shown)
 	}
@@ -231,8 +241,14 @@ func TestComponentOverviewNativeWindowKeepsOneActionAndOneHandle(t *testing.T) {
 	componentOverviewResult = &componentCheckResult{xray: xray}
 	renderComponentOverview()
 	assert("verified Xray needs explicit action", true, true)
+	if call("IsWindowEnabled", coreButton) == 0 || call("IsWindowEnabled", filterButton) != 0 {
+		t.Fatal("incorrect individual offer")
+	}
 	componentInstallGate = &componentPreparationGate{}
 	componentInstallInProgress, busy = true, true
+	oldRows := componentSelectedRows
+	defer func() { componentSelectedRows = oldRows }()
+	componentSelectedRows = componentInstallPlan{xray: xray}
 	componentInstallOverviewStatus = "Подготовка проверенных пакетов…"
 	renderComponentOverview()
 	assert("preparing; only cancellation enabled", false, true)
@@ -242,12 +258,15 @@ func TestComponentOverviewNativeWindowKeepsOneActionAndOneHandle(t *testing.T) {
 	componentInstallGate.phase.Store(componentPhaseSwitching)
 	renderComponentOverview()
 	assert("switch must finish safely", false, false)
+	if !strings.Contains(textOf(componentOverviewCoreOffer), "Установка") {
+		t.Fatal("missing row status")
+	}
 	componentInstallGate, componentOverviewResult = nil, nil
 	componentInstallInProgress, busy = false, false
 	componentInstallOverviewStatus = "Компоненты обновлены."
 	renderComponentOverview()
 	assert("done with no stale install offer", true, false)
-	if !strings.Contains(textOf(componentOverviewStatus), "Компоненты обновлены") {
+	if textOf(componentOverviewCoreOffer) != "Завершено" {
 		t.Fatal("completion does not stay visible in the same dialog")
 	}
 }

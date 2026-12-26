@@ -231,7 +231,7 @@ func stageFilterComponentUpdateContext(ctx context.Context, u componentUpdate) (
 		if !u.Found || !u.FilterZIPReady {
 			return nil, fmt.Errorf("для установки нужен официальный архив ProxiFyre Windows x64 с SHA-256")
 		}
-		offer, err := officialFilterZip(ctx, githubComponentClient(false), previous.Version)
+		offer, err := officialFilterZip(ctx, routedComponentClient(ctx, false), previous.Version)
 		if err != nil {
 			return nil, err
 		}
@@ -240,7 +240,7 @@ func stageFilterComponentUpdateContext(ctx context.Context, u componentUpdate) (
 		}
 		u = offer
 	}
-	b, err := fetchVerifiedFilterZip(ctx, githubComponentClient(true), u)
+	b, err := fetchVerifiedFilterZip(ctx, routedComponentClient(ctx, true), u)
 	if err != nil {
 		return nil, err
 	}

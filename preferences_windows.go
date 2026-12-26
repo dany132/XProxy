@@ -48,6 +48,10 @@ func queryStartupStatus() {
 // Scheduler inspection and copy recovery run off the UI thread. The updated
 // app announces that it is ready before starting this optional work.
 func beginStartupCopyRefresh(h uintptr) {
+	if localBuild == "true" {
+		go queryStartupStatus()
+		return
+	}
 	pendingUpdateStartupCopy.start(
 		func() startupCopyResult { return refreshConfirmedStartupCopy(startupEnabled, refreshStartupExecutable) },
 		func() { call("PostMessageW", h, wmUpdateStartupCopy, 0, 0) },
@@ -244,25 +248,22 @@ func settingsMenuItems() []menuItem {
 		importer.flags |= 3
 	}
 	exporter := item(idExport, "Экспорт настроек")
-	dns := checked(idDNSSettings, dnsSettingsTitle, state.DNS.anyEnabled())
 	route := checked(idCheckRoute, "Проверять маршрут в фоне", prefs.CheckRoute)
 	subscriptions := item(idSubscriptionsDialog, "Подписки")
 	sites := checked(idSiteRules, "Правила сайтов (GeoSite)", state.Sites.Enabled)
 	if unavailable {
-		for _, row := range []*menuItem{&minimized, &connect, &exporter, &dns, &route, &subscriptions, &sites} {
+		for _, row := range []*menuItem{&minimized, &connect, &exporter, &route, &subscriptions, &sites} {
 			row.flags |= 3
 		}
 	}
 	sep := menuItem{flags: menuSeparatorFlag}
 	items := []menuItem{
 		auto, minimized, connect, sep,
-		subscriptions, dns, sites, sep,
+		subscriptions, sites, sep,
 		importer, exporter, sep,
 		item(idCheckComponents, "Проверить компоненты"), item(idComponentUpdates, componentUpdateMenuLabel()),
 	}
-	if _, _, ok := selectedCoreUpdate(); ok {
-		items = append(items, item(idRevertComponentCore, "Вернуть встроенный Xray"))
-	}
+
 	update := appUpdateMenuItem()
 	if startupCopyPending {
 		update.flags |= 3
@@ -322,8 +323,6 @@ func settingsMenu() {
 		toggleRouteProbe()
 	case idSubscriptionsDialog:
 		openSubscriptions()
-	case idDNSSettings:
-		openEditor(true)
 	case idSiteRules:
 		openSiteRules()
 	case idImport, idExport, idHelp:
@@ -334,8 +333,6 @@ func settingsMenu() {
 		openComponentUpdateOverview()
 	case idAppUpdate:
 		handleAppUpdateMenu()
-	case idRevertComponentCore:
-		undoComponentUpdate()
 	case idDiagnostics:
 		openDiagnostics()
 	case idTrayExit:

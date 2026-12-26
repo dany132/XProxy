@@ -267,9 +267,7 @@ func mergeBackup(current, imported State) (State, int, error) {
 	if imported.SelectedProfileID != "" && current.SelectedProfileID == "" && ids[imported.SelectedProfileID] != "" {
 		chosen = ids[imported.SelectedProfileID]
 	}
-	if current.DNS == (DNSSettings{}) {
-		current.DNS = imported.DNS
-	}
+	current.DNS = DNSSettings{}
 	if len(current.Sites.Categories)+len(current.Sites.Domains)+len(current.Sites.IPGroups) == 0 && !current.Sites.Enabled {
 		current.Sites.Categories = imported.Sites.Categories
 		current.Sites.Domains = imported.Sites.Domains
@@ -438,7 +436,6 @@ func importSettingsFile(path string, s State) taskResult {
 	defer clear(b)
 	inventory := bytes.HasPrefix(bytes.TrimSpace(bytes.TrimPrefix(b, []byte{0xef, 0xbb, 0xbf})), []byte("{"))
 	full := isFullSettingsBackup(b)
-	var inputSiteDNS bool
 	var next State
 	var skipped, missingServers int
 	if inventory {
@@ -454,7 +451,7 @@ func importSettingsFile(path string, s State) taskResult {
 		if err != nil {
 			return taskResult{err: err}
 		}
-		inputSiteDNS = imported.DNS.SitesEnabled
+		imported.DNS = DNSSettings{}
 		if full {
 			next, skipped, err = mergeFullSettings(s, imported)
 		} else {
@@ -490,11 +487,7 @@ func importSettingsFile(path string, s State) taskResult {
 	if skipped != 0 {
 		msg += fmt.Sprintf(". Пропущено правил программ: %d", skipped)
 	}
-	if next.DNS.SitesEnabled && !s.DNS.SitesEnabled {
-		msg = strings.TrimRight(msg, ". ") + ". DNS для сайтов применится при следующем подключении."
-	} else if inputSiteDNS && !next.DNS.SitesEnabled {
-		msg = strings.TrimRight(msg, ". ") + ". Существующие настройки DNS на этом компьютере сохранены."
-	}
+
 	return taskResult{msg: msg, newState: &next}
 }
 
