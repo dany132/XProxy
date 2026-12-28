@@ -290,6 +290,9 @@ func restorePortableStartupOrigin() bool {
 // Read only the official exact-tag signed metadata for our own version,
 // never a link or a path taken from an unverified origin receipt.
 func startupFetchPortableProof(trust appUpdateTrust, version string) (appSetupProof, error) {
+	if appLocalManualRelease {
+		return appSetupProof{}, errStartupLocalPair
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	client := appUpdateClient()
@@ -519,6 +522,9 @@ func startupAccountScope(sid string) error {
 // name. Commit receipt first; a crash between moves is a visible proof
 // mismatch, never a silently authorized origin or stale legacy forward.
 func startupWritePortableCopy(base, target, sid string, trust appUpdateTrust) error {
+	if appLocalManualRelease || !strings.EqualFold(target, protectedStartupCopy(base)) {
+		return errStartupLocalLegacy
+	}
 	if err := startupAccountScope(sid); err != nil {
 		return err
 	}

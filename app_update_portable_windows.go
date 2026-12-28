@@ -93,7 +93,10 @@ func appUpdatePreparePortableWithStorage(installedBase string, trust appUpdateTr
 // on-disk manifest is not a distributable signature or general trust token.
 func appUpdatePrepareGitHubPortable(ctx context.Context, installedBase string, trust appUpdateTrust, r appRelease,
 	write func(*os.File, appReleaseManifest) error) (string, error) {
-	return appUpdatePrepareGitHubPortableWith(ctx, appUpdateClient(), installedBase, trust, r, write,
+	if appLocalManualRelease {
+		return "", errAppManualRelease
+	}
+	return appUpdatePrepareGitHubPortableWith(ctx, appReleaseClient(), installedBase, trust, r, write,
 		appUpdateSecurePortableStorage, holdProtectedStartupParents)
 }
 

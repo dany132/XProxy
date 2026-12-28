@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -47,5 +49,53 @@ func TestLocalReadOnlyCompatibility(t *testing.T) {
 	}
 	if err := checkManagedFilterCompatibility(embeddedFilterVersion); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLocalPortableLaunchDefersNetworkUntilExplicitConnection(t *testing.T) {
+	// No live driver/service, no actual Internet and no production profile.
+	// Use the production phase decision and verified-dependency path with a
+	// tiny pinned synthetic package. Missing cached files exercise acquisition.
+	ctx := context.Background()
+	payload := []byte("synthetic verified archive")
+	d := pinnedDependency{name: "fixture", file: "fixture.zip", origin: "https://github.com/example/fixture", sha256: hash(payload), maxBytes: 1024}
+	for _, tc := range []struct {
+		name                   string
+		auto, program, damaged bool
+		wantFilter, wantCore   int
+		wantError              bool
+	}{
+		{"ordinary fresh launch", false, false, false, 0, 0, false},
+		{"ordinary launch with saved program rules", false, true, false, 0, 0, false},
+		{"enabled auto-connect browser only", true, false, false, 0, 1, false},
+		{"enabled auto-connect program rules", true, true, false, 1, 1, false},
+		{"invalid pinned filter prevents connection", true, true, true, 1, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filterCalls, coreCalls := 0, 0
+			exe := filepath.Join(t.TempDir(), "local.exe")
+			acquire := func(counter *int, invalid bool) error {
+				b, e := verifiedDependencyPayload(ctx, d, nil, exe, func(_ context.Context, requested pinnedDependency) ([]byte, error) {
+					*counter++
+					if requested != d {
+						t.Fatal("package identity changed during acquisition")
+					}
+					if invalid {
+						return []byte("wrong archive"), nil
+					}
+					return payload, nil
+				})
+				if e == nil && string(b) != string(payload) {
+					return errors.New("wrong dependency passed to connection")
+				}
+				return e
+			}
+			result := localPortableLaunchAfterRecovery(tc.auto, tc.program,
+				func() error { return acquire(&filterCalls, tc.damaged) },
+				func() taskResult { return taskResult{err: acquire(&coreCalls, false)} })
+			if filterCalls != tc.wantFilter || coreCalls != tc.wantCore || (result.err != nil) != tc.wantError {
+				t.Fatalf("unexpected preparation/connection: filter=%d, core=%d, error=%v", filterCalls, coreCalls, result.err)
+			}
+		})
 	}
 }

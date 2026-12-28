@@ -1618,6 +1618,11 @@ func tcpDelayCtx(ctx context.Context, p Profile) (string, string, error) {
 func ensureXray() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
 	defer cancel()
+	if appLocalManualRelease {
+		// Lazy preparation must also repair an invalid pinned base that the
+		// earlier eager startup used to check before enabling Connect.
+		return portableCore(ctx)
+	}
 	return ensureXrayContext(ctx)
 }
 

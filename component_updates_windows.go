@@ -44,6 +44,11 @@ var startupUpdateChecksStarted bool
 var startupUpdateNoticeTimer *time.Timer
 
 func startStartupUpdateChecks() {
+	// This local edition never checks releases or component versions merely
+	// because the GUI opened. Explicit component checks remain independent.
+	if appLocalManualRelease {
+		return
+	}
 	if startupUpdateChecksStarted {
 		return
 	}

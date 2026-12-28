@@ -30,6 +30,10 @@ func releaseSourceVersion(source string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// A local-only checkout must never enter the historical GitHub publisher.
+	if regexp.MustCompile(`(?m)^\s*const\s+appLocalManualRelease\s*=\s*true\b`).Match(b) {
+		return "", errors.New("local-only source; public release build/publish is prohibited")
+	}
 	ms := versionDeclaration.FindAllSubmatch(b, -1)
 	if len(ms) != 1 || !canonicalVersion.Match(ms[0][1]) {
 		return "", errors.New("invalid appVersion in source")

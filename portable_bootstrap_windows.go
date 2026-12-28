@@ -16,6 +16,9 @@ func portableNeedsUpdate(version string) bool {
 
 // Rebuild only the pinned base package. Do not touch the user's selected update.
 func portableCore(ctx context.Context) error {
+	if err := requireRuntimeWorkspace(); err != nil {
+		return err
+	}
 	dir := filepath.Dir(coreExe())
 	if _, err := os.Lstat(dir); os.IsNotExist(err) {
 		return ensureXrayContext(ctx)
@@ -64,6 +67,9 @@ func portableCore(ctx context.Context) error {
 
 // Preserve an existing selection even if the pinned fallback needed repair.
 func firstCoreUpgrade(sites SiteRules) string {
+	if appLocalManualRelease {
+		return ""
+	}
 	root, err := trustedComponentRoot()
 	if err != nil {
 		return ""
@@ -94,6 +100,22 @@ func firstCoreUpgrade(sites SiteRules) string {
 		return fallback
 	}
 	return " Установлен Xray " + offer.Latest + "."
+}
+
+// The caller has completed all session and filter journal recovery. Merely
+// opening the local GUI must not install a driver, fetch a ZIP or discover
+// another release. Previously enabled autoconnect is an actual connection:
+// only application rules require the managed network filter.
+func localPortableLaunchAfterRecovery(auto, needProgramFilter bool, prepareFilter func() error, connect func() taskResult) taskResult {
+	if !auto {
+		return taskResult{msg: "Настройки готовы. Недостающие проверенные компоненты будут подготовлены при подключении."}
+	}
+	if needProgramFilter {
+		if err := prepareFilter(); err != nil {
+			return taskResult{err: fmt.Errorf("Подготовка компонентов: %w", err)}
+		}
+	}
+	return connect()
 }
 
 func portableSetup(notice *string) error {
@@ -153,7 +175,7 @@ func portableSetup(notice *string) error {
 		return fmt.Errorf("Не подтверждена готовность службы ProxiFyre и драйвера")
 	}
 	v, _ := managedFilterVersionForUpdate(c.filter)
-	if firstFilter && v == embeddedFilterVersion {
+	if !appLocalManualRelease && firstFilter && v == embeddedFilterVersion {
 		offer, check := officialFilterZip(ctx, githubComponentClient(false), v)
 		if check != nil || offer.Found {
 			*notice = " Используется базовый ProxiFyre. Повторите проверку компонентов позже."

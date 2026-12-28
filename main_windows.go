@@ -686,7 +686,7 @@ func handle(id int) {
 	case idSettings:
 		settingsMenu()
 	case idHelp:
-		message("Добавьте ссылки, выберите сервер и добавьте EXE из файла или запущенных программ. Поиск по списку: Ctrl+F; закрыть и сбросить: Esc. Чтобы поменять сервер для всего списка, выберите его и нажмите «Выбрать». При добавлении или удалении программы XProxy сам переподключает фильтр.\n\nПункты TCP-пинг, GET-пинг и «Скорость загрузки» в меню «Проверки» проверяют только выделенную строку. Рабочее соединение не переключается. GET-пинг отправляет запрос через прокси и измеряет время до ответа. «Проверить всё» запускает все три проверки для каждого сервера. Замер загрузки использует до 100 МБ на сервер. Правой кнопкой на «Скорость» выберите 5, 25 или 100 МБ. Esc останавливает проверку. Журнал показывает адреса запросов и ошибки соединения. «Экспорт настроек» сохраняет серверы и их подключения, подписки, правила программ и сайтов, выбранный сервер в файл .xproxy. Данные доступа в этом файле не зашифрованы. «Импорт настроек» также открывает прежние .xproxy и списки JSON для восстановления правил. Открывайте только доверенные файлы.\n\nПри запуске XProxy проверяет компоненты. Недостающие Xray, ProxiFyre 2.11.0, драйвер и библиотеки загружаются автоматически с сайтов издателей. Нужен интернет.\n\nSOCKS5: socks5://user:password@host:1080#Name\n\nПеред подключением закройте другие программы перехвата трафика. DNS и ICMP могут идти напрямую. Kill Switch отсутствует.\n\nЕсли правила сайтов работают в Edge, но не в Chrome, проверьте расширения, которые задают собственный прокси (например, SmartProxy). Они могут переопределять параметры Windows."+releaseNoticeSummary(), 0x40)
+		message("Добавьте ссылки, выберите сервер и добавьте EXE из файла или запущенных программ. Поиск по списку: Ctrl+F; закрыть и сбросить: Esc. Чтобы поменять сервер для всего списка, выберите его и нажмите «Выбрать». При добавлении или удалении программы XProxy сам переподключает фильтр.\n\nПункты TCP-пинг, GET-пинг и «Скорость загрузки» в меню «Проверки» проверяют только выделенную строку. Рабочее соединение не переключается. GET-пинг отправляет запрос через прокси и измеряет время до ответа. «Проверить всё» запускает все три проверки для каждого сервера. Замер загрузки использует до 100 МБ на сервер. Правой кнопкой на «Скорость» выберите 5, 25 или 100 МБ. Esc останавливает проверку. Журнал показывает адреса запросов и ошибки соединения. «Экспорт настроек» сохраняет серверы и их подключения, подписки, правила программ и сайтов, выбранный сервер в файл .xproxy. Данные доступа в этом файле не зашифрованы. «Импорт настроек» также открывает прежние .xproxy и списки JSON для восстановления правил. Открывайте только доверенные файлы.\n\nПри запуске настройки открываются локально. При нажатии «Подключить» или заранее включённом автоподключении могут потребоваться Xray, ProxiFyre 2.11.0, драйвер и библиотеки: XProxy получает только необходимые проверенные версии с сайтов издателей. Для загрузки недостающих компонентов нужен интернет.\n\nSOCKS5: socks5://user:password@host:1080#Name\n\nПеред подключением закройте другие программы перехвата трафика. DNS и ICMP могут идти напрямую. Kill Switch отсутствует.\n\nЕсли правила сайтов работают в Edge, но не в Chrome, проверьте расширения, которые задают собственный прокси (например, SmartProxy). Они могут переопределять параметры Windows."+releaseNoticeSummary(), 0x40)
 	case idStart:
 		if err := requireRuntimeWorkspace(); err != nil {
 			err = repairRuntimeWorkspaceWithConsent(func() bool {
@@ -744,6 +744,26 @@ func handle(id int) {
 		}
 		s := cloneState()
 		task(func() taskResult {
+			if appLocalManualRelease && len(s.Rules) != 0 {
+				root, err := managedFilterRoot()
+				if err != nil {
+					return taskResult{err: err}
+				}
+				if !components.filterPresent || ownsBootstrapFilter(root, components.filter) {
+					// The Connect action and the existing prompts authorize only
+					// verified dependencies for this owned managed filter.
+					if len(disabled) != 0 {
+						if err := repairDisabledComponents(); err != nil {
+							return taskResult{err: err}
+						}
+					}
+					notice := ""
+					if err := portableSetup(&notice); err != nil {
+						return taskResult{err: fmt.Errorf("Подготовка компонентов: %w", err)}
+					}
+					return startConnections(s, true)
+				}
+			}
 			if repairFilter {
 				if err := repairManagedFilterBootstrap(context.Background(), components.filter); err != nil {
 					return taskResult{err: fmt.Errorf("Не удалось восстановить штатный ProxiFyre: %w", err)}
@@ -918,8 +938,14 @@ func wnd(h, m, w, l uintptr) uintptr {
 			return 1
 		}
 	case wmLegacyCleanupExit:
+		if appLocalManualRelease {
+			return 0
+		}
 		return appLegacyCleanupBeginExit(h, w)
 	case wmLegacyCleanupFinish:
+		if appLocalManualRelease {
+			return 0
+		}
 		if appLegacyCleanupExitRequested && appLegacyCleanupExitQuiescent && h == win {
 			call("DestroyWindow", h)
 		}
@@ -1135,7 +1161,9 @@ func wnd(h, m, w, l uintptr) uintptr {
 		recoverLostBrowserProxy()
 		watchFilter()
 		now := time.Now()
-		periodicAppUpdateMetadata.step(now, !busy && !locked && !exitRequested && !appUpdateCheckPending && appUpdateDownloadCancel == nil && appUpdateStopping == nil && !appUpdatePromptOpen, func() { startAppUpdateCheckMode(false, false) })
+		if !appLocalManualRelease {
+			periodicAppUpdateMetadata.step(now, !busy && !locked && !exitRequested && !appUpdateCheckPending && appUpdateDownloadCancel == nil && appUpdateStopping == nil && !appUpdatePromptOpen, func() { startAppUpdateCheckMode(false, false) })
+		}
 		pollProgramPathWatch(now, active, !busy && !locked && !exitRequested)
 		checkActiveBrowserLease(now)
 		activeRouteProbe.step(now, selectedRouteProbeKey(), !busy, probeSelectedHTTPS)
@@ -1179,20 +1207,27 @@ func main() {
 	runtime.LockOSThread()
 	enableMainDPI()
 	ownExe, _ = os.Executable()
-	if len(os.Args) > 1 && os.Args[1] == appLegacyCleanupFlag {
-		os.Exit(appLegacyCleanupDispatch(os.Args[2:]))
-	}
-	if appSetupDispatch(os.Args[1:]) {
-		return
-	}
-	if len(os.Args) > 1 && os.Args[1] == appUpdateMode {
-		if err := runAppUpdateInstaller(os.Args[2:]); err != nil {
-			message("Обновление XProxy: "+err.Error(), 0x10)
+	if appLocalManualRelease {
+		if localManualObsoleteInvocation(ownExe, appSetupDistribution, os.Args[1:]) {
+			message("Этот режим установщика, удаления или автоматического обновления в локальной версии XProxy отключён. Для обычной работы откройте переносной EXE, для явной очистки используйте отдельный XProxy-Reset.bat.", 0x30)
+			return
 		}
-		return
-	}
-	if appSetupRecoverRemovalLaunch(ownExe) {
-		return
+	} else {
+		if len(os.Args) > 1 && os.Args[1] == appLegacyCleanupFlag {
+			os.Exit(appLegacyCleanupDispatch(os.Args[2:]))
+		}
+		if appSetupDispatch(os.Args[1:]) {
+			return
+		}
+		if len(os.Args) > 1 && os.Args[1] == appUpdateMode {
+			if err := runAppUpdateInstaller(os.Args[2:]); err != nil {
+				message("Обновление XProxy: "+err.Error(), 0x10)
+			}
+			return
+		}
+		if appSetupRecoverRemovalLaunch(ownExe) {
+			return
+		}
 	}
 	updateReady, updateResume, updateResumeIntended := appUpdateRestartHandle(os.Args[1:])
 	if appUpdateRestartProtocolError != nil {
@@ -1224,8 +1259,16 @@ func main() {
 	defer identityRelease()
 	releaseWorkspace := bindGUIRuntimeWorkspace()
 	defer releaseWorkspace()
-	initializeAppUpdatePortableLaunchIdentity()
-	if startup && forwardAppUpdateStartup() {
+	if appLocalManualRelease {
+		if err:=localStartupLaunchGate(startup);err!=nil{
+			message(err.Error(),0x10)
+			return
+		}
+		defer rememberStartupLocalLaunch()()
+	} else {
+		initializeAppUpdatePortableLaunchIdentity()
+	}
+	if !appLocalManualRelease && startup && forwardAppUpdateStartup() {
 		return
 	}
 	mu, e := mutex()
@@ -1275,6 +1318,16 @@ func main() {
 	if updateReady == 0 {
 		var checkpointErr error
 		readOnlySettings, checkpointErr = checkpointSettingsOnLaunchMode(true)
+		var manualChoice *manualSettingsChoice
+		if appLocalManualRelease && readOnlySettings != nil && errors.As(checkpointErr, &manualChoice) {
+			if confirm("Текущие проверенные настройки отличаются от копии незавершённого обновления.\n\nИспользовать текущий проверенный профиль? Прежняя резервная копия будет сохранена отдельно.\n\nЕсли выбрать «Нет», останутся доступны просмотр и экспорт без изменений.") {
+				if err := acceptManualSettingsChoice(manualChoice); err != nil {
+					message("Не удалось подтвердить или сохранить настройки: "+err.Error()+". Никакой профиль не перезаписан. Запустите прежнюю версию или повторите запуск для безопасного экспорта.", 0x10)
+					return
+				}
+				readOnlySettings, checkpointErr = nil, nil
+			}
+		}
 		if checkpointErr != nil {
 			if readOnlySettings == nil {
 				message("Не удалось создать защищённую копию настроек: "+checkpointErr.Error(), 0x10)
@@ -1425,7 +1478,11 @@ func main() {
 		saved := cloneState()
 		auto := startup && prefs.AutoConnect && saved.hasRoutes() && globalServer(saved) != ""
 		if browserRestoreError == nil || hasJournal() || filterRecoveryPending {
-			log("Проверка и загрузка недостающих компонентов: Xray, GeoIP, GeoSite, ProxiFyre и драйвер. Дождитесь завершения…")
+			if appLocalManualRelease {
+				log("Проверка сохранённого состояния XProxy.")
+			} else {
+				log("Проверка и загрузка недостающих компонентов: Xray, GeoIP, GeoSite, ProxiFyre и драйвер. Дождитесь завершения…")
+			}
 			task(func() (result taskResult) {
 				defer func() { result.portableChecked = true }()
 				if err := recoverSession(); err != nil {
@@ -1435,6 +1492,19 @@ func main() {
 					if err := recoverPendingFilterComponentUpdates(); err != nil {
 						return taskResult{err: fmt.Errorf("Не удалось восстановить обновление ProxiFyre: %w", err)}
 					}
+				}
+				if appLocalManualRelease {
+					return localPortableLaunchAfterRecovery(auto, len(saved.Rules) != 0,
+						func() error {
+							notice := ""
+							return portableSetup(&notice)
+						},
+						func() taskResult {
+							if err := requireRuntimeWorkspace(); err != nil {
+								return taskResult{err: err}
+							}
+							return startConnections(saved, len(saved.Rules) != 0)
+						})
 				}
 				_, baseError := os.Lstat(filepath.Dir(coreExe()))
 				fresh := os.IsNotExist(baseError)

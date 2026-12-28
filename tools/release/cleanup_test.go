@@ -23,10 +23,16 @@ func cleanupFixture(t *testing.T) (releasePlan, ed25519.PublicKey, ed25519.Priva
 
 func cleanupFixtureForVersion(t *testing.T, version string) (releasePlan, ed25519.PublicKey, ed25519.PrivateKey) {
 	t.Helper()
-	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return cleanupFixtureWithKey(t, version, key)
+}
+
+func cleanupFixtureWithKey(t *testing.T, version string, key ed25519.PrivateKey) (releasePlan, ed25519.PublicKey, ed25519.PrivateKey) {
+	t.Helper()
+	pub := key.Public().(ed25519.PublicKey)
 	t.Cleanup(func() { clear(key) })
 	exe := []byte(strings.Repeat("synthetic signed portable: --xproxy-legacy-cleanup "+cleanupAuth+"\n", 32))
 	m := manifest{publisherRepo, version, "windows", "amd64", assetName(version), cleanupSHA(exe), int64(len(exe))}
@@ -64,7 +70,11 @@ func cleanupTestSignPrefix(key ed25519.PrivateKey, prefix []byte) []byte {
 }
 
 func TestCleanupBATPreservesUpdaterAndPinsAllInputs(t *testing.T) {
-	plan, pub, key := cleanupFixture(t)
+	// Stable synthetic verification vector: randomized signatures alter the
+	// stage's embedded SHA-256 text and gzip size. The real runtime always
+	// enforces its encoded command limit; a separate test probes that guard.
+	seed := make([]byte, ed25519.SeedSize)
+	plan, pub, key := cleanupFixtureWithKey(t, cleanupVersion, ed25519.NewKeyFromSeed(seed))
 	bat, err := buildCleanupBAT(plan, key)
 	if err != nil {
 		t.Fatal(err)
@@ -170,6 +180,36 @@ func TestCleanupBATPreservesUpdaterAndPinsAllInputs(t *testing.T) {
 }
 
 func base64Length(n int) int { return ((n + 2) / 3) * 4 }
+
+// Runtime compression (including the signed payload hashes and source path)
+// can vary by fixture; never start the historical elevated command when it
+// exceeds its budget. Test the identical executable guard in isolation, before
+// any ProcessStartInfo, with only synthetic text and no privilege escalation.
+func TestCleanupHistoricalLoaderRefusesOversizeBeforeHandoff(t *testing.T) {
+	const guard = "if($enc.Length -gt 28000 -or $ps.Length -gt 520){throw 'Cleanup handoff exceeds the safe Windows command-line size.'}"
+	if !strings.Contains(cleanupWrapperSource, guard+";$st=[Diagnostics.ProcessStartInfo]::new()") {
+		t.Fatal("historical runtime no longer rejects oversized arguments before constructing the process")
+	}
+	engine := "pwsh"
+	if runtime.GOOS == "windows" && os.Getenv("XPROXY_TEST_PWSH7") != "1" {
+		engine = "powershell.exe"
+	}
+	ps, err := exec.LookPath(engine)
+	if err != nil {
+		t.Skip("PowerShell unavailable")
+	}
+	script := `$ErrorActionPreference='Stop';
+$cases=@(@{Len=27999;Path=520;Reject=$false},@{Len=28000;Path=520;Reject=$false},@{Len=28001;Path=520;Reject=$true},@{Len=28000;Path=521;Reject=$true});
+foreach($c in $cases){
+ $enc='A' * $c.Len; $ps='A' * $c.Path; $rejected=$false;
+ try{` + guard + `}catch{if($_.Exception.Message -cne 'Cleanup handoff exceeds the safe Windows command-line size.'){throw};$rejected=$true}
+ if($rejected -ne $c.Reject){throw 'Unexpected budget guard decision'}
+}`
+	out, err := exec.Command(ps, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script).CombinedOutput()
+	if err != nil {
+		t.Fatalf("historical size guard fixture: %v / %s", err, out)
+	}
+}
 
 func TestCleanupBATRejectsChangedAndAmbiguousFixtures(t *testing.T) {
 	plan, pub, key := cleanupFixture(t)
@@ -438,7 +478,10 @@ func TestCleanupStageSelfCleanupPowerShellFixtures(t *testing.T) {
 	if err != nil {
 		t.Skip("PowerShell unavailable; run this fixture on Windows CI")
 	}
-	_, body, ok := strings.Cut(cleanupStageSource, "# BEGIN CLEANUP SELF STAGE\n")
+	// Windows checkouts may use CRLF. Normalize only the fixture extraction,
+	// exactly as cleanupRenderStage already does before shipping the script.
+	stageSource := strings.ReplaceAll(cleanupStageSource, "\r\n", "\n")
+	_, body, ok := strings.Cut(stageSource, "# BEGIN CLEANUP SELF STAGE\n")
 	if !ok {
 		t.Fatal("missing cleanup fixture start")
 	}
@@ -446,8 +489,8 @@ func TestCleanupStageSelfCleanupPowerShellFixtures(t *testing.T) {
 	if !ok {
 		t.Fatal("missing cleanup fixture end")
 	}
-	i := strings.Index(cleanupStageSource, "function Test-CleanupSuccessProfile")
-	j := strings.Index(cleanupStageSource, "function Write-CleanupResult")
+	i := strings.Index(stageSource, "function Test-CleanupSuccessProfile")
+	j := strings.Index(stageSource, "function Write-CleanupResult")
 	if i < 0 || j <= i {
 		t.Fatal("missing real success parser")
 	}
@@ -455,7 +498,7 @@ func TestCleanupStageSelfCleanupPowerShellFixtures(t *testing.T) {
 param([string]$temp)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
-` + cleanupStageSource[i:j] + body + `
+` + stageSource[i:j] + body + `
 function Assert-OrdinaryDirectoryTree([string]$path) {
     if (-not [IO.Directory]::Exists($path)) { throw 'missing fixture directory' }
 }

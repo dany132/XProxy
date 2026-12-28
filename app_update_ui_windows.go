@@ -106,6 +106,12 @@ func showAppUpdateDownloadProgress(kind, _ uintptr) {
 func startAppUpdateCheck(manual bool) { startAppUpdateCheckMode(manual, !manual) }
 
 func startAppUpdateCheckMode(manual, startup bool) {
+	if appLocalManualRelease {
+		if manual && !startup {
+			startManualAppReleaseCheck()
+		}
+		return
+	}
 	if appLegacyCleanupExitRequested {
 		return
 	}
@@ -144,9 +150,32 @@ func startAppUpdateCheckMode(manual, startup bool) {
 		}
 		r, proof, err, proofErr := checkAppUpdateAndPortableProof(context.Background(), 25*time.Second, 25*time.Second,
 			trust, appVersion, cached, launched, func(ctx context.Context) (*appRelease, error) {
-				return checkAppRelease(ctx, appUpdateClient(), trust, appVersion)
+				return checkAppRelease(ctx, appReleaseClient(), trust, appVersion)
 			}, readCurrent)
 		postAppUpdate(w, appUpdateResult{release: r, err: err, startup: startup, portableProof: proof, portableProofErr: proofErr})
+	}()
+}
+
+func manualAppUpdateMenuItem() menuItem {
+	i := item(idAppUpdate, "Проверить обновления")
+	if appUpdateCheckPending {
+		i.flags |= 3
+	}
+	return i
+}
+
+func startManualAppReleaseCheck() {
+	if appUpdateCheckPending || exitRequested || appLegacyCleanupExitRequested {
+		return
+	}
+	appUpdateCheckPending = true
+	appUpdateManual = true
+	w := win
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		r, err := checkManualAppRelease(ctx, appManualMetadataClient(), appVersion)
+		postAppUpdate(w, appUpdateResult{release: r, err: err})
 	}()
 }
 
@@ -177,6 +206,15 @@ func showAppUpdateResult(h, kind, value uintptr) {
 	select {
 	case r = <-appUpdateResults:
 	default:
+		return
+	}
+	if appLocalManualRelease {
+		// In the local edition even a delayed/unexpected worker result never
+		// starts a download, an installation, a replacement or a restart.
+		appUpdateCheckPending, appUpdateManual = false, false
+		if !r.download && !exitRequested {
+			message(manualAppReleaseMessage(r.release, r.err), 0x40)
+		}
 		return
 	}
 	if r.download {

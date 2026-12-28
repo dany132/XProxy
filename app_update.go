@@ -376,6 +376,77 @@ func validAppUpdateOrigin(u *url.URL) bool {
 	return false
 }
 
+var errAppManualRelease = errors.New("В локальной версии XProxy обновление приложения выполняется вручную: скачайте новый EXE отдельно. Автоматическое скачивание и замена отключены")
+
+// The application's own releases are separate from the generic HTTPS reader
+// also used for explicitly requested, independently pinned component packages.
+// Enforce the local manual-only policy even if a future caller forgets the UI
+// or timer guard. Tests can still inject a private, synthetic HTTP transport.
+type appManualReleaseTransport struct{}
+
+func (appManualReleaseTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errAppManualRelease
+}
+
+const appManualReleaseRepo = "dany132/XProxy"
+const appManualReleaseListURL = "https://api.github.com/repos/" + appManualReleaseRepo + "/releases?per_page=30"
+
+// The only allowed application network operation in the local edition is a
+// user-initiated read of this exact metadata endpoint. Do not fetch a package,
+// current-release proof, detached signature, arbitrary URL or redirect.
+type appManualMetadataTransport struct{ metadata http.RoundTripper }
+
+func (t appManualMetadataTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil || req.Method != http.MethodGet ||
+		req.URL.String() != appManualReleaseListURL || (req.Host != "" && req.Host != "api.github.com") || req.Body != nil ||
+		req.Header.Get("Authorization") != "" || req.Header.Get("Cookie") != "" || t.metadata == nil {
+		return nil, errAppManualRelease
+	}
+	return t.metadata.RoundTrip(req)
+}
+
+func appManualMetadataClient() *http.Client {
+	c := appUpdateClient()
+	c.Transport = appManualMetadataTransport{c.Transport}
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return c
+}
+
+func checkManualAppRelease(ctx context.Context, c *http.Client, current string) (*appRelease, error) {
+	// Stable offers only, validated through the existing canonical tag, asset
+	// name, size and digest parser. This does not download the selected asset.
+	return checkPortableChannel(ctx, c, appUpdateTrust{repo: appManualReleaseRepo}, current, true)
+}
+
+func manualAppReleaseMessage(r *appRelease, err error) string {
+	if err != nil {
+		return "Не удалось проверить наличие новой версии XProxy: " + err.Error() + ". Файлы не скачивались."
+	}
+	if r == nil {
+		return "Более новой стабильной версии XProxy на официальном GitHub нет. Проверка завершена; файлы не скачивались."
+	}
+	if !appIsNewer(r.Version, appVersion) || r.tag != "v"+r.Version || !appReleaseIsGitHubPortable(r.Version) {
+		return "Не удалось подтвердить новую стабильную версию XProxy. Файлы не скачивались."
+	}
+	return "Доступна версия XProxy " + r.Version + ". Для обновления скачайте новый переносной EXE вручную. Программа не будет скачивать или заменять файлы автоматически.\n\nhttps://github.com/" + appManualReleaseRepo + "/releases/tag/" + r.tag
+}
+
+func appReleaseClient() *http.Client {
+	c := appUpdateClient()
+	if appLocalManualRelease {
+		c.Transport = appManualReleaseTransport{}
+	}
+	return c
+}
+
+func appReleaseBinaryClient() *http.Client {
+	c := appUpdateBinaryClient()
+	if appLocalManualRelease {
+		c.Transport = appManualReleaseTransport{}
+	}
+	return c
+}
+
 func appUpdateClient() *http.Client {
 	return &http.Client{Timeout: 75 * time.Second,
 		Transport: &http.Transport{DisableCompression: true, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 15 * time.Second},

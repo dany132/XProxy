@@ -323,6 +323,9 @@ func makeAppUpdateStageDirWith(base string, create func(string) error) (string, 
 }
 
 func createAppUpdateStage(ctx context.Context, trust appUpdateTrust, r appRelease, progress func(int64), verifying func()) (string, string, error) {
+	if appLocalManualRelease {
+		return "", "", errAppManualRelease
+	}
 	base, err := appUpdateBasePath()
 	if err != nil {
 		return "", "", err
@@ -384,7 +387,7 @@ func createAppUpdateStage(ctx context.Context, trust appUpdateTrust, r appReleas
 
 func downloadAppUpdatePayload(ctx context.Context, path string, trust appUpdateTrust, r appRelease, progress func(int64), verifying func()) error {
 	if appUpdateRequiresSetup(r.Version) {
-		return stageAppUpdateFromSetup(ctx, appUpdateBinaryClient(), path, trust, r, progress, verifying)
+		return stageAppUpdateFromSetup(ctx, appReleaseBinaryClient(), path, trust, r, progress, verifying)
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	if err != nil {
@@ -468,7 +471,7 @@ func receiveAppUpdatePayload(ctx context.Context, f *os.File, trust appUpdateTru
 	if appUpdateRequiresSetup(r.Version) {
 		return errAppUpdateSetupRequired
 	}
-	err := appUpdateBinaryRequest(ctx, appUpdateBinaryClient(), appDownloadURL(trust, r.tag, r.Asset), f, r.Size, appUpdateBinaryIdle, progress)
+	err := appUpdateBinaryRequest(ctx, appReleaseBinaryClient(), appDownloadURL(trust, r.tag, r.Asset), f, r.Size, appUpdateBinaryIdle, progress)
 	if err == nil && verifying != nil {
 		verifying()
 	}
@@ -757,7 +760,26 @@ func appendAppUpdateIntegrityHandle(args []string, handles []syscall.Handle, h s
 	return append(args, appUpdateIntegrityMarker, strconv.FormatUint(uint64(h), 10)), append(handles, h)
 }
 
+// The local portable program has no worker/installer/uninstaller command
+// line. Do not query old installer registration or interpret path-based
+// launcher receipts. Ordinary launch and the explicitly secured --startup
+// route remain separate. The reserved --xproxy-* namespace is retired.
+func localManualObsoleteInvocation(exe, distribution string, args []string) bool {
+	if distribution != "" || strings.EqualFold(filepath.Base(exe), appSetupUninstallLauncherName) {
+		return true
+	}
+	for _, arg := range args {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(arg)), "--xproxy-") {
+			return true
+		}
+	}
+	return false
+}
+
 func runAppUpdateInstaller(args []string) error {
+	if appLocalManualRelease {
+		return errAppManualRelease
+	}
 	if len(args) >= 3 && args[2] == appUpdatePortableAutoMode {
 		return runAppUpdatePortableInstaller(args)
 	}
@@ -975,6 +997,12 @@ func finishAppUpdateRestart(dest, prior string, existing, ready, exited bool, er
 }
 
 func appUpdateRestartHandle(args []string) (h syscall.Handle, resume appUpdateResume, intended bool) {
+	if appLocalManualRelease {
+		if len(args) > 0 && (args[0] == appUpdatePortableRestartMode || args[0] == appUpdateReadyMode) {
+			appUpdateRestartProtocolError = errAppManualRelease
+		}
+		return 0, resume, false
+	}
 	if len(args) > 0 && args[0] == appUpdatePortableRestartMode {
 		return appUpdatePortableRestartHandle(args)
 	}

@@ -20,6 +20,7 @@ $otherSid = 'S-1-5-21-111-222-333-1002'
 $taskName = 'XProxy Logon ' + $expectedSid
 $exe = 'C:\Program Files\XProxy\startup\XProxy.exe'
 $portableExe = 'C:\Program Files\XProxyStartup\startup\XProxy.exe'
+$localExe = 'C:\Program Files\XProxy\startup-local\XProxy.exe'
 $installedExe = 'C:\Program Files\XProxyApp\XProxy.exe'
 function NewFixtureTask([string]$command, [string]$arguments, [string]$principal, [string]$trigger) {
     $xml = @"
@@ -82,6 +83,7 @@ $stockSDDL = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;CI;0x00120116;;;AU)(A;CI;0x00120
 $identity = [pscustomobject] @{ Name = 'fixture' }
 $requestedStartupAction = 'portable'
 function ExpectedFixtureTarget {
+    if ($requestedStartupAction -ceq 'local') { return $localExe }
     if ($requestedStartupAction -ceq 'installed') { return $installedExe }
     return $portableExe
 }
@@ -171,6 +173,12 @@ func TestStartupMigrationSchedulerMutationIsBounded(t *testing.T) {
 		name, input, want string
 	}{
 		{"fresh-create-only", "$script:fixtureCurrent = $null", "portable:true:0:1"},
+		{"local-fresh-create-protected", "$requestedStartupAction='local'; $script:fixtureCurrent=$null", "local:true:0:1"},
+		{"local-existing-enable-protected", "$requestedStartupAction='local'; $script:fixtureCurrent=NewMigratingFixtureTask $localExe", "local:true:0:0"},
+		{"local-disabled-previous-portable", "$requestedStartupAction='local'; $script:fixtureCurrent=NewMigratingFixtureTask $portableExe", "local:true:1:0"},
+		{"local-previous-enabled-untouched", "$requestedStartupAction='local'; $script:fixtureCurrent=NewMigratingFixtureTask $portableExe; $script:fixtureCurrent.Enabled=$true", "refused:legacy-enabled:true:0:0"},
+		{"local-previous-foreign-acl-refused", "$requestedStartupAction='local'; $script:fixtureCurrent.SDDL+='(A;;FW;;;AU)'", "refused:task-security:false:0:0"},
+		{"legacy-mode-refused", "$requestedStartupAction='legacy'", "refused:legacy-target:false:0:0"},
 		{"disabled-legacy-update-only", "", "portable:true:1:0"},
 		{"existing-portable-enable-only", "$script:fixtureCurrent = NewMigratingFixtureTask $portableExe", "portable:true:0:0"},
 		{"new-portable-dacl-modified-stays-disabled", "$script:fixtureCurrent = $null; $script:fixtureMode = 'new-dacl-modified'", "refused:task-security:false:0:1"},

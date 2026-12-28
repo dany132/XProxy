@@ -263,7 +263,10 @@ func settingsMenuItems() []menuItem {
 		item(idCheckComponents, "Проверить компоненты"), item(idComponentUpdates, componentUpdateMenuLabel()),
 	}
 
-	update := appUpdateMenuItem()
+	update := manualAppUpdateMenuItem()
+	if !appLocalManualRelease {
+		update = appUpdateMenuItem()
+	}
 	if startupCopyPending {
 		update.flags |= 3
 	}

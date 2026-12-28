@@ -303,6 +303,9 @@ func appUpdatePortableIdentity(f *os.File) (appUpdatePortableFileIdentity, error
 }
 
 func appUpdatePortableReadCurrentProof(ctx context.Context, trust appUpdateTrust) (*appUpdatePortableProof, error) {
+	if appLocalManualRelease {
+		return nil, errAppManualRelease
+	}
 	// A protected stage created by the verified update transaction is an
 	// offline receipt. Its parent/leaf ACLs, canonical paths and exact bytes
 	// are independently checked before use.
@@ -338,7 +341,7 @@ func appUpdatePortableReadCurrentProof(ctx context.Context, trust appUpdateTrust
 		}
 		// A manually downloaded file has no local receipt. Obtain its
 		// exact version, size and digest from the official GitHub API.
-		m, e := readAppGitHubRelease(ctx, appUpdateClient(), trust, appVersion)
+		m, e := readAppGitHubRelease(ctx, appReleaseClient(), trust, appVersion)
 		if e != nil {
 			return nil, e
 		}
@@ -354,7 +357,7 @@ func appUpdatePortableReadCurrentProof(ctx context.Context, trust appUpdateTrust
 		return nil, errors.New("неизвестная версия XProxy")
 	}
 	var b, sig bytes.Buffer
-	c := appUpdateClient()
+	c := appReleaseClient()
 	tag := "v" + appVersion
 	if e := appUpdateRequest(ctx, c, appDownloadURL(trust, tag, appUpdateManifestAsset), &b, appUpdateMaxManifest); e != nil {
 		return nil, e
@@ -994,6 +997,9 @@ func appUpdatePortableRestart(path string, v appUpdatePortableContext) (ready, e
 }
 
 func runAppUpdatePortableInstaller(args []string) error {
+	if appLocalManualRelease {
+		return errAppManualRelease
+	}
 	if !admin() || len(args) != 7 || args[2] != appUpdatePortableAutoMode {
 		return errors.New("недопустимый режим переносного обновления")
 	}

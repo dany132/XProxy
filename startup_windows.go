@@ -106,6 +106,7 @@ $taskName = 'XProxy Logon ' + $expectedSid
 $stage = 'query'
 $exe = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxy\startup\XProxy.exe'
 $portableExe = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxyStartup\startup\XProxy.exe'
+$localExe = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxy\startup-local\XProxy.exe'
 $installedExe = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxyApp\XProxy.exe'
 $scheduler = New-Object -ComObject 'Schedule.Service'
 $scheduler.Connect()
@@ -197,7 +198,11 @@ function ConfirmTask($candidate) {
     }
     $script:startupReason = 'action-path'
     $command = TaskText $action 'Command'
-    if ([string]::Equals($command, $exe, [StringComparison]::OrdinalIgnoreCase)) {
+    if ($localExe -and [string]::Equals($command, $localExe, [StringComparison]::OrdinalIgnoreCase)) {
+        $script:startupActionKind = 'local'
+    } elseif ($command -iin @((Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxy\Portable\startup\XProxy.exe'), (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxy\App\XProxy.exe'))) {
+        $script:startupActionKind = 'legacy'
+    } elseif ([string]::Equals($command, $exe, [StringComparison]::OrdinalIgnoreCase)) {
         $script:startupActionKind = 'legacy'
     } elseif ($portableExe -and [string]::Equals($command, $portableExe, [StringComparison]::OrdinalIgnoreCase)) {
         $script:startupActionKind = 'portable'
@@ -290,8 +295,13 @@ function ProtectedStartupTaskNamespace([string] $sddl) {
 // the intended target with protected permissions and verified its official
 // release bytes.
 const startupPSEnable = appLegacyCleanupStartupProofPS + `
+$stage = 'register'
+if ($requestedStartupAction -cnotin @('local','portable','installed')) {
+    $script:startupReason = 'legacy-target'
+    throw 'Only protected startup targets can be enabled.'
+}
 $requestedExe = switch -CaseSensitive ($requestedStartupAction) {
-    'legacy' { $exe }
+    'local' { $localExe }
     'portable' { $portableExe }
     'installed' { $installedExe }
     default { throw 'Unknown verified startup kind.' }
@@ -389,28 +399,21 @@ function RegisterDisabledProtectedStartupTask {
 $stage = 'register'
 if ($task) {
     if ($script:startupActionKind -ceq $requestedStartupAction) {
-        if ($requestedStartupAction -cin @('installed','portable') -and
-            (!(ProtectedLegacyTaskObject $task) -or !(ProtectedStartupTaskNamespace ([string] $root.GetSecurityDescriptor(5))))) {
+        if (!(ProtectedLegacyTaskObject $task) -or !(ProtectedStartupTaskNamespace ([string] $root.GetSecurityDescriptor(5)))) {
             $script:startupReason = 'task-security'
             throw 'The existing task is not protected.'
         }
         $task.Enabled = $true
-    } elseif (($script:startupActionKind -cin @('legacy','installed') -and $requestedStartupAction -ceq 'portable') -or
+    } elseif (($script:startupActionKind -cin @('legacy','installed','portable') -and $requestedStartupAction -ceq 'local') -or
+              ($script:startupActionKind -cin @('legacy','installed') -and $requestedStartupAction -ceq 'portable') -or
               ($script:startupActionKind -cin @('legacy','portable') -and $requestedStartupAction -ceq 'installed')) {
         SwitchLegacyStartupTask
     } else {
         $script:startupReason = 'action-path'
         throw 'A different verified startup mode is already configured.'
     }
-} elseif ($requestedStartupAction -cin @('installed','portable')) {
-    RegisterDisabledProtectedStartupTask
 } else {
-    $action = New-ScheduledTaskAction -Execute $requestedExe -Argument '--startup'
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
-    $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Highest
-    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    # No -Force: if one appeared since ReadExactTask, do not overwrite it.
-    Register-ScheduledTask -TaskPath '\' -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Starts XProxy at Windows sign-in.' | Out-Null
+    RegisterDisabledProtectedStartupTask
 }
 $stage = 'verify'
 $task = ReadExactTask
@@ -433,7 +436,18 @@ func runStartupTask(sid string, op startupOperation) (bool, error) {
 			return false, err
 		}
 		requested := startupRequestedAction(base)
-		if requested == "portable" {
+		if appLocalManualRelease {
+			if requested != "local" {
+				return false, errStartupLocalLegacy
+			}
+			_, unlock, err := holdConfirmedStartupLocal(base, sid, appVersion)
+			if err != nil {
+				return false, err
+			}
+			defer unlock()
+		} else if requested == "legacy" {
+			return false, errStartupLocalLegacy
+		} else if requested == "portable" {
 			unlock, err := holdProtectedStartupParents(base)
 			if err != nil {
 				return false, err
@@ -494,6 +508,8 @@ func startupPowerShellError(err error) error {
 			cause = startupTaskValidationReason(m[4])
 		case "register":
 			switch m[4] {
+			case "legacy-target":
+				return errStartupLocalLegacy
 			case "legacy-enabled":
 				return errors.New("Прежняя задача XProxy сейчас включена или выполняется. Отключите «Запуск вместе с ПК», затем включите снова")
 			case "task-security":
@@ -617,6 +633,13 @@ func readStartupExecutable(path string, installed bool) ([]byte, error) {
 }
 
 func startupRequestedAction(base string) string {
+	if appLocalManualRelease {
+		source := strings.TrimPrefix(ownExe, `\\?\`)
+		if strings.EqualFold(source, localStartupCopy(base)) || startupLocalSourceAllowed(base, source) {
+			return "local"
+		}
+		return "legacy"
+	}
 	kind := startupRequestedActionFor(base, ownExe)
 	if kind == "installed" && appReleaseIsGitHubPortable(appVersion) {
 		return "portable"
@@ -709,11 +732,11 @@ func startupDisplayStateForTask(result, requested string) (startupDisplayState, 
 	switch result {
 	case "off":
 		return startupDisplayState{}, nil
-	case "on installed", "on legacy", "on portable":
-		if requested != "installed" && requested != "legacy" && requested != "portable" {
+	case "on installed", "on legacy", "on portable", "on local":
+		if requested != "installed" && requested != "legacy" && requested != "portable" && requested != "local" {
 			return startupDisplayState{}, errStartupTaskUnconfirmed
 		}
-		return startupDisplayState{enabled: true, previousTarget: result != "on "+requested}, nil
+		return startupDisplayState{enabled: true, previousTarget: requested == "legacy" && appLocalManualRelease || result != "on "+requested}, nil
 	default:
 		return startupDisplayState{}, errStartupTaskUnconfirmed
 	}
@@ -735,6 +758,16 @@ func refreshStartupExecutable() error {
 	if err != nil {
 		return errors.New("Не удалось подтвердить текущий путь автозапуска XProxy; копия не обновлена")
 	}
+	if appLocalManualRelease {
+		if strings.TrimSpace(string(kind)) != "local" || startupRequestedAction(base) != "local" {
+			return errStartupPreviousTarget
+		}
+		_, unlock, err := holdConfirmedStartupLocal(base, sid, appVersion)
+		if err == nil {
+			unlock()
+		}
+		return err
+	}
 	return refreshStartupExecutableFor(strings.TrimSpace(string(kind)), startupRequestedAction(base),
 		func(kind string) error { return copyStartupExecutableFor(base, kind) })
 }
@@ -748,6 +781,9 @@ func refreshStartupExecutableFor(kind, requested string, copyExe func(string) er
 	default:
 		return errors.New("Не найдено подтверждённое задание автозапуска XProxy; копия не обновлена")
 	}
+	if kind == "legacy" {
+		return errStartupLocalLegacy
+	}
 	if kind == "installed" {
 		// The historical installation already points to its canonical EXE.
 		return nil
@@ -756,6 +792,15 @@ func refreshStartupExecutableFor(kind, requested string, copyExe func(string) er
 }
 
 func copyStartupExecutableFor(base, kind string) error {
+	if appLocalManualRelease {
+		if kind != "local" || startupRequestedAction(base) != "local" {
+			return errStartupLocalLegacy
+		}
+		return copyStartupLocal(base)
+	}
+	if kind == "legacy" {
+		return errStartupLocalLegacy
+	}
 	if kind == "installed" {
 		unlock, err := holdConfirmedInstalledStartupExecutable(base, ownExe)
 		if err != nil {

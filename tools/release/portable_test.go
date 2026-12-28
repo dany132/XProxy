@@ -141,3 +141,20 @@ func TestKeylessPortableBuildAndPublishPlan(t *testing.T) {
 	writeFixture(t, filepath.Join(s, "LICENSE"), []byte("missing notice"))
 	assertNoAuth(append(cli, "-sha256", digest))
 }
+
+func TestLocalManualSourceCannotEnterPublicPublisher(t *testing.T) {
+	s := createPortablePublisherStage(t)
+	writeFixture(t, filepath.Join(s, "app_version.go"), []byte("package main\nconst appVersion = \"0.7.46\"\nconst appLocalManualRelease = true\n"))
+	d := filepath.Join(t.TempDir(), "dist")
+	if err := run([]string{"build", "-source", s, "-out", d, "-repo", publisherRepo}, io.Discard); err == nil || !strings.Contains(err.Error(), "local-only") {
+		t.Fatalf("local-only public build: %v", err)
+	}
+	if _, err := os.Stat(d); !os.IsNotExist(err) {
+		t.Fatal("local-only source reached public builder")
+	}
+	called := false
+	err := runPublisher([]string{"publish", "-source", s, "-dist", d, "-commit", fixtureCommitSHA, "-notes", "unused"}, io.Discard, nil, func() (string, error) { called = true; return "", fmt.Errorf("unexpected auth") })
+	if err == nil || !strings.Contains(err.Error(), "local-only") || called {
+		t.Fatalf("local-only source reached credentials or publish: %v", err)
+	}
+}

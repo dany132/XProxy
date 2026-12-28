@@ -499,3 +499,255 @@ func TestSettingsExplicitRecoveryPreservesHealthyOtherLeaf(t *testing.T) {
 		t.Fatal("explicit per-file recovery overwrote a good file or original snapshot")
 	}
 }
+
+// A native pinned temporary profile, with the old .42 version marker and a
+// genuine DPAPI snapshot for an abandoned download. All profile names and
+// credentials are synthetic; the normal known LocalAppData is never used.
+func manualCheckpointFixture(t *testing.T, target string, change bool) (root, sid string, p localSettingsPair, old []byte) {
+	t.Helper()
+	root = settingsFixture(t)
+	known := finalBootstrapFixturePath(t, filepath.Dir(root))
+	root = filepath.Join(known, "XProxy")
+	var err error
+	sid, err = localSettingsSID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, err := pinProfileRoot(known, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priorIdentity := confirmedProfileIdentity
+	confirmedProfileIdentity = profileIdentitySession{sid: sid, root: root}
+	t.Cleanup(func() { confirmedProfileIdentity = priorIdentity; release() })
+	if err := saveState(settingsFixtureState(t, "before")); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePreferences(preferences{StartInTray: true, AutoConnect: false}); err != nil {
+		t.Fatal(err)
+	}
+	if err := initializeSettingsGuard(); err != nil {
+		t.Fatal(err)
+	}
+	p, _, err = verifiedSettingsPairLocked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker, err := protectLocalSettings(settingsVersionMarker{1, sid, "0.7.42", true, true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := localSettingsWrite(root, settingsVersionLeaf, marker); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSettingsSnapshot(root, sid, "0.7.42", target, p); err != nil {
+		t.Fatal(err)
+	}
+	old = settingsFile(t, root, settingsPreUpdateLeaf)
+	if change {
+		// An ordinary save after .42 downloaded a candidate is sufficient
+		// to reproduce the reported new-version read-only error.
+		if err := saveState(settingsFixtureState(t, "after")); err != nil {
+			t.Fatal(err)
+		}
+		if err := savePreferences(preferences{StartInTray: false, AutoConnect: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A fresh process authenticates the unchanged current Windows identity
+	// and takes its current expected revision again.
+	if err := initializeSettingsGuard(); err != nil {
+		t.Fatal(err)
+	}
+	p, _, err = verifiedSettingsPairLocked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return root, sid, p, old
+}
+
+func manualFixtureIdle() bool { return true }
+
+func assertManualPrimary(t *testing.T, root string, p localSettingsPair) {
+	t.Helper()
+	if !bytes.Equal(p.Profiles.Data, settingsFile(t, root, settingsProfileLeaf)) ||
+		!bytes.Equal(p.Preferences.Data, settingsFile(t, root, settingsPreferencesLeaf)) {
+		t.Fatal("manual checkpoint changed live preferences or profiles")
+	}
+}
+
+func assertManualCheckpoint(t *testing.T, root, sid string, p localSettingsPair, old []byte) {
+	t.Helper()
+	assertManualPrimary(t, root, p)
+	if !bytes.Equal(old, settingsFile(t, root, settingsManualArchiveLeaf)) {
+		t.Fatal("archive is not the exact old DPAPI snapshot")
+	}
+	m, exists, err := readSettingsVersion(root, sid)
+	if err != nil || !exists || m.Version != appVersion {
+		t.Fatal("manual checkpoint version was not committed", err)
+	}
+	s, exists, err := readSettingsSnapshot(root, sid)
+	if err != nil || !exists || s.NextVersion != appVersion || !localSettingsPairsEqual(s.Files, p) {
+		t.Fatal("manual checkpoint did not capture the verified current pair", err)
+	}
+}
+
+func TestSettingsManualUnchangedAbandonedUpdate(t *testing.T) {
+	root, sid, p, old := manualCheckpointFixture(t, "0.7.45", false)
+	if err := checkpointManualSettingsPairLocked(root, sid, p, manualFixtureIdle); err != nil {
+		t.Fatal("an unchanged, verified unrelated handoff needs no prompt", err)
+	}
+	assertManualCheckpoint(t, root, sid, p, old)
+	fresh := settingsFile(t, root, settingsPreUpdateLeaf)
+	if err := initializeSettingsGuard(); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkpointManualSettingsPairLocked(root, sid, p, manualFixtureIdle); err != nil {
+		t.Fatal("ordinary restart refused", err)
+	}
+	assertManualCheckpoint(t, root, sid, p, old)
+	if !bytes.Equal(fresh, settingsFile(t, root, settingsPreUpdateLeaf)) {
+		t.Fatal("ordinary restart rewrote an already committed checkpoint")
+	}
+	if err := saveState(settingsFixtureState(t, "after restart")); err != nil {
+		t.Fatal("new version did not allow legitimate profile save", err)
+	}
+}
+
+func TestSettingsManualPendingMismatchRequiresExplicitChoice(t *testing.T) {
+	for _, target := range []string{"0.7.45", appVersion} {
+		t.Run(target, func(t *testing.T) {
+			root, sid, p, old := manualCheckpointFixture(t, target, true)
+			// Baseline strict checkpoint rejects the exact incoming stale
+			// snapshot; an unrelated target can never be silently selected
+			// as authority over a different current pair in manual mode.
+			if target == appVersion {
+				if err := checkpointSettingsPairLocked(root, sid, p); !errors.Is(err, errSettingsUnexpectedChange) {
+					t.Fatal("strict incoming handoff accepted changed primary", err)
+				}
+				if err := initializeSettingsGuard(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var choice *manualSettingsChoice
+			err := checkpointManualSettingsPairLocked(root, sid, p, manualFixtureIdle)
+			if !errors.As(err, &choice) || choice == nil {
+				t.Fatal("ambiguous pending pair did not require explicit consent", err)
+			}
+			// The production read-only fallback takes this same guard state.
+			localSettingsGuardFor(root).blocked = true
+			assertManualPrimary(t, root, p)
+			if !bytes.Equal(old, settingsFile(t, root, settingsPreUpdateLeaf)) {
+				t.Fatal("declining a choice changed the old snapshot")
+			}
+			if _, err := os.Stat(filepath.Join(root, settingsManualArchiveLeaf)); !os.IsNotExist(err) {
+				t.Fatal("no archive may be created before consent")
+			}
+			if err := saveState(settingsFixtureState(t, "blocked")); !errors.Is(err, errSettingsUnexpectedChange) {
+				t.Fatal("read-only choice permitted an unrelated write", err)
+			}
+			if err := acceptManualSettingsChoiceLocked(choice, func() bool { return false }); !errors.Is(err, errSettingsManualPendingRecovery) {
+				t.Fatal("pending recovery allowed a write", err)
+			}
+			if err := acceptManualSettingsChoiceLocked(choice, manualFixtureIdle); err != nil {
+				t.Fatal("explicit verified choice could not safely create a checkpoint", err)
+			}
+			assertManualCheckpoint(t, root, sid, p, old)
+			if localSettingsGuardFor(root).blocked {
+				t.Fatal("completed explicit choice did not release its guard")
+			}
+			if err := initializeSettingsGuard(); err != nil {
+				t.Fatal("restart did not read the checkpoint", err)
+			}
+			if err := checkpointManualSettingsPairLocked(root, sid, p, manualFixtureIdle); err != nil {
+				t.Fatal("ordinary restart repeated the conflict", err)
+			}
+		})
+	}
+}
+
+func TestSettingsManualChoiceRejectsDriftAndUnknownArchive(t *testing.T) {
+	for _, mode := range []string{"current primary changed", "missing primary", "unknown archive", "snapshot changed"} {
+		t.Run(mode, func(t *testing.T) {
+			root, sid, p, old := manualCheckpointFixture(t, "0.7.45", true)
+			var choice *manualSettingsChoice
+			err := checkpointManualSettingsPairLocked(root, sid, p, manualFixtureIdle)
+			if !errors.As(err, &choice) {
+				t.Fatal("missing explicit choice", err)
+			}
+			localSettingsGuardFor(root).blocked = true
+			unknown := []byte("fixture: unknown archive")
+			switch mode {
+			case "current primary changed":
+				external, err := dpapi(jsonBytes(settingsFixtureState(t, "external")), true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = atomicWrite(filepath.Join(root, settingsProfileLeaf), external); err != nil {
+					t.Fatal(err)
+				}
+			case "missing primary":
+				if err := os.Remove(filepath.Join(root, settingsProfileLeaf)); err != nil {
+					t.Fatal(err)
+				}
+			case "unknown archive":
+				if err := os.WriteFile(filepath.Join(root, settingsManualArchiveLeaf), unknown, 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "snapshot changed":
+				if err := os.WriteFile(filepath.Join(root, settingsPreUpdateLeaf), unknown, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := acceptManualSettingsChoiceLocked(choice, manualFixtureIdle); err == nil {
+				t.Fatal("changed, missing, or unknown data was silently adopted")
+			}
+			if !localSettingsGuardFor(root).blocked {
+				t.Fatal("failed explicit choice unblocked profile")
+			}
+			if mode != "snapshot changed" && !bytes.Equal(old, settingsFile(t, root, settingsPreUpdateLeaf)) {
+				t.Fatal("failed consent replaced historical checkpoint")
+			}
+			if mode == "unknown archive" && !bytes.Equal(unknown, settingsFile(t, root, settingsManualArchiveLeaf)) {
+				t.Fatal("unknown archive was overwritten")
+			}
+			if mode == "missing primary" {
+				if _, err := os.Stat(filepath.Join(root, settingsProfileLeaf)); !os.IsNotExist(err) {
+					t.Fatal("missing primary was recreated without recovery")
+				}
+				if err := initializeSettingsGuard(); err == nil {
+					t.Fatal("restart accepted missing primary")
+				}
+			}
+		})
+	}
+}
+
+func TestSettingsManualCheckpointPowerLossRetries(t *testing.T) {
+	for _, phase := range []string{"archived only", "new snapshot before marker"} {
+		t.Run(phase, func(t *testing.T) {
+			root, sid, p, old := manualCheckpointFixture(t, "0.7.45", false)
+			oldRaw, err := localSettingsRead(root, settingsPreUpdateLeaf, settingsMaxSnapshot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := preserveManualSettingsArchive(root, sid, oldRaw); err != nil {
+				t.Fatal(err)
+			}
+			if phase == "new snapshot before marker" {
+				if err := writeSettingsSnapshot(root, sid, "0.7.42", appVersion, p); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Simulated process loss at each durable boundary. No delete or
+			// replacement of the prior archive, no new profile writes.
+			if err := initializeSettingsGuard(); err != nil {
+				t.Fatal(err)
+			}
+			if err := checkpointManualSettingsPairLocked(root, sid, p, manualFixtureIdle); err != nil {
+				t.Fatal("power loss interrupted subsequent launch permanently", err)
+			}
+			assertManualCheckpoint(t, root, sid, p, old)
+		})
+	}
+}
