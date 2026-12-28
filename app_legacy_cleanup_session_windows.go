@@ -266,7 +266,7 @@ func appLegacyCleanupAcceptExit(pid uintptr) bool {
 	if err != nil {
 		return false
 	}
-	base, err := appUpdateBasePath()
+	base, err := appSetupInstalledBasePath()
 	if err != nil {
 		return false
 	}

@@ -327,7 +327,7 @@ func appSetupMatchHistoricalProof(trust appUpdateTrust, proofs []appSetupProof, 
 // The detached official pins substitute for a lost ARP/update receipt, not
 // for proof of path, file identity, ownership, or a valid newer offer.
 func appSetupHistoricalPriorVersion(base, dest string, trust appUpdateTrust) string {
-	known, err := appUpdateBasePath()
+	known, err := appSetupInstalledBasePath()
 	if err != nil || !strings.EqualFold(base, known) || !strings.EqualFold(dest, filepath.Join(known, appUpdateInstalledName)) ||
 		appUpdateProtectedDir(known, false) != nil || appSetupCheckExecutable(dest) != nil {
 		return ""
@@ -1092,7 +1092,7 @@ func appSetupMakeWizardInstall(path string, initial appReleaseManifest, info app
 				warnings = append(warnings, "Ярлык на рабочем столе не создан. Существующие ярлыки не изменены.")
 			}
 		}
-		if actual, e := appUpdateBasePath(); e == nil && base == actual && appSetupDistribution == "1" {
+		if actual, e := appSetupInstalledBasePath(); e == nil && base == actual && appSetupDistribution == "1" {
 			if err := finishUnified043(base); err != nil {
 				warnings = append(warnings, err.Error())
 			}
@@ -1119,7 +1119,7 @@ func appSetupRun() error {
 	if !admin() {
 		return shellOpen("runas", path, "")
 	}
-	base, err := appUpdateBasePath()
+	base, err := appSetupInstalledBasePath()
 	if err != nil {
 		return err
 	}
@@ -1140,7 +1140,7 @@ func appSetupRun() error {
 func appSetupBeginRemoval() error { return appSetupBeginRemovalMode(false) }
 
 func appSetupBeginRemovalMode(choose bool) (result error) {
-	base, err := appUpdateBasePath()
+	base, err := appSetupInstalledBasePath()
 	if err != nil {
 		return err
 	}
@@ -1436,7 +1436,7 @@ func appSetupFinishRemoval(args []string) error {
 	if !admin() || (len(args) != 4 && !full) {
 		return errors.New("недопустимый запуск удаления XProxy")
 	}
-	base, err := appUpdateBasePath()
+	base, err := appSetupInstalledBasePath()
 	if err != nil {
 		return err
 	}
@@ -1650,6 +1650,11 @@ func appSetupRemoveOwned(base, stage string, store appSetupStore) (bool, error) 
 // This gate is evaluated before main starts any GUI, initializes local data,
 // or queries/restores a network session.
 func appSetupDispatch(args []string) bool {
+	// Never enter setup, invoke the old uninstaller or interpret its worker
+	// arguments in a portable executable. Normal launches do not query HKLM.
+	if appReleaseIsGitHubPortable(appVersion) {
+		return len(args) > 0 && (args[0] == appSetupRemoveFlag || args[0] == appSetupChooseRemovalFlag || args[0] == appSetupRemoveWorker)
+	}
 	var run func() error
 	switch {
 	case appSetupDistribution == "1":
@@ -1672,7 +1677,7 @@ func appSetupDispatch(args []string) bool {
 }
 
 func launchInstalled043(r appSetupWizardResult) error {
-	base, e := appUpdateBasePath()
+	base, e := appSetupInstalledBasePath()
 	if e != nil || r.Executable != filepath.Join(base, appUpdateInstalledName) {
 		return errRuntimeWorkspaceUnsafe
 	}
@@ -1822,7 +1827,7 @@ func retireFolders043(pf string, verify func(string, bool) error) error {
 	return errors.Join(warnings...)
 }
 
-func appUpdateBasePath() (string, error) {
+func appSetupInstalledBasePath() (string, error) {
 	standard, e := defaultBase043()
 	if e != nil {
 		return "", e
@@ -1883,7 +1888,7 @@ func prepareDestination043(base string) error {
 }
 func finishOptions043(r appSetupWizardResult) error {
 
-	base, e := appUpdateBasePath()
+	base, e := appSetupInstalledBasePath()
 	if e != nil || !strings.EqualFold(base, r.Destination) {
 		return errRuntimeWorkspaceUnsafe
 	}

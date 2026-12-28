@@ -319,6 +319,11 @@ func appLegacyCleanupRemoveSetup(p appLegacyCleanupSetupPlan, stage string, reta
 }
 
 func appLegacyCleanupPrepare(base, stage, sid string) (appLegacyCleanupPlanState, error) {
+	return appLegacyCleanupPrepareWithVendor(base, stage, sid, appLegacyCleanupVendorPlanHook)
+}
+
+// nil excludes vendor discovery as well as vendor changes for portable reset.
+func appLegacyCleanupPrepareWithVendor(base, stage, sid string, vendor func() (appLegacyCleanupVendorStep, error)) (appLegacyCleanupPlanState, error) {
 	p := appLegacyCleanupPlanState{sid: sid}
 	var err error
 	p.setup, err = appLegacyCleanupSetupSnapshot(base)
@@ -395,7 +400,9 @@ func appLegacyCleanupPrepare(base, stage, sid string) (appLegacyCleanupPlanState
 		p.vendor.Retain = append(p.vendor.Retain, "Общие пакеты сохранены: область других учётных записей не подтверждена.")
 		return p, nil
 	}
-	p.vendor, err = appLegacyCleanupVendorPlanHook()
+	if vendor != nil {
+		p.vendor, err = vendor()
+	}
 	return p, err
 }
 
@@ -585,6 +592,10 @@ func appLegacyCleanupApplyMachine(base, stage, sid string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return appLegacyCleanupExecuteMachine(base, stage, sid, p)
+}
+
+func appLegacyCleanupExecuteMachine(base, stage, sid string, p appLegacyCleanupPlanState) (string, error) {
 	text := appLegacyCleanupPlanText(p)
 
 	steps := appLegacyCleanupSteps{
@@ -711,7 +722,7 @@ func appLegacyCleanupDispatch(args []string) int {
 	if !admin() {
 		return 2
 	}
-	base, err := appUpdateBasePath()
+	base, err := appSetupInstalledBasePath()
 	if err != nil {
 		return 2
 	}

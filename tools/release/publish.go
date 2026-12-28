@@ -375,7 +375,11 @@ func releasePrimaryDownloads(plan releasePlan) []releaseDownload {
 	v := strings.TrimPrefix(plan.tag, "v")
 	if releaseGitHubPortable(v) {
 		name := assetName(v)
-		return []releaseDownload{{name, name, "переносное приложение Windows x64, установщик не нужен"}}
+		main := []releaseDownload{{name, name, "переносное приложение Windows x64, установщик не нужен"}}
+		if releaseHasPortableReset(v) {
+			main = append(main, releaseDownload{portableResetName, portableResetName, "ручная диагностика и удаление; для обновления не запускайте"})
+		}
+		return main
 	}
 	main := releaseDownload{assetName(v), "Портативная версия", "один EXE, запускается из любой обычной папки, в том числе с рабочего стола"}
 	if releaseSetupOnly(v) {
@@ -800,7 +804,7 @@ func runPublisher(args []string, out io.Writer, transport http.RoundTripper, aut
 		pub, _ := hex.DecodeString(publisherKey)
 		if releaseGitHubPortable(version) {
 			if manualCleanup != "" {
-				return errors.New("portable XProxy releases contain only the versioned EXE; omit -cleanup-package")
+				return errors.New("portable releases use their own verified assets; omit -cleanup-package")
 			}
 			plan, err = portableReleasePlan(source, dist, commit, notes, expectedSHA)
 		} else {

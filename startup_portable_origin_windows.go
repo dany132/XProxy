@@ -22,7 +22,17 @@ const startupPortableReceiptLeaf = "portable-origin.dpapi"
 const startupPortableReceiptLimit = 64 << 10
 
 func protectedStartupCopy(base string) string {
-	return filepath.Join(filepath.Dir(base), "Portable", "startup", "XProxy.exe")
+	return filepath.Join(startupProgramFiles(base), "XProxyStartup", "startup", "XProxy.exe")
+}
+
+// 0.7.42 portable and 0.7.43 setup had different runtime base shapes.
+// Keep the .42 protected EXE and receipt location stable across upgrades.
+func startupProgramFiles(base string) string {
+	parent := filepath.Dir(base)
+	if strings.EqualFold(filepath.Base(base), "App") && strings.EqualFold(filepath.Base(parent), "XProxy") {
+		return filepath.Dir(parent)
+	}
+	return parent
 }
 
 func isStartupScheduledCopy(base, source string) bool {
@@ -219,11 +229,21 @@ func holdConfirmedPortableStartupExecutable(base, sid string) (func(), error) {
 }
 
 func startupReadVerifiedBinary(path string, m appReleaseManifest) ([]byte, error) {
+	return startupReadVerifiedLaunchBinary(path, m, nil)
+}
+
+func startupReadVerifiedLaunchBinary(path string, m appReleaseManifest, expected *syscall.ByHandleFileInformation) ([]byte, error) {
 	h, info, closeAll, err := appFullUninstallCoreOpenAccess(path, false, false, false, true)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, errStartupLaunchMoved
+		}
 		return nil, errors.New("Не удалось безопасно прочитать исходный EXE для автозапуска. Запустите официальный XProxy с обычного локального диска и повторите")
 	}
 	defer closeAll()
+	if expected != nil && !sameStartupLaunchFile(*expected, info) {
+		return nil, errStartupLaunchMoved
+	}
 	if !appLegacyCleanupStartupFileMatches(h, info, m) {
 		return nil, errors.New("Исходный EXE для автозапуска не совпадает с проверенным выпуском XProxy")
 	}
@@ -419,7 +439,24 @@ func startupEnsurePrivateDirectory(target string) error {
 // XProxyStartup directories, but also the parent chain against unprivileged
 // deletion/reparse or ACL changes. Stock create-only directory rights are OK.
 func holdProtectedStartupParents(base string) (func(), error) {
-	parent := filepath.Dir(base)
+	return holdStartupTaskParent(startupTaskParentPath(base, false))
+}
+
+// The historical installed EXE sits in an App subdirectory. Its parent
+// (including a custom install root) must not lose its strict leaf-ACL and
+// held-path checks merely because the portable startup lives beside it.
+func holdProtectedInstalledStartupParents(base string) (func(), error) {
+	return holdStartupTaskParent(startupTaskParentPath(base, true))
+}
+
+func startupTaskParentPath(base string, installed bool) string {
+	if installed {
+		return filepath.Dir(base)
+	}
+	return startupProgramFiles(base)
+}
+
+func holdStartupTaskParent(parent string) (func(), error) {
 	_, _, unlock, err := appFullUninstallCoreOpenAccess(parent, true, false, false, false)
 	if err != nil {
 		return nil, errors.New("Не удалось проверить системный каталог Program Files для автозапуска")
@@ -523,6 +560,14 @@ func startupWritePortableCopy(base, target, sid string, trust appUpdateTrust) er
 		return err
 	}
 	origin, source := startupPortableSource(base, ownExe, appUpdatePortableOriginPath)
+	var launchID *syscall.ByHandleFileInformation
+	if appUpdatePortableOriginPath == "" && portableStartupOriginShape(base, source) {
+		resolved, id, resolveErr := checkedStartupLaunchSource(base, source, startupManualLaunch)
+		if resolveErr != nil {
+			return resolveErr
+		}
+		origin, source, launchID = resolved, resolved, id
+	}
 	if !portableStartupOriginShape(base, origin) {
 		return errors.New("Исходная папка переносного XProxy не подтверждена для автозапуска. Откройте официальный EXE с локального диска")
 	}
@@ -571,7 +616,7 @@ func startupWritePortableCopy(base, target, sid string, trust appUpdateTrust) er
 			return errors.New("Не подтверждено, что прежний EXE автозапуска принадлежит XProxy. Файл не заменён")
 		}
 	}
-	b, err := startupReadVerifiedBinary(source, m)
+	b, err := startupReadVerifiedLaunchBinary(source, m, launchID)
 	if err != nil {
 		return err
 	}

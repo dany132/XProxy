@@ -231,6 +231,10 @@ func showAppUpdateResult(h, kind, value uintptr) {
 	var portableErr error
 	if mode == appUpdatePortableMode {
 		candidate, e := captureAppUpdatePortablePlan()
+		if e == errAppPortableManagedTarget {
+			message(e.Error(), 0x30)
+			return
+		}
 		if e == nil {
 			_, e = checkRuntimeWorkspace(false)
 		}
@@ -257,7 +261,7 @@ func showAppUpdateResult(h, kind, value uintptr) {
 		}
 	}
 	if portable != nil {
-		msg = "Установить новую версию XProxy " + version + " в прежнюю папку? После скачивания с официального GitHub и проверки файла приложение сохранит резервную копию настроек, перезапустится из защищённого пакета и попробует восстановить прежнее подключение."
+		msg = "Обновить переносной XProxy до версии " + version + "? Приложение скачает и проверит EXE с официального GitHub, сохранит резервную копию настроек и заменит прежний EXE. После перезапуска оно попробует восстановить прежнее подключение."
 	} else if mode == appUpdatePortableMode {
 		reason := appUpdatePortableFallbackReason(portableErr)
 		if portableErr == errRuntimeWorkspaceUnsafe {

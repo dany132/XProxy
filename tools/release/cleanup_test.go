@@ -438,7 +438,10 @@ func TestCleanupStageSelfCleanupPowerShellFixtures(t *testing.T) {
 	if err != nil {
 		t.Skip("PowerShell unavailable; run this fixture on Windows CI")
 	}
-	_, body, ok := strings.Cut(cleanupStageSource, "# BEGIN CLEANUP SELF STAGE\n")
+	// Windows checkouts may use CRLF. Normalize only the fixture extraction,
+	// exactly as cleanupRenderStage already does before shipping the script.
+	stageSource := strings.ReplaceAll(cleanupStageSource, "\r\n", "\n")
+	_, body, ok := strings.Cut(stageSource, "# BEGIN CLEANUP SELF STAGE\n")
 	if !ok {
 		t.Fatal("missing cleanup fixture start")
 	}
@@ -446,8 +449,8 @@ func TestCleanupStageSelfCleanupPowerShellFixtures(t *testing.T) {
 	if !ok {
 		t.Fatal("missing cleanup fixture end")
 	}
-	i := strings.Index(cleanupStageSource, "function Test-CleanupSuccessProfile")
-	j := strings.Index(cleanupStageSource, "function Write-CleanupResult")
+	i := strings.Index(stageSource, "function Test-CleanupSuccessProfile")
+	j := strings.Index(stageSource, "function Write-CleanupResult")
 	if i < 0 || j <= i {
 		t.Fatal("missing real success parser")
 	}
@@ -455,7 +458,7 @@ func TestCleanupStageSelfCleanupPowerShellFixtures(t *testing.T) {
 param([string]$temp)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
-` + cleanupStageSource[i:j] + body + `
+` + stageSource[i:j] + body + `
 function Assert-OrdinaryDirectoryTree([string]$path) {
     if (-not [IO.Directory]::Exists($path)) { throw 'missing fixture directory' }
 }

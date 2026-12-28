@@ -195,3 +195,53 @@ func TestLegacySelectionArchive042(t *testing.T) {
 		t.Fatal("modified original")
 	}
 }
+
+func TestSessionQuantityThresholds(t *testing.T) {
+	const kib, mib, gib = 1 << 10, 1 << 20, 1 << 30
+	for _, c := range []struct {
+		speed bool
+		a, b  uint64
+		want  string
+	}{
+		{true, 0, 0, "0 Кбайт/с"},
+		{true, 1, 0, "<0,1 Кбайт/с"},
+		{true, kib / 2, 0, "0,5 Кбайт/с"},
+		{true, 3 * kib / 2, 0, "1,5 Кбайт/с"},
+		{true, mib - 1, 0, "1023,9 Кбайт/с"},
+		{true, mib, 0, "1 Мбайт/с"},
+		{true, mib + 1, 0, "1 Мбайт/с"},
+		{true, 3 * mib / 2, 0, "1,5 Мбайт/с"},
+		{true, ^uint64(0), 0, "17592186044416 Мбайт/с"},
+		{false, 0, 0, "0 МБ"},
+		{false, 1, 0, "<0,1 МБ"},
+		{false, mib / 4, mib / 4, "0,5 МБ"},
+		{false, gib/2 - 1, gib / 2, "1023,9 МБ"},
+		{false, gib/2 + 1, gib/2 - 1, "1 ГБ"},
+		{false, gib, 1, "1 ГБ"},
+		{false, gib, gib / 2, "1,5 ГБ"},
+		{false, ^uint64(0), ^uint64(0), "34359738368 ГБ"},
+	} {
+		var got string
+		if c.speed {
+			got = sessionQuantity(c.a, c.b, kib, "Кбайт/с", "Мбайт/с")
+		} else {
+			got = sessionQuantity(c.a, c.b, mib, "МБ", "ГБ")
+		}
+		if got != c.want {
+			t.Errorf("speed=%v a=%d b=%d: got %q; want %q", c.speed, c.a, c.b, got, c.want)
+		}
+	}
+}
+
+func TestSessionTrafficLineUsesIndependentUnits(t *testing.T) {
+	p := panelState{prev: reading{total: byteCounts{1 << 29, 1 << 29}}, rate: byteCounts{640 << 10, 3 << 19}}
+	want := "1m5s · ↑ 640 Кбайт/с ↓ 1,5 Мбайт/с · всего 1 ГБ"
+	if got := p.trafficLine(65 * time.Second); got != want {
+		t.Errorf("got %q; want %q", got, want)
+	}
+	p.rate.Uplink, p.rate.Downlink = p.rate.Downlink, p.rate.Uplink
+	want = "1m5s · ↑ 1,5 Мбайт/с ↓ 640 Кбайт/с · всего 1 ГБ"
+	if got := p.trafficLine(65 * time.Second); got != want {
+		t.Errorf("got %q; want %q", got, want)
+	}
+}

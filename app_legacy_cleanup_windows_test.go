@@ -208,23 +208,25 @@ func TestAppLegacyCleanupRegistryACLRejectsOnlyEffectiveWrites(t *testing.T) {
 }
 
 func TestAppLegacyCleanupStockInstalledRecordRequiresLiveSignedCanonicalAnchor(t *testing.T) {
-	for _, v := range []string{"0.7.21", "0.7.22", "0.7.23", "0.7.24", "0.7.25", "0.7.26", "0.7.27", "0.7.28", "0.7.29", "0.7.30", "0.7.31", "0.7.32", "0.7.33"} {
+	for _, v := range []string{"0.7.21", "0.7.22", "0.7.23", "0.7.24", "0.7.25", "0.7.26", "0.7.27", "0.7.28", "0.7.29", "0.7.30", "0.7.31", "0.7.32", "0.7.33", "0.7.43"} {
 		if !appLegacyCleanupKnownStockRegistryVersion(v) {
 			t.Fatalf("known Setup version %s excluded", v)
 		}
 	}
-	for _, v := range []string{"", "0.7.20", "0.7.34", "0.7.24-beta", "0.7.25-beta", "0.7.26-preview.1", "0.7.26.0"} {
+	for _, v := range []string{"", "0.7.20", "0.7.34", "0.7.24-beta", "0.7.25-beta", "0.7.26-preview.1", "0.7.26.0", "0.7.42", "0.7.44", "0.7.43-preview.1", "0.7.43.0", "0.7.143"} {
 		if appLegacyCleanupKnownStockRegistryVersion(v) {
 			t.Fatalf("unknown version %q eligible for the stock ACL case", v)
 		}
 	}
-	p := appLegacyCleanupRegistration{version: "0.7.26", stockInherited: true}
-	unrelated := filepath.Join(t.TempDir(), "XProxyApp")
-	if err := appLegacyCleanupRemoveRegistration(unrelated, p, false); !errors.Is(err, errLegacyCleanupRegistryACL) {
-		t.Fatalf("an orphan key could use the exception: %v", err)
-	}
-	if err := appLegacyCleanupRemoveRegistration(unrelated, p, true); !errors.Is(err, errLegacyCleanupRegistryACL) {
-		t.Fatalf("an unrelated directory could use the exception: %v", err)
+	for _, version := range []string{"0.7.26", "0.7.43"} {
+		p := appLegacyCleanupRegistration{version: version, stockInherited: true}
+		unrelated := filepath.Join(t.TempDir(), "XProxyApp")
+		if err := appLegacyCleanupRemoveRegistration(unrelated, p, false); !errors.Is(err, errLegacyCleanupRegistryACL) {
+			t.Fatalf("%s: an orphan key could use the exception: %v", version, err)
+		}
+		if err := appLegacyCleanupRemoveRegistration(unrelated, p, true); !errors.Is(err, errLegacyCleanupRegistryACL) {
+			t.Fatalf("%s: an unrelated directory could use the exception: %v", version, err)
+		}
 	}
 }
 

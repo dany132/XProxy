@@ -95,12 +95,12 @@ type appRelease struct {
 	setupSignature      []byte
 }
 
-// All releases starting with the 0.7.34 version family are standalone portable
-// executables, not Setup bundles. Keep the historical distinction for legacy
-// release readers and migration fixtures.
+// The 0.7.43 family was published as signed Setup only. Never reinterpret its
+// installed receipts as unsigned portable proofs. 0.7.34-42 and 0.7.44 onward
+// are verified raw portable EXEs (including previews of those families).
 func appReleaseIsGitHubPortable(version string) bool {
 	v, ok := parseAppReleaseVersion(version)
-	return ok && slices.Compare(v[:3], []int{0, 7, 34}) >= 0 && slices.Compare(v[:3], []int{0, 7, 43}) < 0
+	return ok && slices.Compare(v[:3], []int{0, 7, 34}) >= 0 && slices.Compare(v[:3], []int{0, 7, 43}) != 0
 }
 
 func appUpdateRequiresSetup(version string) bool {

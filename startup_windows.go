@@ -105,7 +105,7 @@ if ($identity.User.Value -cne $expectedSid) { throw 'Identity check failed.' }
 $taskName = 'XProxy Logon ' + $expectedSid
 $stage = 'query'
 $exe = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxy\startup\XProxy.exe'
-$portableExe = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxy\Portable\startup\XProxy.exe'
+$portableExe = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxyStartup\startup\XProxy.exe'
 $installedExe = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxy\App\XProxy.exe'
 $xpRegistered = [Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\Software\Microsoft\Windows\CurrentVersion\Uninstall\XProxy.{F89A7C80-F3A1-4CC3-B99A-3B6D64D3C42B}','InstallLocation','')
 if ($xpRegistered -and [IO.Path]::GetFileName($xpRegistered) -ieq 'App') { $installedExe = Join-Path $xpRegistered 'XProxy.exe' }
@@ -199,7 +199,7 @@ function ConfirmTask($candidate) {
     }
     $script:startupReason = 'action-path'
     $command = TaskText $action 'Command'
-    if ($command -iin @((Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxyStartup\startup\XProxy.exe'), (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxyApp\XProxy.exe'))) {
+    if ($command -iin @((Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxy\Portable\startup\XProxy.exe'), (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxyApp\XProxy.exe'))) {
         $script:startupActionKind = 'legacy'
     } elseif ([string]::Equals($command, $exe, [StringComparison]::OrdinalIgnoreCase)) {
         $script:startupActionKind = 'legacy'
@@ -646,15 +646,11 @@ func readStartupExecutable(path string, installed bool) ([]byte, error) {
 }
 
 func startupRequestedAction(base string) string {
-	kind := startupRequestedActionFor(base, ownExe)
-	if kind == "installed" && appReleaseIsGitHubPortable(appVersion) {
-		return "portable"
-	}
-	return kind
+	return startupRequestedActionFor(base, ownExe)
 }
 
 func startupRequestedActionFor(base, source string) string {
-	if strings.EqualFold(source, filepath.Join(base, appUpdateInstalledName)) {
+	if !appReleaseIsGitHubPortable(appVersion) && strings.EqualFold(source, filepath.Join(base, appUpdateInstalledName)) {
 		return "installed"
 	}
 	if strings.EqualFold(source, appUpdateScheduledCopy(base)) {
@@ -670,7 +666,7 @@ func holdConfirmedInstalledStartupExecutable(base, source string) (func(), error
 		!strings.EqualFold(source, filepath.Join(want, appUpdateInstalledName)) {
 		return nil, unsupported
 	}
-	parent, err := holdProtectedStartupParents(base)
+	parent, err := holdProtectedInstalledStartupParents(base)
 	if err != nil {
 		return nil, unsupported
 	}

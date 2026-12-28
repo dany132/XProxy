@@ -1179,6 +1179,9 @@ func main() {
 	runtime.LockOSThread()
 	enableMainDPI()
 	ownExe, _ = os.Executable()
+	if handled, code := appPortableResetDispatch(os.Args[1:]); handled {
+		os.Exit(code)
+	}
 	if len(os.Args) > 1 && os.Args[1] == appLegacyCleanupFlag {
 		os.Exit(appLegacyCleanupDispatch(os.Args[2:]))
 	}
@@ -1225,6 +1228,7 @@ func main() {
 	releaseWorkspace := bindGUIRuntimeWorkspace()
 	defer releaseWorkspace()
 	initializeAppUpdatePortableLaunchIdentity()
+	defer rememberStartupLaunchImage(ownExe)()
 	if startup && forwardAppUpdateStartup() {
 		return
 	}

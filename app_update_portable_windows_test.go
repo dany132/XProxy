@@ -295,12 +295,13 @@ func TestAppUpdateGitHubPortableStagesRawExecutableWithoutSignature(t *testing.T
 }
 
 func TestAppUpdateGitHubPortableStageRechecksOfficialTagBeforeAnyWrite(t *testing.T) {
-	base := filepath.Join(t.TempDir(), appUpdateInstalledDir)
+	pf := t.TempDir()
+	base := filepath.Join(pf, appUpdatePortableAnchor)
 	trust := appUpdateTrust{repo: "dany132/XProxy"}
 	payload := appUpdateSetupFixturePE(t, 84)
 	// Intentionally list the next release but not the previous tag; the
 	// production stage must make only the exact *incoming* tag request.
-	const version = "0.7.42"
+	const version = "0.7.44"
 	official := appTestGitHubPortableRelease(trust, version, payload)
 	exact := "https://api.github.com/repos/" + trust.repo + "/releases/tags/v" + version
 	m, err := appGitHubPortableManifest(trust, official, version)
@@ -325,7 +326,7 @@ func TestAppUpdateGitHubPortableStageRechecksOfficialTagBeforeAnyWrite(t *testin
 		return err
 	}
 	r := appRelease{appReleaseManifest: forged, tag: "v" + version, manifest: appTestGitHubPortableJSON(t, forged)}
-	if stage, err := preparePortableFromVersion(context.Background(), c, base, trust, r, write, testPortableUpdateStorage, hold, "0.7.41"); err == nil || stage != "" || holds != 0 || writes != 0 {
+	if stage, err := preparePortableFromVersion(context.Background(), c, base, trust, r, write, testPortableUpdateStorage, hold, "0.7.42"); err == nil || stage != "" || holds != 0 || writes != 0 {
 		t.Fatal("forged incoming manifest reached protected storage")
 	}
 	if len(requests) != 1 || requests[0] != exact {
@@ -335,9 +336,15 @@ func TestAppUpdateGitHubPortableStageRechecksOfficialTagBeforeAnyWrite(t *testin
 		t.Fatalf("forged metadata created a cache: %v", err)
 	}
 	r = appRelease{appReleaseManifest: m, tag: "v" + version, manifest: appTestGitHubPortableJSON(t, m)}
-	stage, err := preparePortableFromVersion(context.Background(), c, base, trust, r, write, testPortableUpdateStorage, hold, "0.7.41")
+	stage, err := preparePortableFromVersion(context.Background(), c, base, trust, r, write, testPortableUpdateStorage, hold, "0.7.42")
 	if err != nil || stage == "" || holds != 1 || writes != 1 {
 		t.Fatalf("official stage not created: %v %d %d", err, holds, writes)
+	}
+	// Literal paths here document the receiver contract of the already deployed
+	// 0.7.42 parent, not an expectation derived from the new implementation.
+	if filepath.Dir(stage) != filepath.Join(pf, "XProxyPortableDownloads") ||
+		appUpdateScheduledCopy(base) != filepath.Join(pf, "XProxy", "startup", "XProxy.exe") {
+		t.Fatal("0.7.42 handoff locations changed")
 	}
 	if len(requests) != 2 || requests[1] != exact {
 		t.Fatalf("unexpected extra request to previous version: %v", requests)
@@ -372,5 +379,46 @@ func TestAppUpdateGitHubPortableStageRejectsPreviewAndReportsRateLimit(t *testin
 		if version == "0.7.42" && (!errors.Is(err, errAppUpdateRateLimited) || requests != 1) {
 			t.Fatalf("rate-limit lost: %v requests=%d", err, requests)
 		}
+	}
+}
+
+func TestPortableReleaseRejectsInstallerActionsAndManagedEXE(t *testing.T) {
+	if !appReleaseIsGitHubPortable(appVersion) {
+		t.Skip("portable distribution only")
+	}
+	if appSetupDispatch(nil) || appSetupDispatch([]string{"--startup"}) ||
+		appSetupRecoverRemovalLaunch(filepath.Join("X:", "Example", "App", "XProxy.exe")) {
+		t.Fatal("normal portable launch entered legacy installer")
+	}
+	for _, flag := range []string{appSetupRemoveFlag, appSetupChooseRemovalFlag, appSetupRemoveWorker} {
+		if !appSetupDispatch([]string{flag}) {
+			t.Fatalf("portable executable did not stop retired command %q", flag)
+		}
+	}
+	pf := filepath.Join("C:\\", "Program Files")
+	custom := filepath.Join("D:\\", "Store", "XProxy", "App")
+	lookup := func(s string) func() (string, error) { return func() (string, error) { return s, nil } }
+	for _, tc := range []struct {
+		path     string
+		reserved bool
+	}{
+		{filepath.Join(pf, "XProxyApp", "XProxy.exe"), true},
+		{filepath.Join(pf, "XProxy", "App", "xproxy.EXE"), true},
+		{filepath.Join(custom, "XProxy.exe"), true},
+		{filepath.Join("D:\\", "my-tools", "App", "XProxy.exe"), false},
+		{filepath.Join("C:\\", "Desktop", "XProxy.exe"), false},
+		{filepath.Join("C:\\", "Desktop", "XProxy-0.7.44-x64.exe"), false},
+	} {
+		if got := appUpdateIsManagedTarget(tc.path, lookup(pf), lookup(custom)); got != tc.reserved {
+			t.Errorf("reserved(%q) = %v, want %v", tc.path, got, tc.reserved)
+		}
+	}
+	fail := func() (string, error) { return "", errors.New("registry unavailable") }
+	if !appUpdateIsManagedTarget(filepath.Join(custom, "XProxy.exe"), lookup(pf), fail) {
+		t.Fatal("ambiguous legacy install location accepted")
+	}
+	noLookup := func() (string, error) { t.Fatal("ordinary portable filename queried installer state"); return "", nil }
+	if appUpdateIsManagedTarget(filepath.Join(custom, "MyProxy.exe"), noLookup, noLookup) {
+		t.Fatal("unrelated name treated as owned by Setup")
 	}
 }

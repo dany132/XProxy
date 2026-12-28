@@ -39,7 +39,7 @@ func legacyVendorCheckIdle() error {
 // Do not require the now-missing Program Files\XProxy root to inventory a
 // separate vendor installation. All paths originate from Windows known roots.
 func legacyProxiInventory() (*externalFilterComponentUpdate, externalFilterStatus, error) {
-	base, err := appUpdateBasePath()
+	base, err := appSetupInstalledBasePath()
 	if err != nil {
 		return nil, externalFilterStatus{}, err
 	}

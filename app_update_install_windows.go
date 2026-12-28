@@ -55,7 +55,31 @@ func appUpdatePathCheck(p string, dir bool) error {
 	return nil
 }
 
+const appUpdatePortableAnchor = "XProxyApp"
+
+// The 0.7.34-42 updaters stage their successor in the protected cache beside
+// this anchor. It is not created and does not become an installed app. Never
+// derive the portable namespace from an installer registry key or environment.
+func appUpdateBasePath() (string, error) {
+	if !appReleaseIsGitHubPortable(appVersion) {
+		return appSetupInstalledBasePath()
+	}
+	pf, err := appUpdateNativeProgramFiles()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(pf, appUpdatePortableAnchor), nil
+}
+
 func defaultBase043() (string, error) {
+	pf, err := appUpdateNativeProgramFiles()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(pf, "XProxy", appUpdateInstalledDir), nil
+}
+
+func appUpdateNativeProgramFiles() (string, error) {
 	// FOLDERID_ProgramFilesX64. Do not trust inherited environment variables
 	// for any directory from which the elevated updater executes code.
 	id := syscall.GUID{Data1: 0x6d809377, Data2: 0x6af0, Data3: 0x444b, Data4: [8]byte{0x89, 0x57, 0xa3, 0x77, 0x3f, 0x02, 0x20, 0x0e}}
@@ -90,13 +114,16 @@ func defaultBase043() (string, error) {
 			break
 		}
 	}
-	return filepath.Join(s, "XProxy", appUpdateInstalledDir), nil
+	return s, nil
 }
 
 // Keep the existing Task Scheduler command stable. Once the scheduled copy is
 // update-aware, it forwards its requested startup mode to the actual updater
 // target. An arbitrary portable EXE cannot forward with elevated permissions.
 func appUpdateScheduledCopy(base string) string {
+	if strings.EqualFold(filepath.Base(base), appUpdatePortableAnchor) {
+		return filepath.Join(filepath.Dir(base), "XProxy", "startup", "XProxy.exe")
+	}
 	return filepath.Join(filepath.Dir(base), "startup", "XProxy.exe")
 }
 

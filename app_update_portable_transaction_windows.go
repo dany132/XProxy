@@ -439,8 +439,40 @@ func initializeAppUpdatePortableLaunchIdentity() {
 	}
 }
 
+var errAppPortableManagedTarget = errors.New("Этот EXE находится в папке установленной версии XProxy или её адрес не удалось проверить. Запустите официальный переносной EXE из отдельной папки. Установленная версия не изменена.")
+
+// An old registered installation can coexist with the user's portable file.
+// Never adopt an installer-owned EXE as a portable update target. Query the
+// native known folder / verified registry location only for an exact managed
+// filename and layout, not for unrelated files or normal desktop launches.
+func appUpdateIsManagedTarget(path string, native, registered func() (string, error)) bool {
+	if !strings.EqualFold(filepath.Base(path), appUpdateInstalledName) {
+		return false
+	}
+	dir := filepath.Dir(path)
+	leaf := filepath.Base(dir)
+	if !strings.EqualFold(leaf, appUpdatePortableAnchor) && !strings.EqualFold(leaf, appUpdateInstalledDir) {
+		return false
+	}
+	pf, err := native()
+	if err != nil {
+		return true
+	}
+	if strings.EqualFold(dir, filepath.Join(pf, appUpdatePortableAnchor)) || strings.EqualFold(dir, filepath.Join(pf, "XProxy", appUpdateInstalledDir)) {
+		return true
+	}
+	if !strings.EqualFold(leaf, appUpdateInstalledDir) {
+		return false
+	}
+	known, err := registered()
+	return err != nil || strings.EqualFold(dir, known)
+}
+
 func captureAppUpdatePortablePlan() (appUpdatePortablePlan, error) {
 	out := appUpdatePortablePlan{Target: appUpdatePortableTarget(), Parent: ownExe}
+	if appUpdateIsManagedTarget(out.Target, appUpdateNativeProgramFiles, appSetupInstalledBasePath) {
+		return out, errAppPortableManagedTarget
+	}
 	if base, e := appUpdateBasePath(); e == nil && appUpdatePortableOriginPath == "" && isStartupScheduledCopy(base, ownExe) {
 		return out, errAppPortableUpdateOrigin
 	}
@@ -874,7 +906,11 @@ func (t *appUpdatePortableTxn) commit() error {
 }
 
 func appUpdatePortablePrepareTransaction(plan appUpdatePortablePlan, source string, m appReleaseManifest) (*appUpdatePortableTxn, error) {
-	// Must be called under the verified limited token.
+	// Must be called under the verified limited token. Recheck even if our
+	// parent was a previously released app without the installed-path guard.
+	if appUpdateIsManagedTarget(plan.Target, appUpdateNativeProgramFiles, appSetupInstalledBasePath) {
+		return nil, errAppPortableManagedTarget
+	}
 	t := &appUpdatePortableTxn{}
 	ok := false
 	defer func() {

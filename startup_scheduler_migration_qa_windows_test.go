@@ -19,7 +19,7 @@ $expectedSid = 'S-1-5-21-111-222-333-1001'
 $otherSid = 'S-1-5-21-111-222-333-1002'
 $taskName = 'XProxy Logon ' + $expectedSid
 $exe = 'C:\Program Files\XProxy\startup\XProxy.exe'
-$portableExe = 'C:\Program Files\XProxy\Portable\startup\XProxy.exe'
+$portableExe = 'C:\Program Files\XProxyStartup\startup\XProxy.exe'
 $installedExe = 'C:\Program Files\XProxy\App\XProxy.exe'
 function NewFixtureTask([string]$command, [string]$arguments, [string]$principal, [string]$trigger) {
     $xml = @"
@@ -40,7 +40,7 @@ func TestStartupMigrationUsesThreeExactOwnedTaskActions(t *testing.T) {
 		name, input, want string
 	}{
 		{"missing-task", "$task = $null", "none"},
-		{"previous-portable", `$task = NewFixtureTask 'C:\Program Files\XProxyStartup\startup\XProxy.exe' '--startup' $expectedSid $expectedSid`, "legacy"},
+		{"previous-043-portable", `$task = NewFixtureTask 'C:\Program Files\XProxy\Portable\startup\XProxy.exe' '--startup' $expectedSid $expectedSid`, "legacy"},
 		{"previous-installed", `$task = NewFixtureTask 'C:\Program Files\XProxyApp\XProxy.exe' '--startup' $expectedSid $expectedSid`, "legacy"},
 		{"stock-legacy-action", "$task = NewFixtureTask $exe '--startup' $expectedSid $expectedSid", "legacy"},
 		{"stock-portable-action", "$task = NewFixtureTask $portableExe '--startup' $expectedSid $expectedSid", "portable"},

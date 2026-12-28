@@ -397,7 +397,7 @@ func appLegacyCleanupExecuteStartupCopies(run func(appLegacyCleanupStartupCopyPl
 }
 
 func appLegacyCleanupExecuteStartupCopy(p appLegacyCleanupStartupCopyPlan) error {
-	base, err := appUpdateBasePath()
+	base, err := appSetupInstalledBasePath()
 	if err != nil || !p.Ready() || !strings.EqualFold(base, p.base) ||
 		!isStartupScheduledCopy(base, p.path) {
 		return errors.New("Не подтверждён путь для копии автозапуска XProxy")

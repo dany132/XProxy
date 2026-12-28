@@ -85,8 +85,46 @@ func panelLine(now time.Time) string {
 	if panel.unavailable || !panel.prev.ok {
 		return fmt.Sprintf("%s · статистика недоступна", elapsed)
 	}
-	return fmt.Sprintf("%s · ↑ %.3f ↓ %.3f МБ/с · всего %.2f МиБ", elapsed, float64(panel.rate.Uplink)/1e6, float64(panel.rate.Downlink)/1e6, float64(panel.prev.total.Uplink+panel.prev.total.Downlink)/(1<<20))
+	return panel.trafficLine(elapsed)
 }
+func (p panelState) trafficLine(elapsed time.Duration) string {
+	return fmt.Sprintf("%s · ↑ %s ↓ %s · всего %s", elapsed,
+		sessionQuantity(p.rate.Uplink, 0, 1<<10, "Кбайт/с", "Мбайт/с"),
+		sessionQuantity(p.rate.Downlink, 0, 1<<10, "Кбайт/с", "Мбайт/с"),
+		sessionQuantity(p.prev.total.Uplink, p.prev.total.Downlink, 1<<20, "МБ", "ГБ"))
+}
+
+// Combine counters after division: the sum of two uint64 byte counts need not fit
+// in a uint64. Pick the unit from the exact amount, not the rounded display.
+func sessionQuantity(a, b, unit uint64, small, large string) string {
+	whole, rem := a/unit+b/unit, a%unit+b%unit
+	whole, rem = whole+rem/unit, rem%unit
+	low := whole < 1024
+	label := small
+	if !low {
+		label = large
+		rem += (whole % 1024) * unit
+		whole /= 1024
+		unit *= 1024
+	}
+	tenth := (rem*10 + unit/2) / unit
+	if tenth == 10 {
+		if low && whole == 1023 {
+			tenth = 9
+		} else {
+			whole++
+			tenth = 0
+		}
+	}
+	if tenth == 0 {
+		if whole == 0 && rem != 0 {
+			return "<0,1 " + label
+		}
+		return fmt.Sprintf("%d %s", whole, label)
+	}
+	return fmt.Sprintf("%d,%d %s", whole, tenth, label)
+}
+
 func conflictNames(paths []string) string {
 	names := map[string]bool{}
 	for _, path := range paths {
