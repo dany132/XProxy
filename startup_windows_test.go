@@ -473,3 +473,17 @@ func TestPortableStartupDistinguishesAndDoesNotRefreshInstalledTask(t *testing.T
 		t.Fatal("an unknown launch target must not be reported as current autostart")
 	}
 }
+
+func TestPortableStartupPrefersLocalDownload(t *testing.T) {
+	base := "C:\\Program Files\\XProxyApp"
+	download := "C:\\Users\\Test\\Downloads\\XProxy-0.7.41-x64.exe"
+	reserved := protectedStartupCopy(base)
+	origin, source := startupPortableSource(base, "\\\\?\\"+download, reserved)
+	if origin != download || source != download {
+		t.Fatalf("direct launch rejected: %q, %q", origin, source)
+	}
+	origin, source = startupPortableSource(base, reserved, download)
+	if origin != download || source != reserved {
+		t.Fatalf("startup origin lost: %q, %q", origin, source)
+	}
+}

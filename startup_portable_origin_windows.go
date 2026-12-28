@@ -41,6 +41,14 @@ type portableStartupReceipt struct {
 	Signature []byte
 }
 
+func startupPortableSource(base, executable, recorded string) (string, string) {
+	source := strings.TrimPrefix(executable, "\\\\?\\")
+	if portableStartupOriginShape(base, source) || recorded == "" {
+		return source, source
+	}
+	return strings.TrimPrefix(recorded, "\\\\?\\"), source
+}
+
 func portableStartupOriginShape(base, path string) bool {
 	// This is only data for a separately restricted-token updater. Do not
 	// open or execute this path while restoring an elevated startup copy.
@@ -514,10 +522,7 @@ func startupWritePortableCopy(base, target, sid string, trust appUpdateTrust) er
 	if err := startupAccountScope(sid); err != nil {
 		return err
 	}
-	origin, source := ownExe, ownExe
-	if appUpdatePortableOriginPath != "" {
-		origin = appUpdatePortableOriginPath
-	}
+	origin, source := startupPortableSource(base, ownExe, appUpdatePortableOriginPath)
 	if !portableStartupOriginShape(base, origin) {
 		return errors.New("Исходная папка переносного XProxy не подтверждена для автозапуска. Откройте официальный EXE с локального диска")
 	}
