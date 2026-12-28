@@ -98,11 +98,19 @@ func TestManualLocalReleaseLeavesManualSettingsAndStartsNoReleaseChecks(t *testi
 	}
 }
 
+func appTestManualRelease(trust appUpdateTrust, version string, payload []byte) appGitHubRelease {
+	r := appTestGitHubPortableRelease(trust, version, payload)
+	name := manualAppReleaseAssetName(version)
+	r.Assets[0].Name = name
+	r.Assets[0].BrowserDownloadURL = appDownloadURL(trust, r.Tag, name)
+	return r
+}
+
 func TestManualLocalReleaseCheckUsesOnlyVersionMetadata(t *testing.T) {
 	trust := appUpdateTrust{repo: appManualReleaseRepo}
 	body := appUpdateSetupFixturePE(t, 84)
-	latest := appTestGitHubPortableRelease(trust, "0.7.47", body)
-	prerelease := appTestGitHubPortableRelease(trust, "0.7.48-preview.1", body)
+	latest := appTestManualRelease(trust, "0.7.47", body)
+	prerelease := appTestManualRelease(trust, "0.7.48-preview.1", body)
 	retired := appTestGitHubPortableRelease(trust, "0.7.44", body)
 	retired.Prerelease = true
 	raw := appTestGitHubPortableJSON(t, []appGitHubRelease{prerelease, retired, latest})
@@ -119,6 +127,7 @@ func TestManualLocalReleaseCheckUsesOnlyVersionMetadata(t *testing.T) {
 		t.Fatalf("wrong version-only result: %v / %v / calls=%d", r, err, calls)
 	}
 	for _, req := range []struct{ method, address string }{
+		{"GET", "https://github.com/" + appManualReleaseRepo + "/releases/download/v0.7.47/XProxy-0.7.47.exe"},
 		{"GET", "https://github.com/" + appManualReleaseRepo + "/releases/download/v0.7.47/XProxy-0.7.47-x64.exe"},
 		{"GET", "https://api.github.com/repos/" + appManualReleaseRepo + "/releases/tags/v0.7.47"},
 		{"GET", "https://api.github.com/repos/example/XProxy/releases?per_page=30"},
@@ -169,5 +178,54 @@ func TestManualLocalReleaseRejectsObsoleteEntryProtocols(t *testing.T) {
 		if got := localManualObsoleteInvocation(tc.exe, tc.distribution, tc.args); got != tc.deny {
 			t.Errorf("obsolete entry policy for %v = %v, want %v", tc.args, got, tc.deny)
 		}
+	}
+}
+
+// checkAppRelease/checkPortableChannel retain the deployed 0.7.42 canonical
+// asset contract. A new manual-only asset cannot enter that updater.
+func TestManualPublicationIsNotOfferedToLegacyAutomaticUpdater(t *testing.T) {
+	trust := appUpdateTrust{repo: appManualReleaseRepo}
+	body := appUpdateSetupFixturePE(t, 84)
+	manual := appTestManualRelease(trust, "0.7.46", body)
+	older := appTestGitHubPortableRelease(trust, "0.7.42", body)
+	raw := appTestGitHubPortableJSON(t, []appGitHubRelease{manual, older})
+	requests := []string{}
+	client := appTestGitHubPortableHTTP(t, map[string][]byte{appManualReleaseListURL: raw}, &requests)
+	r, err := checkAppRelease(context.Background(), client, trust, "0.7.42")
+	if err == nil || r != nil || len(requests) != 1 || requests[0] != appManualReleaseListURL {
+		t.Fatalf("legacy reader did not reject manual package before downloading: %v / %v / %v", r, err, requests)
+	}
+}
+
+func TestManualReleaseCheckerRejectsLegacyAliasesAndUnverifiedLatest(t *testing.T) {
+	trust := appUpdateTrust{repo: appManualReleaseRepo}
+	body := appUpdateSetupFixturePE(t, 84)
+	latest := appTestManualRelease(trust, "0.7.48", body)
+	older := appTestManualRelease(trust, "0.7.47", body)
+	for _, tc := range []struct {
+		name   string
+		mutate func(*appGitHubRelease)
+	}{
+		{"legacy-only", func(r *appGitHubRelease) { *r = appTestGitHubPortableRelease(trust, "0.7.48", body) }},
+		{"dual-names", func(r *appGitHubRelease) {
+			r.Assets = append(r.Assets, appTestGitHubPortableRelease(trust, "0.7.48", body).Assets[0])
+		}},
+		{"duplicate-manual", func(r *appGitHubRelease) { r.Assets = append(r.Assets, r.Assets[0]) }},
+		{"invalid-digest", func(r *appGitHubRelease) { r.Assets[0].Digest = "" }},
+		{"wrong-url", func(r *appGitHubRelease) { r.Assets[0].BrowserDownloadURL = "https://example.invalid/a.exe" }},
+		{"missing-size", func(r *appGitHubRelease) { r.Assets[0].Size = 0 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := latest
+			r.Assets = append([]appGitHubAsset(nil), latest.Assets...)
+			tc.mutate(&r)
+			raw := appTestGitHubPortableJSON(t, []appGitHubRelease{older, r})
+			requests := []string{}
+			c := appTestGitHubPortableHTTP(t, map[string][]byte{appManualReleaseListURL: raw}, &requests)
+			offer, err := checkManualAppRelease(context.Background(), c, "0.7.46")
+			if err == nil || offer != nil || len(requests) != 1 || requests[0] != appManualReleaseListURL {
+				t.Fatalf("invalid latest release accepted or fallback occurred: %v / %v / %v", offer, err, requests)
+			}
+		})
 	}
 }

@@ -39,7 +39,7 @@ type taskResult struct {
 	siteRecoveryNeeded   bool
 	close                bool
 	newState             *State
-	startup              *bool
+	startup              *startupDisplayState
 	selectPath           string
 	programPaths         programRulePaths
 	componentResumeReady bool
@@ -1098,7 +1098,7 @@ func wnd(h, m, w, l uintptr) uintptr {
 			activeProgramPathWatch = nil
 		}
 		if r.startup != nil {
-			startupOn, startupPreviousTarget, startupStatusKnown = *r.startup, false, true
+			startupOn, startupPreviousTarget, startupStatusKnown = r.startup.enabled, r.startup.previousTarget, true
 		}
 		componentResultShown := finishComponentInstallUI(r)
 		if appUpdateStopped(h, r) {

@@ -598,8 +598,24 @@ func changeStartup(enable bool, user func() (string, error), run func(string, st
 	return nil
 }
 
-func setStartup(enable bool) error {
-	return changeStartup(enable, startupUser, runStartupTask, copyStartupExecutable)
+// This entry is called only after the actual displayed settings choice
+// has been revalidated. Unlike background copy checks, a manual enable
+// carries affirmative consent for the exact verified local image.
+func setStartupFromMenu(enable bool) error {
+	copyExe := copyStartupExecutable
+	if appLocalManualRelease {
+		copyExe = func() error {
+			base, _, err := startupPaths()
+			if err != nil {
+				return err
+			}
+			if startupRequestedAction(base) != "local" {
+				return errStartupLocalLegacy
+			}
+			return copyStartupLocal(base, startupLocalExplicitMenuEnable)
+		}
+	}
+	return changeStartup(enable, startupUser, runStartupTask, copyExe)
 }
 
 func startupPaths() (base, target string, err error) {
@@ -700,7 +716,7 @@ func copyStartupExecutable() error {
 	return copyStartupExecutableFor(base, startupRequestedAction(base))
 }
 
-var errStartupPreviousTarget = errors.New("Автозапуск пока использует прежнюю копию XProxy. Отключите старый автозапуск и затем включите «Запускать при входе в Windows» для текущего XProxy")
+var errStartupPreviousTarget = errors.New("Автозапуск пока использует прежнюю копию XProxy. Отключите старый автозапуск и затем включите автозапуск текущего XProxy")
 
 type startupDisplayState struct {
 	enabled, previousTarget bool
@@ -720,10 +736,17 @@ else { 'off' }
 		return state, err
 	}
 	requested := ""
-	if base, err := appUpdateBasePath(); err == nil {
+	base, baseErr := appUpdateBasePath()
+	if baseErr == nil {
 		requested = startupRequestedAction(base)
 	}
-	return startupDisplayStateForTask(strings.TrimSpace(string(out)), requested)
+	state, err = startupDisplayStateForTask(strings.TrimSpace(string(out)), requested)
+	if err == nil && appLocalManualRelease && state.enabled && !state.previousTarget {
+		// An unconfirmed pair also must not appear as a current helper.
+		// This is read-only and lets the user explicitly disable it.
+		state.previousTarget = startupLocalCurrentTaskBuild(base, sid) != nil
+	}
+	return state, err
 }
 
 // A portable launch must not report a leftover installed (or different
@@ -762,11 +785,7 @@ func refreshStartupExecutable() error {
 		if strings.TrimSpace(string(kind)) != "local" || startupRequestedAction(base) != "local" {
 			return errStartupPreviousTarget
 		}
-		_, unlock, err := holdConfirmedStartupLocal(base, sid, appVersion)
-		if err == nil {
-			unlock()
-		}
-		return err
+		return startupLocalCurrentTaskBuild(base, sid)
 	}
 	return refreshStartupExecutableFor(strings.TrimSpace(string(kind)), startupRequestedAction(base),
 		func(kind string) error { return copyStartupExecutableFor(base, kind) })
@@ -793,10 +812,9 @@ func refreshStartupExecutableFor(kind, requested string, copyExe func(string) er
 
 func copyStartupExecutableFor(base, kind string) error {
 	if appLocalManualRelease {
-		if kind != "local" || startupRequestedAction(base) != "local" {
-			return errStartupLocalLegacy
-		}
-		return copyStartupLocal(base)
+		// This generic copy entry is also used by background refresh in
+		// historical builds. It never grants local enrollment authority.
+		return errStartupLocalConsent
 	}
 	if kind == "legacy" {
 		return errStartupLocalLegacy

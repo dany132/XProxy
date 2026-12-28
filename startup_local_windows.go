@@ -47,6 +47,7 @@ type startupLocalLaunch struct {
 }
 
 var startupLocalImage *startupLocalLaunch
+var startupLocalImageErr error
 
 func localStartupCopy(base string) string {
 	return filepath.Join(filepath.Dir(base), "XProxy", "startup-local", "XProxy.exe")
@@ -82,82 +83,120 @@ func startupLocalMatchesMappedImage(h syscall.Handle) bool {
 	return e == nil && strings.EqualFold(syscall.UTF16ToString(buf[:n]), actual)
 }
 
-// Capture the original under the restricted current-account READ token,
-// independently retain its exact native file identity, and allow ordinary
-// renames. No arbitrary path search or new process is involved.
+// Capture only the current process's mapped executable. This operation is
+// read-only and the caller has already checked the exact interactive SID.
+// The updater's impersonation/linked-token policy controls user-directory
+// writes; imposing it on this read-only local consent step rejects valid
+// administrator launches. The mapped-image comparison and single held
+// canonical read handle are independent of that updater token.
+func startupLocalImageStage(reason string) error {
+	return fmt.Errorf("%w (%s)", errStartupLocalImage, reason)
+}
+
+func startupLocalCaptureMappedImage(base, path, sid string) (*startupLocalLaunch, error) {
+	fail := func(reason string) (*startupLocalLaunch, error) {
+		return nil, startupLocalImageStage(reason)
+	}
+	if len(sid) > 184 || !startupSIDPattern.MatchString(sid) || !startupLocalSourceAllowed(base, path) {
+		return fail("не подтверждён локальный путь EXE")
+	}
+	vol := filepath.VolumeName(path)
+	kind, _, _ := kernel.NewProc("GetDriveTypeW").Call(uintptr(unsafe.Pointer(utf(vol + "\\"))))
+	if kind != 3 {
+		return fail("требуется обычный локальный диск")
+	}
+	// FILE_LIST_DIRECTORY makes the held ancestors participate in Win32
+	// sharing, preserving the original deny-delete boundary even though
+	// this read does not need the updater's restricted impersonation token.
+	parents, err := profileOpenDirectoryChain(filepath.Dir(path))
+	if err != nil {
+		return fail("Windows не подтвердила цепочку исходных папок")
+	}
+	defer parents()
+	h, info, unlock, err := appFullUninstallCoreOpenAccess(path, false, false, false, true)
+	if err != nil {
+		return fail("Windows не открыла исходный EXE или одну из его папок безопасным способом")
+	}
+	defer unlock()
+	if !startupLocalMatchesMappedImage(h) {
+		return fail("имя отображённого образа процесса не совпало с открытым файлом")
+	}
+	size := int64(uint64(info.FileSizeHigh)<<32 | uint64(info.FileSizeLow))
+	if size < 1024 || size > appUpdateMaxBinary {
+		return fail("неподходящий размер исходного EXE")
+	}
+	body, err := startupReadHandle(h, size)
+	if err != nil || int64(len(body)) != size || !startupLocalPE(body) {
+		clear(body)
+		return fail("не подтверждён полный образ Windows x64")
+	}
+	id := appUpdatePortableFileIdentity{Volume: info.VolumeSerialNumber, High: info.FileIndexHigh, Low: info.FileIndexLow, Size: size, SHA: sha256.Sum256(body)}
+	clear(body)
+	if !startupLocalSameID(id, info) {
+		return fail("Windows не предоставила идентификатор файла")
+	}
+	// Obtain a retained attributes-only handle while the verified file and
+	// all ancestors are still held against write, rename and substitution.
+	retained, err := syscall.CreateFile(utf(path), 0x80, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+		nil, syscall.OPEN_EXISTING, syscall.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return fail("не удалось сохранить открытый дескриптор файла")
+	}
+	if syscall.GetFileInformationByHandle(retained, &info) != nil || !startupLocalSameID(id, info) {
+		syscall.CloseHandle(retained)
+		return fail("идентификатор исходного файла изменился")
+	}
+	f := os.NewFile(uintptr(retained), "XProxy local launch")
+	if f == nil {
+		syscall.CloseHandle(retained)
+		return fail("открытый дескриптор не подтверждён")
+	}
+	return &startupLocalLaunch{path, sid, f, id}, nil
+}
+
+// Normal launch remains usable if capture fails. Retain the safe reason for
+// the later, explicitly requested autostart operation instead of silently
+// discarding every initialization failure.
 func rememberStartupLocalLaunch() func() {
 	noop := func() {}
+	startupLocalImage = nil
+	startupLocalImageErr = nil
 	if !appLocalManualRelease {
 		return noop
 	}
 	base, err := appUpdateBasePath()
+	if err != nil {
+		startupLocalImageErr = startupLocalImageStage("штатный каталог Program Files не подтверждён")
+		return noop
+	}
 	path := strings.TrimPrefix(ownExe, `\\?\`)
-	sid, sidErr := startupUser()
-	if err != nil || sidErr != nil || !startupLocalSourceAllowed(base, path) {
+	if !startupLocalSourceAllowed(base, path) {
 		return noop
 	}
-	var id appUpdatePortableFileIdentity
-	err = appUpdateWithPortableUpdaterToken(sid, func(actual string) error {
-		if actual != sid {
-			return errStartupIdentityMismatch
-		}
-		dirs, e := appUpdatePortablePinParents(path)
-		if e != nil {
-			return e
-		}
-		defer appUpdatePortableCloseParents(dirs)
-		parent, e := appUpdatePortablePhysicalParent(dirs)
-		if e != nil {
-			return e
-		}
-		f, e := appUpdatePortableOpenOriginal(parent+"\\"+filepath.Base(path), false)
-		if e != nil {
-			return e
-		}
-		defer f.Close()
-		if !appUpdatePortableCanonicalDOS(syscall.Handle(f.Fd()), path) {
-			return errStartupLocalImage
-		}
-		id, e = appUpdatePortableIdentity(f)
-		return e
-	})
+	sid, err := startupUser()
 	if err != nil {
+		startupLocalImageErr = err
 		return noop
 	}
-	_, info, unlock, err := appFullUninstallCoreOpenAccess(path, false, false, false, false)
-	if err != nil {
+	startupLocalImage, startupLocalImageErr = startupLocalCaptureMappedImage(base, path, sid)
+	if startupLocalImage == nil {
 		return noop
 	}
-	defer unlock()
-	if !startupLocalSameID(id, info) {
-		return noop
-	}
-	h, err := syscall.CreateFile(utf(path), 0x80, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
-		nil, syscall.OPEN_EXISTING, syscall.FILE_FLAG_OPEN_REPARSE_POINT, 0)
-	if err != nil {
-		return noop
-	}
-	if syscall.GetFileInformationByHandle(h, &info) != nil || !startupLocalSameID(id, info) || !startupLocalMatchesMappedImage(h) {
-		syscall.CloseHandle(h)
-		return noop
-	}
-	f := os.NewFile(uintptr(h), "XProxy local launch")
-	if f == nil {
-		syscall.CloseHandle(h)
-		return noop
-	}
-	startupLocalImage = &startupLocalLaunch{path, sid, f, id}
-	return func() { f.Close() }
+	image := startupLocalImage
+	return func() { image.file.Close() }
 }
 
 func startupLocalPathFromImage(base string, image *startupLocalLaunch, sid string) (string, error) {
-	if image == nil || image.sid != sid || image.file == nil {
-		return "", errStartupLocalImage
+	if image == nil || image.file == nil {
+		return "", startupLocalImageStage("при запуске не сохранён дескриптор исходного EXE")
+	}
+	if image.sid != sid {
+		return "", startupLocalImageStage("учётная запись исходного файла не совпала с текущей")
 	}
 	var path string
 	raw, err := image.file.SyscallConn()
 	if err != nil {
-		return "", errStartupLocalImage
+		return "", startupLocalImageStage("дескриптор запущенного файла больше недоступен")
 	}
 	err = raw.Control(func(fd uintptr) {
 		p, e := appUpdatePortableFinalName(syscall.Handle(fd), 0)
@@ -166,7 +205,7 @@ func startupLocalPathFromImage(base string, image *startupLocalLaunch, sid strin
 		}
 	})
 	if err != nil || !startupLocalSourceAllowed(base, path) {
-		return "", errStartupLocalImage
+		return "", startupLocalImageStage("текущий физический путь запущенного файла не подтверждён")
 	}
 	return path, nil
 }
@@ -188,19 +227,25 @@ func readStartupLocalSource(base, sid string, image *startupLocalLaunch) (startu
 	if err != nil {
 		return r, nil, nil, err
 	}
-	h, info, closeAll, err := appFullUninstallCoreOpenAccess(path, false, false, false, true)
+	parents, err := profileOpenDirectoryChain(filepath.Dir(path))
 	if err != nil {
-		return r, nil, nil, errStartupLocalImage
+		return r, nil, nil, startupLocalImageStage("при включении автозапуска не подтверждена цепочка исходных папок")
 	}
+	h, info, closeFile, err := appFullUninstallCoreOpenAccess(path, false, false, false, true)
+	if err != nil {
+		parents()
+		return r, nil, nil, startupLocalImageStage("при включении автозапуска Windows не открыла исходный EXE безопасным способом")
+	}
+	closeAll := func() { closeFile(); parents() }
 	if !startupLocalSameID(image.id, info) || image.id.Size < 1024 || image.id.Size > appUpdateMaxBinary {
 		closeAll()
-		return r, nil, nil, errStartupLocalImage
+		return r, nil, nil, startupLocalImageStage("идентификатор или размер исходного файла изменился")
 	}
 	b, err := startupReadHandle(h, image.id.Size)
 	if err != nil || int64(len(b)) != image.id.Size || sha256.Sum256(b) != image.id.SHA || !startupLocalPE(b) {
 		closeAll()
 		clear(b)
-		return r, nil, nil, errStartupLocalImage
+		return r, nil, nil, startupLocalImageStage("содержимое исходного EXE не совпало с образом, проверенным при запуске")
 	}
 	r = startupLocalReceipt{Schema: 1, Kind: startupLocalReceiptKind, SID: sid, Origin: path, Version: appVersion, Size: image.id.Size,
 		SHA256: hex.EncodeToString(image.id.SHA[:]), VolumeSerialNumber: image.id.Volume, FileIndexHigh: image.id.High, FileIndexLow: image.id.Low}
@@ -434,8 +479,18 @@ func checkLocalEnrollmentScope(sid string) error {
 	return nil
 }
 
-func localStartupConsentMessage(r startupLocalReceipt) string {
-	return fmt.Sprintf("Разрешить автозапуск этой локальной сборки с правами администратора при входе в Windows?\n\nЭто не подписанный выпуск GitHub. Подтверждается только выбранный вами EXE и его SHA-256:\n%s\n\n%s", r.SHA256, r.Origin)
+// A local receipt remains explicitly user-authorized, not a publisher
+// signature. The checked "Windows sign-in (administrator)" menu selection
+// is the single affirmative action; there is no second modal dialog.
+type startupLocalEnrollmentIntent uint8
+
+const startupLocalExplicitMenuEnable startupLocalEnrollmentIntent = 1
+
+func startupLocalEnrollmentAllowed(intent startupLocalEnrollmentIntent) error {
+	if intent != startupLocalExplicitMenuEnable {
+		return errStartupLocalConsent
+	}
+	return nil
 }
 
 func startupLocalSameConsent(a, b startupLocalReceipt) bool {
@@ -444,19 +499,40 @@ func startupLocalSameConsent(a, b startupLocalReceipt) bool {
 		a.FileIndexHigh == b.FileIndexHigh && a.FileIndexLow == b.FileIndexLow
 }
 
-func startupLocalRequireConsent(existing bool, prior, next startupLocalReceipt, ask func(string) bool) error {
-	if existing && startupLocalSameConsent(prior, next) {
-		return nil
+// A verified local task may refer to a different build with the same version
+// label. For display only, compare bytes, rather than the original file ID:
+// a distinct ordinary copy of identical bytes would start the same program.
+// Enrollment itself continues to bind the full native source identity.
+func startupLocalReceiptMatchesBuild(receipt startupLocalReceipt, version string, image *startupLocalLaunch, fromProtected bool) bool {
+	if receipt.Version != version {
+		return false
 	}
-	if !ask(localStartupConsentMessage(next)) {
-		return errStartupLocalConsent
+	if fromProtected {
+		return true
+	} // the launch gate independently verifies its protected exact bytes
+	return image != nil && receipt.SID == image.sid && receipt.Size == image.id.Size &&
+		receipt.SHA256 == hex.EncodeToString(image.id.SHA[:])
+}
+
+func startupLocalCurrentTaskBuild(base, sid string) error {
+	p, release, err := holdConfirmedStartupLocal(base, sid, "")
+	if err != nil {
+		return err
+	}
+	defer release()
+	fromProtected := strings.EqualFold(strings.TrimPrefix(ownExe, `\\?\`), localStartupCopy(base))
+	if !startupLocalReceiptMatchesBuild(p.receipt, appVersion, startupLocalImage, fromProtected) {
+		return errStartupPreviousTarget
 	}
 	return nil
 }
 
-// Only the explicit enable operation calls this writer. Automatic checks
-// never enroll a digest, replace the helper, or prompt for local trust.
-func copyStartupLocal(base string) error {
+// Only the explicit enable menu operation may provide enrollment intent.
+// Automatic checks never enroll a digest or replace the helper.
+func copyStartupLocal(base string, intent startupLocalEnrollmentIntent) error {
+	if e := startupLocalEnrollmentAllowed(intent); e != nil {
+		return e
+	}
 	sid, e := startupUser()
 	if e != nil {
 		return e
@@ -474,6 +550,9 @@ func copyStartupLocal(base string) error {
 	}
 	if e := checkLocalEnrollmentScope(sid); e != nil {
 		return e
+	}
+	if startupLocalImage == nil && startupLocalImageErr != nil {
+		return startupLocalImageErr
 	}
 	r, b, release, e := readStartupLocalSource(base, sid, startupLocalImage)
 	if e != nil {
@@ -498,9 +577,8 @@ func copyStartupLocal(base string) error {
 			return errStartupLocalPair
 		}
 	}
-	if e = startupLocalRequireConsent(existing, old.receipt, r, confirm); e != nil {
-		return e
-	}
+	// The menu click has already granted local enrollment permission. All
+	// receipt, exact image, SID and scope checks still precede staging.
 	if existing && old.receipt == r {
 		return nil
 	}

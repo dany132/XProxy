@@ -412,20 +412,78 @@ func appManualMetadataClient() *http.Client {
 	return c
 }
 
-func checkManualAppRelease(ctx context.Context, c *http.Client, current string) (*appRelease, error) {
-	// Stable offers only, validated through the existing canonical tag, asset
-	// name, size and digest parser. This does not download the selected asset.
-	return checkPortableChannel(ctx, c, appUpdateTrust{repo: appManualReleaseRepo}, current, true)
+// A manual offer exposes only a version and a validated release-page tag.
+// It cannot be passed to the historical package downloader/installer.
+type manualAppReleaseOffer struct {
+	Version string
+	tag     string
 }
 
-func manualAppReleaseMessage(r *appRelease, err error) string {
+func manualAppReleaseAssetName(version string) string { return "XProxy-" + version + ".exe" }
+
+func checkManualAppRelease(ctx context.Context, c *http.Client, current string) (*manualAppReleaseOffer, error) {
+	if _, ok := parseAppReleaseVersion(current); !ok {
+		return nil, errors.New("Не удалось определить текущую версию XProxy")
+	}
+	var raw bytes.Buffer
+	if err := appUpdateRequest(ctx, c, appManualReleaseListURL, &raw, 2<<20); err != nil {
+		return nil, err
+	}
+	var releases []appGitHubRelease
+	if err := json.Unmarshal(raw.Bytes(), &releases); err != nil {
+		return nil, errors.New("Не удалось прочитать список выпусков")
+	}
+	latest := current
+	var chosen *appGitHubRelease
+	duplicate := false
+	for i := range releases {
+		r := &releases[i]
+		version := strings.TrimPrefix(r.Tag, "v")
+		v, ok := parseAppReleaseVersion(version)
+		if !ok || r.Tag != "v"+version || v[3] != 1_000_000_000 || r.Draft || r.Prerelease || !appIsNewer(version, current) {
+			continue
+		}
+		if version == latest && chosen != nil {
+			duplicate = true
+		} else if appIsNewer(version, latest) {
+			latest, chosen, duplicate = version, r, false
+		}
+	}
+	if chosen == nil {
+		return nil, nil
+	}
+	// The manual asset name is deliberately different from the one consumed
+	// by previously published automatic updaters. Never treat a legacy
+	// -x64/Setup alias as a manual offer, and never fall back to a lower tag.
+	name := manualAppReleaseAssetName(latest)
+	var selected appGitHubAsset
+	count := 0
+	for _, a := range chosen.Assets {
+		if a.Name == name {
+			selected = a
+			count++
+		} else if strings.HasSuffix(strings.ToLower(a.Name), ".exe") {
+			return nil, errors.New("Не подтверждён переносной выпуск только для ручного обновления XProxy")
+		}
+	}
+	if duplicate || count != 1 || selected.State != "uploaded" ||
+		selected.Size < 1024 || selected.Size > appUpdateMaxBinary ||
+		selected.BrowserDownloadURL != appDownloadURL(appUpdateTrust{repo: appManualReleaseRepo}, chosen.Tag, name) ||
+		!strings.HasPrefix(selected.Digest, "sha256:") || !appUpdateDigestPattern.MatchString(strings.TrimPrefix(selected.Digest, "sha256:")) {
+		return nil, errors.New("Не подтверждён файл ручного обновления XProxy и его контрольная сумма")
+	}
+	return &manualAppReleaseOffer{Version: latest, tag: chosen.Tag}, nil
+}
+
+func manualAppReleaseMessage(r *manualAppReleaseOffer, err error) string {
 	if err != nil {
 		return "Не удалось проверить наличие новой версии XProxy: " + err.Error() + ". Файлы не скачивались."
 	}
 	if r == nil {
 		return "Более новой стабильной версии XProxy на официальном GitHub нет. Проверка завершена; файлы не скачивались."
 	}
-	if !appIsNewer(r.Version, appVersion) || r.tag != "v"+r.Version || !appReleaseIsGitHubPortable(r.Version) {
+	v, valid := parseAppReleaseVersion(r.Version)
+	if !valid || v[3] != 1_000_000_000 || !appIsNewer(r.Version, appVersion) || r.tag != "v"+r.Version {
 		return "Не удалось подтвердить новую стабильную версию XProxy. Файлы не скачивались."
 	}
 	return "Доступна версия XProxy " + r.Version + ". Для обновления скачайте новый переносной EXE вручную. Программа не будет скачивать или заменять файлы автоматически.\n\nhttps://github.com/" + appManualReleaseRepo + "/releases/tag/" + r.tag

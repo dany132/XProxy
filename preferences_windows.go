@@ -65,7 +65,7 @@ func finishUpdateStartupCopy() bool {
 	}
 	if r.known {
 		startupOn, startupStatusKnown = r.enabled, true
-		startupPreviousTarget = r.enabled && errors.Is(r.err, errStartupPreviousTarget)
+		startupPreviousTarget = r.enabled && (errors.Is(r.err, errStartupPreviousTarget) || (appLocalManualRelease && r.err != nil))
 	}
 	if r.err != nil {
 		if errors.Is(r.err, errStartupTaskUnconfirmed) {
@@ -223,7 +223,11 @@ func startupSettingsMenuItem(enabled, previousTarget bool) menuItem {
 	if enabled && previousTarget {
 		return item(idAutoStart, "Отключить старый автозапуск XProxy")
 	}
-	return checked(idAutoStart, "Запускать при входе в Windows", enabled)
+	label := "Запускать при входе в Windows"
+	if appLocalManualRelease {
+		label = "Автозапуск (администратор)"
+	}
+	return checked(idAutoStart, label, enabled)
 }
 
 func settingsMenuItems() []menuItem {
@@ -237,6 +241,9 @@ func settingsMenuItems() []menuItem {
 	unavailable := locked || busy
 	startupCopyPending := pendingUpdateStartupCopy.pending()
 	auto := startupSettingsMenuItem(startupOn, startupPreviousTarget)
+	if appLocalManualRelease && !startupStatusKnown {
+		auto = item(idAutoStart, "Уточнить состояние автозапуска")
+	}
 	if unavailable || startupCopyPending {
 		auto.flags |= 3
 	}
@@ -278,7 +285,28 @@ func settingsMenuItems() []menuItem {
 	return items
 }
 
+// Keep the intent of the visible menu item. If the task state was not
+// known, or has changed after the menu was displayed, query/update the
+// display only. In particular, a stale click to disable an enabled task
+// may never become an affirmative enable action.
+func applyStartupMenuSelection(shown startupDisplayState, known bool, read func() (startupDisplayState, error), change func(bool) error) (startupDisplayState, bool, error) {
+	current, err := read()
+	if err != nil {
+		return current, false, err
+	}
+	if !known || current != shown {
+		return current, false, nil
+	}
+	enable := !shown.enabled
+	if err = change(enable); err != nil {
+		return current, false, err
+	}
+	return startupDisplayState{enabled: enable}, true, nil
+}
+
 func settingsMenu() {
+	shown := startupDisplayState{enabled: startupOn, previousTarget: startupPreviousTarget}
+	known := startupStatusKnown
 	var bounds windowRect
 	call("GetWindowRect", controls[idSettings], uintptr(unsafe.Pointer(&bounds)))
 	items := settingsMenuItems()
@@ -292,18 +320,17 @@ func settingsMenu() {
 			return
 		}
 		task(func() taskResult {
-			startup, err := startupEnabled()
+			next, changed, err := applyStartupMenuSelection(shown, known, readStartupDisplayState, setStartupFromMenu)
 			if err != nil {
-				return taskResult{err: err}
-			}
-			if err := setStartup(!startup); err != nil {
 				return taskResult{err: fmt.Errorf("Не удалось изменить автозапуск: %w", err)}
 			}
-			msg := "Автозапуск выключен"
-			if !startup {
-				msg = "XProxy будет запускаться при входе в Windows"
+			msg := "Состояние автозапуска уточнено. Повторите выбор."
+			if changed {
+				msg = "Автозапуск выключен"
+				if next.enabled {
+					msg = "XProxy будет запускаться при входе в Windows"
+				}
 			}
-			next := !startup
 			return taskResult{msg: msg, startup: &next}
 		})
 	case idStartupTray, idAutoConnect:

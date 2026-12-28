@@ -423,19 +423,63 @@ func TestStartupRecoveryCreatesMissingCopyOnlyForConfirmedTask(t *testing.T) {
 }
 
 func TestInstalledStartupMenuDistinguishesPreviousEnabledTask(t *testing.T) {
+	label := "Запускать при входе в Windows"
+	if appLocalManualRelease {
+		label = "Автозапуск (администратор)"
+	}
 	for _, tc := range []struct {
 		enabled, previous bool
 		wantLabel         string
 		wantChecked       bool
 	}{
-		{false, false, "Запускать при входе в Windows", false},
-		{true, false, "Запускать при входе в Windows", true},
+		{false, false, label, false},
+		{true, false, label, true},
 		{true, true, "Отключить старый автозапуск XProxy", false},
 	} {
 		got := startupSettingsMenuItem(tc.enabled, tc.previous)
 		if got.id != idAutoStart || got.label != tc.wantLabel || (got.flags&8 != 0) != tc.wantChecked {
 			t.Fatalf("misleading startup item: %#v; want %q checked=%v", got, tc.wantLabel, tc.wantChecked)
 		}
+	}
+}
+
+func TestStartupMenuSelectionRequiresDisplayedAffirmativeIntent(t *testing.T) {
+	off := startupDisplayState{}
+	on := startupDisplayState{enabled: true}
+	old := startupDisplayState{enabled: true, previousTarget: true}
+	for _, tc := range []struct {
+		name                 string
+		shown, current       startupDisplayState
+		known                bool
+		wantCall, wantEnable bool
+		want                 startupDisplayState
+	}{
+		{"explicit-off-to-on", off, off, true, true, true, on},
+		{"explicit-on-to-off", on, on, true, true, false, off},
+		{"explicit-legacy-disable", old, old, true, true, false, off},
+		{"unknown-off-is-not-consent", off, off, false, false, false, off},
+		{"unknown-active-just-refresh", off, old, false, false, false, old},
+		{"stale-disable-never-enables", old, off, true, false, false, off},
+		{"stale-enable-does-not-disable", off, on, true, false, false, on},
+		{"changed-build-state-refreshes", on, old, true, false, false, old},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			got, changed, err := applyStartupMenuSelection(tc.shown, tc.known, func() (startupDisplayState, error) { return tc.current, nil }, func(enable bool) error {
+				calls++
+				if enable != tc.wantEnable {
+					t.Fatalf("unintended action enable=%v", enable)
+				}
+				return nil
+			})
+			if err != nil || got != tc.want || changed != tc.wantCall || (calls == 1) != tc.wantCall || calls > 1 {
+				t.Fatalf("menu intent got=%#v changed=%v calls=%d err=%v", got, changed, calls, err)
+			}
+		})
+	}
+	blocked := errors.New("scheduler unreadable")
+	if _, changed, e := applyStartupMenuSelection(off, true, func() (startupDisplayState, error) { return off, blocked }, func(bool) error { t.Fatal("unreadable state mutated"); return nil }); changed || !errors.Is(e, blocked) {
+		t.Fatalf("read failure lost: %v", e)
 	}
 }
 

@@ -21,6 +21,7 @@ const (
 )
 
 type appUpdateResult struct {
+	manualOffer       *manualAppReleaseOffer
 	release           *appRelease
 	err               error
 	stage, mode       string
@@ -175,7 +176,7 @@ func startManualAppReleaseCheck() {
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 		r, err := checkManualAppRelease(ctx, appManualMetadataClient(), appVersion)
-		postAppUpdate(w, appUpdateResult{release: r, err: err})
+		postAppUpdate(w, appUpdateResult{manualOffer: r, err: err})
 	}()
 }
 
@@ -213,7 +214,7 @@ func showAppUpdateResult(h, kind, value uintptr) {
 		// starts a download, an installation, a replacement or a restart.
 		appUpdateCheckPending, appUpdateManual = false, false
 		if !r.download && !exitRequested {
-			message(manualAppReleaseMessage(r.release, r.err), 0x40)
+			message(manualAppReleaseMessage(r.manualOffer, r.err), 0x40)
 		}
 		return
 	}

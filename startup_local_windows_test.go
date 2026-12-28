@@ -64,28 +64,133 @@ func TestStartupLocalReceiptStrictAndNoPublisherClaim(t *testing.T) {
 	}
 }
 
-func TestStartupLocalConsentOnceForSameHashAndFileIdentity(t *testing.T) {
-	r := startupLocalReceipt{Schema: 1, Kind: startupLocalReceiptKind, SID: localFixtureSID, Origin: `C:\Desktop\XProxy.exe`, Version: appVersion, Size: 8192, SHA256: strings.Repeat("b", 64), VolumeSerialNumber: 1, FileIndexLow: 2}
-	count := 0
-	deny := func(s string) bool {
-		count++
-		if !strings.Contains(s, r.SHA256) || !strings.Contains(s, "правами администратора") || !strings.Contains(s, "не подписанный выпуск GitHub") {
-			t.Fatal("misleading local consent")
+func TestStartupLocalEnrollmentRequiresExplicitMenuIntent(t *testing.T) {
+	// No consent popup is necessary: the administrator-labelled enable
+	// selection is the affirmative action. The generic/background path
+	// and zero/default intent must fail before any actual Scheduler access.
+	base := filepath.Join(t.TempDir(), "Program Files", "XProxyApp")
+	for _, intent := range []startupLocalEnrollmentIntent{0, 2, 255} {
+		if e := startupLocalEnrollmentAllowed(intent); !errors.Is(e, errStartupLocalConsent) {
+			t.Fatalf("unapproved enrollment intent: %d %v", intent, e)
 		}
-		return false
+		if e := copyStartupLocal(base, intent); !errors.Is(e, errStartupLocalConsent) {
+			t.Fatalf("copy reached non-consented path: %v", e)
+		}
 	}
-	if e := startupLocalRequireConsent(false, startupLocalReceipt{}, r, deny); !errors.Is(e, errStartupLocalConsent) || count != 1 {
-		t.Fatal("first enrollment must prompt and respect refusal")
+	if e := startupLocalEnrollmentAllowed(startupLocalExplicitMenuEnable); e != nil {
+		t.Fatal(e)
 	}
-	moved := r
-	moved.Origin = `C:\Desktop\Programs\XProxy.exe`
-	if e := startupLocalRequireConsent(true, r, moved, deny); e != nil || count != 1 {
-		t.Fatal("exact same proven file and bytes should not prompt again")
+	if appLocalManualRelease {
+		if e := copyStartupExecutableFor(base, "local"); !errors.Is(e, errStartupLocalConsent) {
+			t.Fatalf("generic/background copy grants local consent: %v", e)
+		}
 	}
-	replaced := r
-	replaced.FileIndexLow++
-	if e := startupLocalRequireConsent(true, r, replaced, deny); !errors.Is(e, errStartupLocalConsent) || count != 2 {
-		t.Fatal("a replacement is a new trust decision")
+	if _, e := os.Stat(filepath.Dir(localStartupCopy(base))); !os.IsNotExist(e) {
+		t.Fatalf("unapproved enrollment wrote a path: %v", e)
+	}
+}
+
+func TestStartupLocalVerifiedTaskBuildCompareSameSemver(t *testing.T) {
+	sum := sha256.Sum256([]byte("build A"))
+	image := &startupLocalLaunch{sid: localFixtureSID, id: appUpdatePortableFileIdentity{Volume: 1, High: 2, Low: 3, Size: 8192, SHA: sum}}
+	r := startupLocalReceipt{Schema: 1, Kind: startupLocalReceiptKind, SID: localFixtureSID, Origin: `C:\Desktop\XProxy.exe`, Version: appVersion, Size: image.id.Size, SHA256: hex.EncodeToString(sum[:]), VolumeSerialNumber: 1, FileIndexHigh: 2, FileIndexLow: 3}
+	if !startupLocalReceiptMatchesBuild(r, appVersion, image, false) {
+		t.Fatal("verified helper with current bytes marked previous")
+	}
+	// Byte-identical ordinary copies run the same program; FileID is still
+	// required separately during explicit enrollment/copy, not UI display.
+	movedCopy := *image
+	movedCopy.id.Low++
+	if !startupLocalReceiptMatchesBuild(r, appVersion, &movedCopy, false) {
+		t.Fatal("same bytes copied to another file misreported stale")
+	}
+	changed := *image
+	changed.id.SHA = sha256.Sum256([]byte("build B"))
+	if startupLocalReceiptMatchesBuild(r, appVersion, &changed, false) {
+		t.Fatal("same-semver stale helper reported current")
+	}
+	wrongSize := *image
+	wrongSize.id.Size++
+	if startupLocalReceiptMatchesBuild(r, appVersion, &wrongSize, false) {
+		t.Fatal("different size reported current")
+	}
+	foreign := *image
+	foreign.sid = "S-1-5-21-1-2-3-4"
+	if startupLocalReceiptMatchesBuild(r, appVersion, &foreign, false) {
+		t.Fatal("foreign source reported current")
+	}
+	if startupLocalReceiptMatchesBuild(r, appVersion, nil, false) {
+		t.Fatal("unconfirmed current source reported current")
+	}
+	if startupLocalReceiptMatchesBuild(r, "9.9.9", image, false) {
+		t.Fatal("wrong version reported current")
+	}
+	// Protected launch is used only after holdConfirmedStartupLocal and the
+	// actual launch gate have already verified its own receipt and bytes.
+	if !startupLocalReceiptMatchesBuild(r, appVersion, nil, true) {
+		t.Fatal("verified protected helper not recognized")
+	}
+	if startupLocalReceiptMatchesBuild(r, "9.9.9", nil, true) {
+		t.Fatal("old protected version reported current")
+	}
+}
+
+func TestStartupLocalVerifiedHelperIndependentOfDeletedDesktopOriginal(t *testing.T) {
+	root := t.TempDir()
+	base := filepath.Join(root, "Program Files", "XProxyApp")
+	origin := filepath.Join(root, "Desktop", "XProxy-local.exe")
+	helper := localStartupCopy(base)
+	for _, dir := range []string{filepath.Dir(origin), filepath.Dir(helper)} {
+		if e := os.MkdirAll(dir, 0700); e != nil {
+			t.Fatal(e)
+		}
+	}
+	self, e := os.Executable()
+	if e != nil {
+		t.Fatal(e)
+	}
+	body, e := os.ReadFile(self)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, p := range []string{origin, helper} {
+		if e := os.WriteFile(p, body, 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	f, e := appUpdatePortableOpenOriginal(origin, false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	id, e := appUpdatePortableIdentity(f)
+	f.Close()
+	if e != nil {
+		t.Fatal(e)
+	}
+	r := startupLocalReceipt{Schema: 1, Kind: startupLocalReceiptKind, SID: localFixtureSID, Origin: origin, Version: appVersion, Size: id.Size, SHA256: hex.EncodeToString(id.SHA[:]), VolumeSerialNumber: id.Volume, FileIndexHigh: id.High, FileIndexLow: id.Low}
+	// The receipt binds the previous source identity but a confirmed helper
+	// at sign-in never opens or executes that ordinary desktop path.
+	if e := os.Remove(origin); e != nil {
+		t.Fatal(e)
+	}
+	raw, e := json.Marshal(r)
+	if e != nil {
+		t.Fatal(e)
+	}
+	decoded, e := decodeStartupLocalReceipt(raw, base, localFixtureSID, appVersion)
+	if e != nil || decoded != r {
+		t.Fatalf("missing original rejected a structurally valid receipt: %v", e)
+	}
+	h, _, release, e := appFullUninstallCoreOpenAccess(helper, false, false, false, true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer release()
+	if !startupLocalMatches(h, decoded) || !startupLocalReceiptMatchesBuild(decoded, appVersion, nil, true) {
+		t.Fatal("verified helper improperly depends on the deleted source")
+	}
+	if _, e := os.Stat(origin); !os.IsNotExist(e) {
+		t.Fatalf("desktop source unexpectedly recreated: %v", e)
 	}
 }
 
