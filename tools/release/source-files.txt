@@ -263,6 +263,8 @@ tools/release/setup_test.go
 tools/release/setup.go
 tools/release/source-files.txt
 tools/release/stage-public.ps1
+tools/release/toolchain.go
+tools/release/toolchain_test.go
 tray_windows.go
 vendor042_windows_test.go
 web_ping_windows_test.go

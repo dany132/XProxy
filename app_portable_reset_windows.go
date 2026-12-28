@@ -19,6 +19,9 @@ import (
 const appPortableResetFlag = "--xproxy-portable-reset"
 const appPortableResetPlanFlag = "--xproxy-portable-reset-plan"
 
+var errPortableResetScope = errors.New("Не удалось проверить прежнее место установки XProxy. Очистка остановлена")
+var errPortableResetBusy = errors.New("Отключите соединение, завершите восстановление в XProxy и выберите «Выход» в трее. Если уже идёт обновление, дождитесь окончания. Очистка не начата")
+
 var errPortableResetChanged = errors.New("Состав XProxy изменился после просмотра. Запустите BAT ещё раз: старый план не применяется")
 var errPortableResetUnsafeTask = errors.New("Принадлежность или состояние задачи автозапуска не подтверждены. Дальнейшее удаление остановлено")
 var errPortableResetAdmin = errors.New("Для удаления системных компонентов закройте XProxy и запустите BAT от имени администратора в той же учётной записи Windows. Автоматического повышения прав нет")
@@ -289,6 +292,53 @@ func appPortableResetStage(p appPortableResetSnapshot) (string, func() error, er
 	return stage, func() error { return appFullUninstallCoreRemove(captured) }, nil
 }
 
+// Legacy machine execution already builds a bounded, sanitized report.
+// Show completed steps and retained objects, not its preceding removal
+// proposal (which is not proof of what actually happened). Never echo a
+// native error string: it may contain private paths or credentials.
+func appPortableResetMachineReport(text string, err error) string {
+	var b strings.Builder
+	b.WriteString("Системные компоненты:\n")
+	_, details, hasResult := strings.Cut(text, "\nРезультат:\n")
+	if hasResult && strings.TrimSpace(details) != "" {
+		b.WriteString(strings.TrimSpace(details))
+	} else if err != nil {
+		b.WriteString("Завершение ни одного этапа не подтверждено.")
+	} else {
+		b.WriteString("Допускаемые подтверждённым планом системные этапы обработаны.")
+	}
+	if err != nil {
+		if step := appPortableResetFailureStage(err); step != "" {
+			b.WriteString("\nЭтап, на котором очистка остановлена: " + step + ".")
+		}
+		b.WriteString("\nПроверка системных компонентов не завершена. Личные профили не удалены. Часть файлов могла быть удалена до ошибки.")
+	}
+	return b.String()
+}
+
+// The legacy runner can combine an incomplete-inventory sentinel with an
+// early stage error. Extract only a predefined stage label from that chain.
+func appPortableResetFailureStage(err error) string {
+	if err == nil {
+		return ""
+	}
+	for _, step := range []string{"Встроенный сетевой фильтр", "Локальные данные и компоненты XProxy", "Задача автозапуска текущей учётной записи", "Штатная копия XProxy для автозапуска", "Установка и отдельная запись XProxy"} {
+		if strings.HasPrefix(err.Error(), step+": ") {
+			return step
+		}
+	}
+	if e, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, cause := range e.Unwrap() {
+			if step := appPortableResetFailureStage(cause); step != "" {
+				return step
+			}
+		}
+	} else if cause := errors.Unwrap(err); cause != nil {
+		return appPortableResetFailureStage(cause)
+	}
+	return ""
+}
+
 func appPortableResetExecute(p appPortableResetSnapshot, purge bool) (out string, err error) {
 	paths := p.machine.core.paths
 	guard := func() error {
@@ -307,20 +357,29 @@ func appPortableResetExecute(p appPortableResetSnapshot, purge bool) (out string
 	if err != nil {
 		return "", err
 	}
-	defer func() { err = errors.Join(err, clean()) }()
-	_, err = appLegacyCleanupExecuteMachine(p.base, stage, paths.sid, p.machine)
-	if err != nil {
-		return "Проверка системных компонентов не завершена. Личные профили не удалены.", err
+	defer func() {
+		if e := clean(); e != nil {
+			err = errors.Join(err, e)
+			out += "\nНе подтверждено удаление временной служебной папки. Неподтверждённые файлы сохранены."
+		}
+	}()
+	machineText, machineErr := appLegacyCleanupExecuteMachine(p.base, stage, paths.sid, p.machine)
+	out = appPortableResetMachineReport(machineText, machineErr)
+	if machineErr != nil {
+		return out, machineErr
 	}
 	if p.pair != nil {
 		if err = guard(); err != nil {
-			return "", err
+			return out + "\nПроверка помощника автозапуска не завершена. Личные профили не удалены.", err
 		}
 		if err = appPortableResetDeletePair(*p.pair); err != nil {
-			return "Проверка помощника автозапуска не завершена. Личные профили не удалены.", err
+			return out + "\nПроверка помощника автозапуска не завершена. Личные профили не удалены.", err
 		}
+		out += "\nШтатный переносной помощник и квитанция автозапуска: удалены."
 	}
-	out = "Подтверждённые системные компоненты обработаны. Личные профили сохранены."
+	if !purge {
+		out += "\nЛичные профили сохранены."
+	}
 	if purge {
 		ops := appLegacyProfileOps{guard: guard, scan: func() (appLegacyProfileInventory, error) { return appLegacyProfileScan(paths) }, disarmStartup: func() error {
 			if !appLegacyCleanupStartupCopyTaskSafe(paths.sid, "") {
@@ -330,13 +389,13 @@ func appPortableResetExecute(p appPortableResetSnapshot, purge bool) (out string
 		}, remove: appLegacyCleanupCoreOps().remove}
 		before, e := ops.scan()
 		if e != nil {
-			return out, e
+			return out + "\nДо удаления личных профилей дело не дошло.", e
 		}
 		if !reflect.DeepEqual(before, p.profile) {
-			return out, errPortableResetChanged
+			return out + "\nДо удаления личных профилей дело не дошло.", errPortableResetChanged
 		}
 		status, e := appLegacyProfileExecute(ops)
-		out = string(status)
+		out += "\n" + string(status)
 		if e != nil {
 			return out, e
 		}
@@ -357,6 +416,7 @@ func appPortableResetExecute(p appPortableResetSnapshot, purge bool) (out string
 }
 
 type appPortableResetOps struct {
+	lock           func() (func(), error)
 	source         string
 	observe        func() (appPortableResetSnapshot, error)
 	elevated       func() bool
@@ -366,17 +426,53 @@ type appPortableResetOps struct {
 	show           func(string)
 }
 
+// Acquire an idle snapshot only while reading. Never show a modal dialog
+// while holding the global runtime/distribution locks.
+func appPortableResetObserveLocked(o appPortableResetOps) (appPortableResetSnapshot, error) {
+	unlock, err := o.lock()
+	if err != nil {
+		return appPortableResetSnapshot{}, err
+	}
+	if unlock == nil {
+		return appPortableResetSnapshot{}, errPortableResetBusy
+	}
+	defer unlock()
+	return o.observe()
+}
+
+// This lock is acquired ONLY after explicit approval and an administrator
+// check; a fresh snapshot is required under the lock before the first effect.
+// All native confirmation/result windows are outside the held lock scope.
+func appPortableResetExecuteLocked(p appPortableResetSnapshot, purge bool, o appPortableResetOps) (string, error) {
+	unlock, err := o.lock()
+	if err != nil {
+		return "", err
+	}
+	if unlock == nil {
+		return "", errPortableResetBusy
+	}
+	defer unlock()
+	fresh, err := o.observe()
+	if err != nil {
+		return "", err
+	}
+	if !reflect.DeepEqual(p, fresh) {
+		return "", errPortableResetChanged
+	}
+	return o.execute(p, purge)
+}
+
 func appPortableResetRun(plan bool, o appPortableResetOps) (int, error) {
-	p, err := o.observe()
+	if !plan && !o.elevated() {
+		return 1, errPortableResetAdmin
+	}
+	p, err := appPortableResetObserveLocked(o)
 	if err != nil {
 		return 1, err
 	}
 	if plan {
 		o.show("ТОЛЬКО ПРОСМОТР. Ничего не изменено. Ниже указан максимальный объём удаления; при выполнении можно сохранить профили.\n\n" + p.description(true))
 		return 0, nil
-	}
-	if !o.elevated() {
-		return 1, errPortableResetAdmin
 	}
 	purge, proceed := o.chooseProfiles()
 	if !proceed {
@@ -385,14 +481,10 @@ func appPortableResetRun(plan bool, o appPortableResetOps) (int, error) {
 	if !o.confirm(p.description(purge)) {
 		return 3, nil
 	}
-	fresh, err := o.observe()
-	if err != nil {
-		return 1, err
+	if !o.elevated() {
+		return 1, errPortableResetAdmin
 	}
-	if !reflect.DeepEqual(p, fresh) {
-		return 1, errPortableResetChanged
-	}
-	out, err := o.execute(p, purge)
+	out, err := appPortableResetExecuteLocked(p, purge, o)
 	if err != nil {
 		if out != "" {
 			o.show(out)
@@ -427,21 +519,26 @@ func appPortableResetDispatch(args []string) (bool, int) {
 		show("Откройте скачанный переносной EXE из отдельной локальной папки, а не из системной папки XProxy.")
 		return true, 1
 	}
-	base, err := appSetupInstalledBasePath()
-	if err != nil {
-		show("Не удалось проверить прежнее место установки XProxy. Ничего не изменено.")
-		return true, 1
-	}
-	// Idle locks do not change app state; unlike the legacy BAT, never stop a live app or service.
-	unlock, err := appSetupIdleGuard(base)
-	if err != nil {
-		show("Отключите соединение, завершите восстановление в XProxy и выберите «Выход» в трее. Если уже идёт обновление, дождитесь окончания. Очистка не начата.")
-		return true, 1
-	}
-	defer unlock()
 	code, err := appPortableResetRun(plan, appPortableResetOps{
-		source:   ownExe,
-		observe:  func() (appPortableResetSnapshot, error) { return appPortableResetObserve(base) },
+		source: ownExe,
+		lock: func() (func(), error) {
+			base, e := appSetupInstalledBasePath()
+			if e != nil {
+				return nil, errPortableResetScope
+			}
+			unlock, e := appSetupIdleGuard(base)
+			if e != nil {
+				return nil, errPortableResetBusy
+			}
+			return unlock, nil
+		},
+		observe: func() (appPortableResetSnapshot, error) {
+			base, e := appSetupInstalledBasePath()
+			if e != nil {
+				return appPortableResetSnapshot{}, errPortableResetScope
+			}
+			return appPortableResetObserve(base)
+		},
 		elevated: admin, show: show,
 		chooseProfiles: func() (bool, bool) {
 			v := message("Удалить также личные профили XProxy, ключи, пароли и настройки этой учётной записи? Если хотите их сохранить, нажмите «Нет».\n\nДалее будет показан окончательный список. Сейчас ничего не удаляется.", 0x133)
@@ -454,7 +551,7 @@ func appPortableResetDispatch(args []string) (bool, int) {
 	})
 	if err != nil {
 		reason := appLegacyCleanupSafeFailure(err)
-		for _, known := range []error{errPortableResetChanged, errPortableResetAdmin, errPortableResetUnsafeTask} {
+		for _, known := range []error{errPortableResetChanged, errPortableResetAdmin, errPortableResetUnsafeTask, errPortableResetScope, errPortableResetBusy} {
 			if errors.Is(err, known) {
 				reason = known.Error()
 				break

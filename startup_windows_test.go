@@ -443,13 +443,15 @@ func TestPortableStartupDistinguishesAndDoesNotRefreshInstalledTask(t *testing.T
 	for _, tc := range []struct {
 		actual, requested string
 		previous, copy    bool
+		wantErr           error
 	}{
-		{"installed", "portable", true, false},
-		{"legacy", "portable", true, false},
-		{"portable", "installed", true, false},
-		{"portable", "portable", false, true},
-		{"legacy", "legacy", false, true},
-		{"installed", "installed", false, false},
+		{"installed", "portable", true, false, errStartupPreviousTarget},
+		{"legacy", "portable", true, false, errStartupPreviousTarget},
+		{"portable", "installed", true, false, errStartupPreviousTarget},
+		{"portable", "portable", false, true, nil},
+		{"legacy", "legacy", true, false, errStartupLegacyTarget},
+		{"portable", "legacy", true, false, errStartupPreviousTarget},
+		{"installed", "installed", false, false, nil},
 	} {
 		t.Run(tc.actual+"-to-"+tc.requested, func(t *testing.T) {
 			state, err := startupDisplayStateForTask("on "+tc.actual, tc.requested)
@@ -464,7 +466,7 @@ func TestPortableStartupDistinguishesAndDoesNotRefreshInstalledTask(t *testing.T
 				copies++
 				return nil
 			})
-			if errors.Is(err, errStartupPreviousTarget) != tc.previous || (copies == 1) != tc.copy || copies > 1 {
+			if !errors.Is(err, tc.wantErr) || (copies == 1) != tc.copy || copies > 1 {
 				t.Fatalf("refresh count=%d, err=%v", copies, err)
 			}
 		})

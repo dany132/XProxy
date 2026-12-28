@@ -15,6 +15,7 @@ import (
 )
 
 var (
+	errStartupLegacyTarget     = errors.New("Старый путь XProxy больше не используется для автозапуска. Если прежняя задача ещё включена, отключите её, полностью закройте XProxy и откройте текущий официальный переносной EXE из своей папки. Затем включите автозапуск снова. Существующие файлы и задачи не удалены")
 	errStartupIdentityMismatch = errors.New("XProxy открыт от имени другой учётной записи администратора. Автозапуск не изменён. Откройте XProxy в сеансе той же учётной записи, под которой подтверждаете запрос Windows. При входе под обычной учётной записью запускайте XProxy вручную")
 	errStartupIdentityUnknown  = errors.New("Не удалось определить учётную запись текущего сеанса Windows. Автозапуск не изменён. Откройте XProxy с рабочего стола после завершения входа")
 	errStartupTaskUnconfirmed  = errors.New("Автозапуск не подтверждён")
@@ -294,8 +295,14 @@ function ProtectedStartupTaskNamespace([string] $sddl) {
 // the intended target with protected permissions and verified its official
 // release bytes.
 const startupPSEnable = appLegacyCleanupStartupProofPS + `
+$stage = 'register'
+# A legacy task can be inspected, disabled or migrated away from its old
+# executable, but no elevated task may be registered for that executable.
+if ($requestedStartupAction -cnotin @('portable','installed')) {
+    $script:startupReason = 'legacy-target'
+    throw 'Only a protected verified startup target may be enabled.'
+}
 $requestedExe = switch -CaseSensitive ($requestedStartupAction) {
-    'legacy' { $exe }
     'portable' { $portableExe }
     'installed' { $installedExe }
     default { throw 'Unknown verified startup kind.' }
@@ -405,8 +412,7 @@ if ((Get-Variable -Name migrateSetup043 -ValueOnly -ErrorAction SilentlyContinue
 }
 if ($task) {
     if ($script:startupActionKind -ceq $requestedStartupAction) {
-        if ($requestedStartupAction -cin @('installed','portable') -and
-            (!(ProtectedLegacyTaskObject $task) -or !(ProtectedStartupTaskNamespace ([string] $root.GetSecurityDescriptor(5))))) {
+        if (!(ProtectedLegacyTaskObject $task) -or !(ProtectedStartupTaskNamespace ([string] $root.GetSecurityDescriptor(5)))) {
             $script:startupReason = 'task-security'
             throw 'The existing task is not protected.'
         }
@@ -418,15 +424,8 @@ if ($task) {
         $script:startupReason = 'action-path'
         throw 'A different verified startup mode is already configured.'
     }
-} elseif ($requestedStartupAction -cin @('installed','portable')) {
-    RegisterDisabledProtectedStartupTask
 } else {
-    $action = New-ScheduledTaskAction -Execute $requestedExe -Argument '--startup'
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
-    $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Highest
-    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    # No -Force: if one appeared since ReadExactTask, do not overwrite it.
-    Register-ScheduledTask -TaskPath '\' -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Starts XProxy at Windows sign-in.' | Out-Null
+    RegisterDisabledProtectedStartupTask
 }
 $stage = 'verify'
 $task = ReadExactTask
@@ -451,7 +450,10 @@ func runStartupFrom043(sid string, op startupOperation, source string) (bool, er
 		if err != nil {
 			return false, err
 		}
-		requested := startupRequestedActionFor(base, source)
+		requested, err := startupEnableAction(base, source)
+		if err != nil {
+			return false, err
+		}
 		if requested == "portable" {
 			unlock, err := holdProtectedStartupParents(base)
 			if err != nil {
@@ -516,6 +518,8 @@ func startupPowerShellError(err error) error {
 			cause = startupTaskValidationReason(m[4])
 		case "register":
 			switch m[4] {
+			case "legacy-target":
+				return errStartupLegacyTarget
 			case "legacy-enabled":
 				return errors.New("Прежняя задача XProxy сейчас включена или выполняется. Отключите «Запуск вместе с ПК», затем включите снова")
 			case "task-security":
@@ -650,13 +654,31 @@ func startupRequestedAction(base string) string {
 }
 
 func startupRequestedActionFor(base, source string) string {
+	source = strings.TrimPrefix(source, `\\?\`)
 	if !appReleaseIsGitHubPortable(appVersion) && strings.EqualFold(source, filepath.Join(base, appUpdateInstalledName)) {
 		return "installed"
 	}
-	if strings.EqualFold(source, appUpdateScheduledCopy(base)) {
-		return "legacy"
+	// The two older installed executables and the 0.7.43 portable
+	// staging path are also historical, never new portable origins.
+	for _, old := range []string{
+		appUpdateScheduledCopy(base),
+		filepath.Join(startupProgramFiles(base), "XProxy", "Portable", "startup", "XProxy.exe"),
+		filepath.Join(startupProgramFiles(base), "XProxy", "App", appUpdateInstalledName),
+		filepath.Join(startupProgramFiles(base), appUpdatePortableAnchor, appUpdateInstalledName),
+	} {
+		if strings.EqualFold(source, old) {
+			return "legacy"
+		}
 	}
 	return "portable"
+}
+
+func startupEnableAction(base, source string) (string, error) {
+	kind := startupRequestedActionFor(base, source)
+	if kind == "legacy" {
+		return "", errStartupLegacyTarget
+	}
+	return kind, nil
 }
 
 func holdConfirmedInstalledStartupExecutable(base, source string) (func(), error) {
@@ -738,7 +760,7 @@ func startupDisplayStateForTask(result, requested string) (startupDisplayState, 
 		if requested != "installed" && requested != "legacy" && requested != "portable" {
 			return startupDisplayState{}, errStartupTaskUnconfirmed
 		}
-		return startupDisplayState{enabled: true, previousTarget: result != "on "+requested}, nil
+		return startupDisplayState{enabled: true, previousTarget: requested == "legacy" || result != "on "+requested}, nil
 	default:
 		return startupDisplayState{}, errStartupTaskUnconfirmed
 	}
@@ -773,6 +795,9 @@ func refreshStartupExecutableFor(kind, requested string, copyExe func(string) er
 	default:
 		return errors.New("Не найдено подтверждённое задание автозапуска XProxy; копия не обновлена")
 	}
+	if kind == "legacy" {
+		return errStartupLegacyTarget
+	}
 	if kind == "installed" {
 		// The historical installation already points to its canonical EXE.
 		return nil
@@ -782,6 +807,18 @@ func refreshStartupExecutableFor(kind, requested string, copyExe func(string) er
 
 func copyStartupExecutableFor(base, kind string) error {
 	source := ownExe
+	// Enforce the same source policy here, before any file or task mutation,
+	// independent of the caller's requested target.
+	requested, err := startupEnableAction(base, source)
+	if err != nil {
+		return err
+	}
+	if kind == "legacy" {
+		return errStartupLegacyTarget
+	}
+	if kind != requested {
+		return errStartupPreviousTarget
+	}
 	if kind == "installed" {
 		unlock, err := holdConfirmedInstalledStartupExecutable(base, source)
 		if err != nil {
@@ -790,99 +827,33 @@ func copyStartupExecutableFor(base, kind string) error {
 		unlock()
 		return nil // the only startup target is the already installed EXE
 	}
-	target := appUpdateScheduledCopy(base)
-	if kind == "portable" {
-		target = protectedStartupCopy(base)
-	} else if kind != "legacy" {
+	if kind != "portable" {
 		return errStartupTaskUnconfirmed
 	}
+	target := protectedStartupCopy(base)
 	sid, err := startupUser()
 	if err != nil {
 		return err
 	}
-	if isStartupScheduledCopy(base, ownExe) {
-		if !strings.EqualFold(ownExe, target) {
-			return errors.New("Для смены пути автозапуска откройте текущий переносной EXE XProxy вручную")
-		}
-		// The currently running scheduled binary cannot be replaced in
-		// place. A rejected portable receipt must be repaired from a
-		// manually launched, signed EXE, not by guessing a legacy target.
-		if startupPortableOriginConflict {
+	if isStartupScheduledCopy(base, source) {
+		// The currently running helper cannot be replaced in place. Even
+		// re-enabling it must prove the protected same-SID receipt and
+		// exact bytes rather than merely reading a file at a familiar path.
+		if !strings.EqualFold(source, target) || startupPortableOriginConflict {
 			return errStartupPortableConflict
 		}
-		_, err := readStartupExecutable(target, false)
-		return err
-	}
-	installed := filepath.Join(base, appUpdateInstalledName)
-	if kind == "portable" || !strings.EqualFold(ownExe, installed) {
-		trust, err := configuredAppUpdate()
+		unlock, err := holdConfirmedPortableStartupExecutable(base, sid)
 		if err != nil {
-			return errStartupPortableConflict
+			return err
 		}
-		// A portable launch must never pick the installed EXE just because
-		// it still exists. Write only the verified current portable version.
-		return startupWritePortableCopy(base, target, sid, trust)
-	}
-
-	// Keep the legacy installed mode for its own executable only. If a
-	// portable-origin receipt exists, do not overwrite that startup scope
-	// or silently return to installed mode.
-	receipt := filepath.Join(filepath.Dir(target), startupPortableReceiptLeaf)
-	if _, err := os.Lstat(receipt); !os.IsNotExist(err) {
-		return errStartupPortableConflict
-	}
-	if !startupSameAccountScope(sid) || appUpdateProtectedDir(base, false) != nil ||
-		appSetupCheckExecutable(installed) != nil || startupEnsurePrivateDirectory(target) != nil {
-		return errStartupPortableConflict
-	}
-	_, before, closeCopy, err := appLegacyCleanupOpenStartupCopy(target, false)
-	existed := err == nil
-	if existed {
-		closeCopy()
-	} else if !os.IsNotExist(err) {
-		return errStartupPortableConflict
+		unlock()
+		return nil
 	}
 	trust, err := configuredAppUpdate()
 	if err != nil {
 		return errStartupPortableConflict
 	}
-	proof, proofErr := appSetupReadBinaryProof()
-	m, err := verifyAppRelease(trust, proof.manifest, proof.signature)
-	if proofErr != nil || err != nil || m.Version != appVersion {
-		proof, err = startupCurrentPortableProof(base, installed, trust, portableStartupReceipt{})
-		if err != nil {
-			return errStartupPortableConflict
-		}
-		m, err = verifyAppRelease(trust, proof.manifest, proof.signature)
-		if err != nil || m.Version != appVersion {
-			return errStartupPortableConflict
-		}
-	}
-	b, err := startupReadVerifiedBinary(installed, m)
-	if err != nil {
-		return errStartupPortableConflict
-	}
-	next, err := startupStageProtectedFile(filepath.Dir(target), b)
-	if err != nil {
-		return err
-	}
-	defer os.Remove(next)
-	if !startupPortableCopyMatches(next, m) {
-		return errStartupPortableConflict
-	}
-	if !startupSameAccountScope(sid) || !startupIdentityUnchanged(target, before, existed) {
-		return errStartupPortableConflict
-	}
-	if _, err := os.Lstat(receipt); !os.IsNotExist(err) {
-		return errStartupPortableConflict
-	}
-	if err := appUpdateMove(next, target, existed); err != nil {
-		return errStartupPortableConflict
-	}
-	if !startupPortableCopyMatches(target, m) {
-		return errStartupPortablePostcondition
-	}
-	return nil
+	return startupWritePortableCopy(base, target, sid, trust)
 }
 
 type startupCopyResult struct {

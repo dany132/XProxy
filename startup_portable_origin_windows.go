@@ -416,22 +416,6 @@ func startupCurrentPortableProof(base, source string, trust appUpdateTrust, know
 	return startupFetchPortableProof(trust, appVersion)
 }
 
-func startupEnsurePrivateDirectory(target string) error {
-	dir, root := filepath.Dir(target), filepath.Dir(filepath.Dir(target))
-	if !appFullUninstallCorePrivate(root, true) || verifyBootstrapFilterRoot(root) != nil {
-		return errStartupPortableConflict
-	}
-	if err := appUpdatePathCheck(dir, true); os.IsNotExist(err) {
-		if err := appUpdateProtectedDir(dir, true); err != nil {
-			return errStartupPortableConflict
-		}
-	}
-	if !appFullUninstallCorePrivate(dir, true) {
-		return errStartupPortableConflict
-	}
-	return nil
-}
-
 // Never repair or repurpose the old potentially user-writable filter root.
 // The sibling itself and its child are created with their final protected
 // permissions; an existing lookalike or a reparse point is rejected.
@@ -556,6 +540,14 @@ func startupAccountScope(sid string) error {
 // name. Commit receipt first; a crash between moves is a visible proof
 // mismatch, never a silently authorized origin or stale legacy forward.
 func startupWritePortableCopy(base, target, sid string, trust appUpdateTrust) error {
+	// Even internal callers cannot write a new elevated helper or receipt
+	// into a previous (potentially mutable) startup location.
+	if !strings.EqualFold(target, protectedStartupCopy(base)) {
+		return errStartupLegacyTarget
+	}
+	if _, err := startupEnableAction(base, ownExe); err != nil {
+		return err
+	}
 	if err := startupAccountScope(sid); err != nil {
 		return err
 	}
@@ -621,12 +613,8 @@ func startupWritePortableCopy(base, target, sid string, trust appUpdateTrust) er
 		return err
 	}
 	defer clear(b)
-	if strings.EqualFold(target, protectedStartupCopy(base)) {
-		if err := ensureProtectedStartupSibling(base, target); err != nil {
-			return err
-		}
-	} else if err := startupEnsurePrivateDirectory(target); err != nil {
-		return errors.New("Старая папка автозапуска XProxy не защищена. Запустите текущий переносной EXE вручную и включите автозапуск из него")
+	if err := ensureProtectedStartupSibling(base, target); err != nil {
+		return err
 	}
 	schema := 1
 	if appReleaseIsGitHubPortable(m.Version) {

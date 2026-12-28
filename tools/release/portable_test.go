@@ -145,8 +145,8 @@ func TestKeylessPortableBuildAndPublishPlan(t *testing.T) {
 
 // Two upload slots are independently verified, and the optional companion cannot
 // silently become a command runner by changing one byte after the reviewed build.
-func TestPortable044ReleaseInventoryAndReset(t *testing.T) {
-	const version = "0.7.44"
+func TestPortable045ReleaseInventoryAndReset(t *testing.T) {
+	const version = "0.7.45"
 	s := createPortablePublisherStage(t)
 	// Mirror the exact version declaration required by the actual public build.
 	writeFixture(t, filepath.Join(s, "app_version.go"), []byte("package main\nconst appVersion = \""+version+"\"\n"))
@@ -207,7 +207,7 @@ func TestPortable044ReleaseInventoryAndReset(t *testing.T) {
 		t.Fatal("missing BAT was accepted")
 	}
 	writeFixture(t, batPath, bat)
-	for _, item := range []string{"XProxy-Setup-0.7.44-x64.exe", manifestName, "anything.sig"} {
+	for _, item := range []string{"XProxy-Setup-0.7.45-x64.exe", manifestName, "anything.sig"} {
 		p := filepath.Join(d, item)
 		writeFixture(t, p, []byte("fixture"))
 		if _, err := portableReleasePlan(s, d, fixtureCommitSHA, note, digest); err == nil {
@@ -246,6 +246,22 @@ func TestPortable044ReleaseInventoryAndReset(t *testing.T) {
 		if e = os.Remove(marker); e != nil {
 			t.Fatal(e)
 		}
+	}
+	// A junction to the genuine fixture must be rejected even when the EXE
+	// bytes would pass the pinned digest. Nothing from the real app runs.
+	alias := filepath.Join(t.TempDir(), "alias")
+	mk := exec.Command(os.Getenv("ComSpec"), "/d", "/c", "mklink", "/J", alias, d)
+	if b, e := mk.CombinedOutput(); e != nil {
+		t.Fatalf("junction fixture creation failed: %v %s", e, b)
+	}
+	c := exec.Command(os.Getenv("ComSpec"), "/d", "/c", filepath.Join(alias, portableResetName))
+	c.Dir = filepath.Dir(alias)
+	c.Stdin = strings.NewReader("REMOVE\r\n\r\n")
+	if b, e := c.CombinedOutput(); e == nil {
+		t.Fatalf("BAT accepted reparse parent %s", b)
+	}
+	if _, e := os.Stat(marker); !os.IsNotExist(e) {
+		t.Fatal("BAT launched through a reparse point")
 	}
 	writeFixture(t, filepath.Join(d, name), append(bytes.Clone(exe), '!'))
 	call("REMOVE", false)

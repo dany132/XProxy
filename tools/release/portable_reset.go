@@ -21,12 +21,14 @@ try {
   $dir=[IO.Path]::GetFullPath($env:XPROXY_RESET_DIR);
   if($dir -notmatch '^[A-Za-z]:\\' -or $dir.Substring(2).Contains(':')){throw 'Use an ordinary local Windows folder.'};
   $p=[IO.Path]::Combine($dir,'@@EXE@@');
-  for($n=[IO.FileInfo]::new($p);$null -ne $n;){if(-not $n.Exists -or ($n.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Place both original release files in the same ordinary local folder.'};if($n -is [IO.FileInfo]){$n=$n.Directory}else{$n=$n.Parent}};
+  function Assert-OrdinaryResetPath {for($n=[IO.FileInfo]::new($p);$null -ne $n;){if(-not $n.Exists -or ($n.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Place both original release files in the same ordinary local folder.'};if($n -is [IO.FileInfo]){$n=$n.Directory}else{$n=$n.Parent}}};
+  Assert-OrdinaryResetPath;
   $f=[IO.File]::Open($p,'Open','Read','Read');
   try {
     $sha=[Security.Cryptography.SHA256]::Create();
     try{$h=[BitConverter]::ToString($sha.ComputeHash($f)).Replace('-','').ToLowerInvariant()}finally{$sha.Dispose()};
     if($h -cne '@@SHA@@'){throw 'The portable EXE is from a different build. Nothing was run.'};
+    Assert-OrdinaryResetPath;
     Write-Host 'XProxy: Enter = read-only inspection; type REMOVE for the removal preview; Q = cancel.';
     $answer=Read-Host;
     if([string]::IsNullOrEmpty($answer)){$flag='--xproxy-portable-reset-plan'}
@@ -34,6 +36,7 @@ try {
     else{Write-Host 'Cancelled. Nothing was changed.';exit 0};
     $st=[Diagnostics.ProcessStartInfo]::new();
     $st.UseShellExecute=$false;$st.FileName=$p;$st.Arguments=$flag;$st.WorkingDirectory=$sys;
+    Assert-OrdinaryResetPath;
     $proc=[Diagnostics.Process]::Start($st);try{$proc.WaitForExit();$rc=$proc.ExitCode}finally{$proc.Dispose()};exit $rc
   }finally{$f.Dispose()}
 }catch{[Console]::Error.WriteLine($_.Exception.Message);exit 2}`

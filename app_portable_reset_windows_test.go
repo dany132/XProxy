@@ -37,7 +37,7 @@ func TestPortableResetConfirmationBoundary(t *testing.T) {
 		rescan, writes                                   int
 	}{
 		{"plan without admin", true, false, false, false, false, false, false, 0, 1, 0},
-		{"admin unavailable", false, false, false, false, false, false, false, 1, 1, 0},
+		{"admin unavailable", false, false, false, false, false, false, false, 1, 0, 0},
 		{"cancel before profile choice", false, true, false, false, false, false, false, 3, 1, 0},
 		{"decline irreversible step", false, true, true, true, false, false, false, 3, 1, 0},
 		{"capture changed", false, true, true, true, true, true, false, 1, 2, 0},
@@ -48,8 +48,30 @@ func TestPortableResetConfirmationBoundary(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			n, w, choices, confirm, elevated := 0, 0, 0, 0, 0
+			held, acquired, released := false, 0, 0
+			ui := func() {
+				if held {
+					t.Fatal("modal UI while idle locks are held")
+				}
+			}
 			var messages []string
-			o := appPortableResetOps{observe: func() (appPortableResetSnapshot, error) {
+			o := appPortableResetOps{lock: func() (func(), error) {
+				if held || acquired > 0 && (confirm != 1 || !c.confirm || elevated != 2) {
+					t.Fatal("unapproved execution lock")
+				}
+				held = true
+				acquired++
+				return func() {
+					if !held {
+						t.Fatal("lock twice released")
+					}
+					held = false
+					released++
+				}, nil
+			}, observe: func() (appPortableResetSnapshot, error) {
+				if !held {
+					t.Fatal("snapshot outside lock")
+				}
 				n++
 				p := appPortableResetSnapshot{base: "base", machine: appLegacyCleanupPlanState{sid: "verified", remove: []string{"owned files"}}}
 				if n == 2 && c.drift {
@@ -57,8 +79,9 @@ func TestPortableResetConfirmationBoundary(t *testing.T) {
 				}
 				return p, nil
 			},
-				elevated: func() bool { elevated++; return c.admin }, chooseProfiles: func() (bool, bool) { choices++; return c.purge, c.choose },
+				elevated: func() bool { ui(); elevated++; return c.admin }, chooseProfiles: func() (bool, bool) { ui(); choices++; return c.purge, c.choose },
 				confirm: func(details string) bool {
+					ui()
 					confirm++
 					if !strings.Contains(details, "owned files") {
 						t.Fatal("missing bounded inventory")
@@ -70,7 +93,7 @@ func TestPortableResetConfirmationBoundary(t *testing.T) {
 				},
 				execute: func(p appPortableResetSnapshot, purge bool) (string, error) {
 					w++
-					if n != 2 || confirm != 1 || p.machine.sid != "verified" || purge != c.purge {
+					if !held || acquired != 2 || n != 2 || confirm != 1 || p.machine.sid != "verified" || purge != c.purge {
 						t.Fatal("execution escaped confirmation")
 					}
 					if c.fail {
@@ -78,10 +101,10 @@ func TestPortableResetConfirmationBoundary(t *testing.T) {
 					}
 					return "completed", nil
 				},
-				show: func(s string) { messages = append(messages, s) },
+				show: func(s string) { ui(); messages = append(messages, s) },
 			}
 			code, err := appPortableResetRun(c.plan, o)
-			if code != c.want || n != c.rescan || w != c.writes || (err != nil) != (code == 1) {
+			if held || acquired != released || acquired != c.rescan || code != c.want || n != c.rescan || w != c.writes || (err != nil) != (code == 1) {
 				t.Fatalf("code=%d err=%v observes=%d effects=%d", code, err, n, w)
 			}
 			if c.plan && (elevated != 0 || confirm != 0 || choices != 0 || len(messages) != 1 || !strings.Contains(messages[0], "ТОЛЬКО ПРОСМОТР")) {
@@ -100,7 +123,17 @@ func TestPortableResetConfirmationBoundary(t *testing.T) {
 func TestPortableResetReadFailureNeverFallsBack(t *testing.T) {
 	for at := 1; at <= 2; at++ {
 		n := 0
-		ops := appPortableResetOps{observe: func() (appPortableResetSnapshot, error) {
+		held := false
+		ops := appPortableResetOps{lock: func() (func(), error) {
+			if held {
+				t.Fatal("reentrant lock")
+			}
+			held = true
+			return func() { held = false }, nil
+		}, observe: func() (appPortableResetSnapshot, error) {
+			if !held {
+				t.Fatal("snapshot outside lock")
+			}
 			n++
 			if n == at {
 				return appPortableResetSnapshot{}, errors.New("inaccessible")
@@ -111,7 +144,7 @@ func TestPortableResetReadFailureNeverFallsBack(t *testing.T) {
 			return "", nil
 		}, show: func(string) {}}
 		code, e := appPortableResetRun(false, ops)
-		if code != 1 || e == nil {
+		if code != 1 || e == nil || held {
 			t.Fatal("failed observation did not halt")
 		}
 	}
@@ -237,5 +270,100 @@ func TestPortableResetCustomLegacyRootDoesNotHideCanonicalHelper(t *testing.T) {
 				t.Fatal("mixed independent cleanup scopes")
 			}
 		})
+	}
+}
+
+func TestPortableResetBusyAfterUserInteractionNeverMutates(t *testing.T) {
+	for _, c := range []struct {
+		name            string
+		failLock        int
+		loseAdmin       bool
+		want            error
+		locks, observes int
+	}{
+		{"snapshot unavailable", 1, false, errPortableResetBusy, 1, 0},
+		{"app launched while confirming", 2, false, errPortableResetBusy, 2, 1},
+		{"token changed before execution", 0, true, errPortableResetAdmin, 1, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			n, observed, admins := 0, 0, 0
+			held := false
+			o := appPortableResetOps{
+				lock: func() (func(), error) {
+					n++
+					if n == c.failLock {
+						return nil, errPortableResetBusy
+					}
+					if held {
+						t.Fatal("already locked")
+					}
+					held = true
+					return func() { held = false }, nil
+				},
+				elevated: func() bool { admins++; return !c.loseAdmin || admins == 1 },
+				observe: func() (appPortableResetSnapshot, error) {
+					if !held {
+						t.Fatal("unlocked observation")
+					}
+					observed++
+					return appPortableResetSnapshot{}, nil
+				},
+				chooseProfiles: func() (bool, bool) {
+					if held {
+						t.Fatal("held while deciding")
+					}
+					return true, true
+				},
+				confirm: func(string) bool {
+					if held {
+						t.Fatal("held while confirming")
+					}
+					return true
+				},
+				execute: func(appPortableResetSnapshot, bool) (string, error) {
+					t.Fatal("mutated without fresh locked consent")
+					return "", nil
+				},
+				show: func(string) {
+					if held {
+						t.Fatal("held while reporting")
+					}
+				},
+			}
+			code, e := appPortableResetRun(false, o)
+			if code != 1 || !errors.Is(e, c.want) || held || n != c.locks || observed != c.observes {
+				t.Fatalf("code=%d error=%v locks=%d observations=%d", code, e, n, observed)
+			}
+		})
+	}
+}
+
+func TestPortableResetPartialMachineReportShowsActualStepsNotProposalOrRawError(t *testing.T) {
+	rawErr := errors.New("secret-private-value C:\\Users\\Personal\\credentials")
+	done, err := appLegacyCleanupRunSteps(appLegacyCleanupSteps{
+		identity:     func() error { return nil },
+		machineScope: func() error { return nil },
+		filter:       func() error { return nil },
+		core:         func() error { return rawErr },
+		startup:      func() error { t.Fatal("ran a later step after failure"); return nil },
+	}, appLegacyCleanupVendorStep{})
+	if !errors.Is(err, rawErr) {
+		t.Fatal("partial failure lost")
+	}
+	text, e := appLegacyCleanupMachineResult(appLegacyCleanupPlanState{startupRetained: true}, "ПЛАН: только предполагаемое удаление\nРезультат:\n"+done, err)
+	report := appPortableResetMachineReport(text, e)
+	for _, want := range []string{"Встроенный сетевой фильтр: проверенная часть обработана.", "Этап, на котором очистка остановлена: Локальные данные и компоненты XProxy.", "Удаление задачи автозапуска текущей учётной записи не подтверждено.", "Личные профили не удалены.", "Часть файлов могла быть удалена до ошибки."} {
+		if !strings.Contains(report, want) {
+			t.Fatalf("missing %q in %s", want, report)
+		}
+	}
+	for _, forbidden := range []string{"ПЛАН:", "secret-private-value", "credentials", "Задача автозапуска текущей учётной записи: проверенная часть обработана.", "Личные профили: удалены."} {
+		if strings.Contains(report, forbidden) {
+			t.Fatalf("unsafe or misleading %q", forbidden)
+		}
+	}
+	report = appPortableResetMachineReport("план без результата", rawErr)
+	if !strings.Contains(report, "Завершение ни одного этапа не подтверждено.") || strings.Contains(report, rawErr.Error()) {
+		t.Fatal(report)
 	}
 }

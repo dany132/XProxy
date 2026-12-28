@@ -106,6 +106,56 @@ func TestStartupTaskParentPathKeepsHistoricalInstalledGuard(t *testing.T) {
 	}
 }
 
+func TestStartupLegacyEnableNeverReachesTaskOrWritesCopy(t *testing.T) {
+	root := t.TempDir()
+	base := filepath.Join(root, appUpdatePortableAnchor)
+	old := appUpdateScheduledCopy(base)
+	if e := os.MkdirAll(filepath.Dir(old), 0700); e != nil {
+		t.Fatal(e)
+	}
+	sentinel := []byte("legacy runner: preserve but never re-enable")
+	if e := os.WriteFile(old, sentinel, 0600); e != nil {
+		t.Fatal(e)
+	}
+	prev := ownExe
+	ownExe = old
+	t.Cleanup(func() { ownExe = prev })
+	// These calls deliberately cannot reach the real Task Scheduler: a
+	// legacy source/target must fail at the very first Go policy check.
+	for _, invoke := range []func() error{
+		func() error { _, e := startupEnableAction(base, old); return e },
+		func() error { return copyStartupExecutableFor(base, "legacy") },
+		func() error { return copyStartupExecutableFor(base, "portable") },
+		func() error { return startupWritePortableCopy(base, old, "", appUpdateTrust{}) },
+		func() error { return startupWritePortableCopy(base, protectedStartupCopy(base), "", appUpdateTrust{}) },
+	} {
+		if e := invoke(); !errors.Is(e, errStartupLegacyTarget) {
+			t.Fatalf("legacy source/target must fail before Scheduler or copy access: %v", e)
+		}
+	}
+	got, e := os.ReadFile(old)
+	if e != nil || !bytes.Equal(got, sentinel) {
+		t.Fatalf("legacy file changed: %v", e)
+	}
+	if _, e := os.Stat(filepath.Dir(protectedStartupCopy(base))); !os.IsNotExist(e) {
+		t.Fatalf("protected path should not be created by legacy source: %v", e)
+	}
+	for _, source := range []string{
+		old,
+		`\\?\` + old,
+		filepath.Join(root, "XProxy", "Portable", "startup", "XProxy.exe"),
+		filepath.Join(root, "XProxy", "App", appUpdateInstalledName),
+		filepath.Join(base, appUpdateInstalledName),
+	} {
+		if _, e := startupEnableAction(base, source); !errors.Is(e, errStartupLegacyTarget) {
+			t.Fatalf("historical path wrongly enabled: %s (%v)", source, e)
+		}
+	}
+	if kind, e := startupEnableAction(base, protectedStartupCopy(base)); e != nil || kind != "portable" {
+		t.Fatalf("current protected path should advance to receipt verification: %s %v", kind, e)
+	}
+}
+
 func TestStartupPortableTaskPathStableAcross042043044(t *testing.T) {
 	pf := `C:\Program Files`
 	want := filepath.Join(pf, "XProxyStartup", "startup", "XProxy.exe")
@@ -118,7 +168,7 @@ func TestStartupPortableTaskPathStableAcross042043044(t *testing.T) {
 		}
 	}
 	base := filepath.Join(pf, "XProxyApp")
-	for _, source := range []string{want, filepath.Join(base, appUpdateInstalledName), `C:\Users\fixture\XProxy.exe`} {
+	for _, source := range []string{want, `C:\Users\fixture\XProxy.exe`} {
 		if got := startupRequestedActionFor(base, source); got != "portable" {
 			t.Fatalf("wrong runtime mode: %s => %s", source, got)
 		}

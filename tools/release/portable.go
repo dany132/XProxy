@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"debug/buildinfo"
 	"debug/pe"
 	"encoding/hex"
 	"errors"
@@ -63,6 +64,17 @@ func portableExecutable(source string, data []byte, version string) (string, err
 			return "", fmt.Errorf("portable executable is missing the embedded notice: %s", name)
 		}
 	}
+	// The actual executable must independently meet the toolchain floor;
+	// publisher cannot accept an old compiler by merely using a new builder.
+	if releaseAtLeast(version, 45) {
+		info, err := buildinfo.Read(bytes.NewReader(data))
+		if err != nil {
+			return "", errors.New("portable executable has no readable Go build information")
+		}
+		if err := releaseCheckGoVersion(info.GoVersion); err != nil {
+			return "", err
+		}
+	}
 	digest := sha256.Sum256(data)
 	return hex.EncodeToString(digest[:]), nil
 }
@@ -106,6 +118,10 @@ func buildGitHubPortable(source, outDir, repo, goTool string, out io.Writer) err
 	}
 	if !releaseGitHubPortable(version) {
 		return errors.New("keyless portable build is only available from version 0.7.34")
+	}
+	goTool, err = releaseCheckedCompiler(goTool, s)
+	if err != nil {
+		return err
 	}
 	stage, err := os.MkdirTemp(parent, ".xproxy-release-")
 	if err != nil {
