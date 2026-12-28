@@ -181,7 +181,7 @@ func appSetupLauncherEntry(path string) bool {
 	if !strings.EqualFold(filepath.Base(path), appSetupUninstallLauncherName) {
 		return false
 	}
-	base, err := appSetupInstalledBasePath()
+	base, err := appUpdateBasePath()
 	return err == nil && strings.EqualFold(path, filepath.Join(base, appSetupUninstallLauncherName))
 }
 
@@ -189,7 +189,7 @@ func appSetupLauncherRun(args []string) error {
 	if len(args) != 0 {
 		return errors.New("Отдельный деинсталлятор XProxy не принимает параметры")
 	}
-	base, err := appSetupInstalledBasePath()
+	base, err := appUpdateBasePath()
 	if err != nil {
 		return err
 	}

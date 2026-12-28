@@ -5,7 +5,6 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
-	"debug/buildinfo"
 	"debug/pe"
 	"encoding/hex"
 	"errors"
@@ -19,14 +18,10 @@ import (
 	"strings"
 )
 
-// Keep 0.7.43's signed Setup contract historical. Never reinterpret its metadata.
-func releaseGitHubPortable(version string) bool {
-	return releaseAtLeast(version, 34) && (!releaseAtLeast(version, 43) || releaseAtLeast(version, 44))
-}
-
-const portableResetName = "XProxy-Reset.bat"
-
-func releaseHasPortableReset(version string) bool { return releaseAtLeast(version, 44) }
+// From 0.7.34 the sole public application asset is the portable GUI executable.
+// GitHub provides its SHA-256 digest; no release signing key, separate manifest,
+// Setup bundle or cleanup BAT is involved.
+func releaseGitHubPortable(version string) bool { return releaseAtLeast(version, 34) }
 
 var portableBuildDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
@@ -34,6 +29,10 @@ func releaseSourceVersion(source string) (string, error) {
 	b, err := releaseReadFile(source, "app_version.go", 8192)
 	if err != nil {
 		return "", err
+	}
+	// A local-only checkout must never enter the historical GitHub publisher.
+	if regexp.MustCompile(`(?m)^\s*const\s+appLocalManualRelease\s*=\s*true\b`).Match(b) {
+		return "", errors.New("local-only source; public release build/publish is prohibited")
 	}
 	ms := versionDeclaration.FindAllSubmatch(b, -1)
 	if len(ms) != 1 || !canonicalVersion.Match(ms[0][1]) {
@@ -62,17 +61,6 @@ func portableExecutable(source string, data []byte, version string) (string, err
 		b, err := releaseReadFile(source, name, 1<<20)
 		if err != nil || !bytes.Contains(data, b) {
 			return "", fmt.Errorf("portable executable is missing the embedded notice: %s", name)
-		}
-	}
-	// The actual executable must independently meet the toolchain floor;
-	// publisher cannot accept an old compiler by merely using a new builder.
-	if releaseAtLeast(version, 45) {
-		info, err := buildinfo.Read(bytes.NewReader(data))
-		if err != nil {
-			return "", errors.New("portable executable has no readable Go build information")
-		}
-		if err := releaseCheckGoVersion(info.GoVersion); err != nil {
-			return "", err
 		}
 	}
 	digest := sha256.Sum256(data)
@@ -119,10 +107,6 @@ func buildGitHubPortable(source, outDir, repo, goTool string, out io.Writer) err
 	if !releaseGitHubPortable(version) {
 		return errors.New("keyless portable build is only available from version 0.7.34")
 	}
-	goTool, err = releaseCheckedCompiler(goTool, s)
-	if err != nil {
-		return err
-	}
 	stage, err := os.MkdirTemp(parent, ".xproxy-release-")
 	if err != nil {
 		return err
@@ -146,16 +130,6 @@ func buildGitHubPortable(source, outDir, repo, goTool string, out io.Writer) err
 	digest, err := portableExecutable(s, data, version)
 	if err != nil {
 		return err
-	}
-	if releaseHasPortableReset(version) {
-		bat, err := portableResetBytes(version, digest)
-		if err != nil {
-			return err
-		}
-		if err := writeNew(filepath.Join(stage, portableResetName), bat); err != nil {
-			return err
-		}
-		fmt.Fprintf(out, "Manual reset: %s (%d bytes, SHA-256 %x)\n", portableResetName, len(bat), sha256.Sum256(bat))
 	}
 	after, err := stagedBlobs(s)
 	if err != nil || !maps.Equal(before, after) {
@@ -207,17 +181,8 @@ func portableReleasePlan(source, dist, commit, notes, expectedSHA string) (relea
 	}
 	name := assetName(version)
 	entries, err := os.ReadDir(d)
-	want := map[string]bool{name: true}
-	if releaseHasPortableReset(version) {
-		want[portableResetName] = true
-	}
-	if err != nil || len(entries) != len(want) {
-		return plan, errors.New("incorrect portable release inventory")
-	}
-	for _, e := range entries {
-		if !want[e.Name()] || !e.Type().IsRegular() {
-			return plan, errors.New("unexpected or non-regular portable release asset")
-		}
+	if err != nil || len(entries) != 1 || entries[0].Name() != name || !entries[0].Type().IsRegular() {
+		return plan, errors.New("portable release must contain exactly the versioned XProxy EXE and no other assets")
 	}
 	data, err := releaseReadFile(d, name, maxExeSize)
 	if err != nil {
@@ -231,17 +196,9 @@ func portableReleasePlan(source, dist, commit, notes, expectedSHA string) (relea
 		return plan, errors.New("portable executable SHA-256 differs from the audited build")
 	}
 	plan = releasePlan{
-		tag: "v" + version, commit: commit, title: "XProxy " + version,
+		tag: "v" + version, commit: commit, title: "XProxy " + version + " · Windows x64",
 		preview: strings.Contains(version, "-preview."),
 		files:   []releaseFile{{name: name, data: data, digest: "sha256:" + digest}},
-	}
-	if releaseHasPortableReset(version) {
-		actual, err := releaseReadFile(d, portableResetName, 64<<10)
-		expected, genErr := portableResetBytes(version, expectedSHA)
-		if err != nil || genErr != nil || !bytes.Equal(actual, expected) {
-			return releasePlan{}, errors.New("reset BAT differs from the release template bound to the audited EXE")
-		}
-		plan.files = append(plan.files, releaseFile{name: portableResetName, data: actual, digest: fmt.Sprintf("sha256:%x", sha256.Sum256(actual))})
 	}
 	return releasePlanWithNotes(plan, notes)
 }

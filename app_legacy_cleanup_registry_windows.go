@@ -291,12 +291,9 @@ func appLegacyCleanupReadRegistration(base string, installed bool) (appLegacyCle
 	return reg, nil
 }
 
-// .43 also shipped the signed Setup and created its exact ARP leaf with
-// inherited Windows ACLs. The same independently signed EXE anchor, exact
-// SID/ACL/identity and registration checks apply; portable releases do not.
 func appLegacyCleanupKnownStockRegistryVersion(version string) bool {
 	switch version {
-	case "0.7.21", "0.7.22", "0.7.23", "0.7.24", "0.7.25", "0.7.26", "0.7.27", "0.7.28", "0.7.29", "0.7.30", "0.7.31", "0.7.32", "0.7.33", "0.7.43":
+	case "0.7.21", "0.7.22", "0.7.23", "0.7.24", "0.7.25", "0.7.26", "0.7.27", "0.7.28", "0.7.29", "0.7.30", "0.7.31", "0.7.32", "0.7.33":
 		return true
 	default:
 		return false
@@ -311,7 +308,7 @@ func appLegacyCleanupHoldInstalledRegistrationAnchor(base string, expected appLe
 	if !appLegacyCleanupKnownStockRegistryVersion(expected.version) {
 		return nil, errLegacyCleanupRegistryACL
 	}
-	want, err := appSetupInstalledBasePath()
+	want, err := appUpdateBasePath()
 	if err != nil || !strings.EqualFold(base, want) || appUpdateProtectedDir(want, false) != nil {
 		return nil, errLegacyCleanupRegistryACL
 	}

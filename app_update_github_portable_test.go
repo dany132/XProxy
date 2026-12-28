@@ -171,10 +171,6 @@ func TestXProxyGitHubPortableVersionSelection(t *testing.T) {
 		{"duplicates", "0.7.34", "", []string{"0.7.35", "0.7.35"}, true},
 		{"older duplicate ignored", "0.7.34", "0.7.36", []string{"0.7.35", "0.7.36", "0.7.35"}, false},
 		{"legacy requires manual transition", "0.7.33", "", []string{"0.7.34"}, false},
-		{"portable before setup gap selects restored channel", "0.7.42", "0.7.44", []string{"0.7.44", "0.7.43", "0.7.45-preview.1"}, false},
-		{"deployed setup reader cannot consume portable release", "0.7.43", "", []string{"0.7.44"}, false},
-		{"future portable release, previous tag removed", "0.7.44", "0.8.0", []string{"0.8.0"}, false},
-		{"no signed-to-unsigned downgrade of 0.7.43", "0.7.42", "", []string{"0.7.43"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var entries []appGitHubRelease
@@ -196,7 +192,7 @@ func TestXProxyGitHubPortableVersionSelection(t *testing.T) {
 			}
 		})
 	}
-	for _, version := range []string{"0.7.31", "0.7.32", "0.7.33", "0.7.43-preview.1", "0.7.43"} {
+	for _, version := range []string{"0.7.31", "0.7.32", "0.7.33"} {
 		if appReleaseIsGitHubPortable(version) || !appUpdateRequiresSetup(version) {
 			t.Fatalf("historical Setup compatibility lost: %s", version)
 		}

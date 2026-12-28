@@ -95,12 +95,12 @@ type appRelease struct {
 	setupSignature      []byte
 }
 
-// The 0.7.43 family was published as signed Setup only. Never reinterpret its
-// installed receipts as unsigned portable proofs. 0.7.34-42 and 0.7.44 onward
-// are verified raw portable EXEs (including previews of those families).
+// All releases starting with the 0.7.34 version family are standalone portable
+// executables, not Setup bundles. Keep the historical distinction for legacy
+// release readers and migration fixtures.
 func appReleaseIsGitHubPortable(version string) bool {
 	v, ok := parseAppReleaseVersion(version)
-	return ok && slices.Compare(v[:3], []int{0, 7, 34}) >= 0 && slices.Compare(v[:3], []int{0, 7, 43}) != 0
+	return ok && slices.Compare(v[:3], []int{0, 7, 34}) >= 0
 }
 
 func appUpdateRequiresSetup(version string) bool {
@@ -374,6 +374,135 @@ func validAppUpdateOrigin(u *url.URL) bool {
 		return true
 	}
 	return false
+}
+
+var errAppManualRelease = errors.New("В локальной версии XProxy обновление приложения выполняется вручную: скачайте новый EXE отдельно. Автоматическое скачивание и замена отключены")
+
+// The application's own releases are separate from the generic HTTPS reader
+// also used for explicitly requested, independently pinned component packages.
+// Enforce the local manual-only policy even if a future caller forgets the UI
+// or timer guard. Tests can still inject a private, synthetic HTTP transport.
+type appManualReleaseTransport struct{}
+
+func (appManualReleaseTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errAppManualRelease
+}
+
+const appManualReleaseRepo = "dany132/XProxy"
+const appManualReleaseListURL = "https://api.github.com/repos/" + appManualReleaseRepo + "/releases?per_page=30"
+
+// The only allowed application network operation in the local edition is a
+// user-initiated read of this exact metadata endpoint. Do not fetch a package,
+// current-release proof, detached signature, arbitrary URL or redirect.
+type appManualMetadataTransport struct{ metadata http.RoundTripper }
+
+func (t appManualMetadataTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil || req.Method != http.MethodGet ||
+		req.URL.String() != appManualReleaseListURL || (req.Host != "" && req.Host != "api.github.com") || req.Body != nil ||
+		req.Header.Get("Authorization") != "" || req.Header.Get("Cookie") != "" || t.metadata == nil {
+		return nil, errAppManualRelease
+	}
+	return t.metadata.RoundTrip(req)
+}
+
+func appManualMetadataClient() *http.Client {
+	c := appUpdateClient()
+	c.Transport = appManualMetadataTransport{c.Transport}
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return c
+}
+
+// A manual offer exposes only a version and a validated release-page tag.
+// It cannot be passed to the historical package downloader/installer.
+type manualAppReleaseOffer struct {
+	Version string
+	tag     string
+}
+
+func manualAppReleaseAssetName(version string) string { return "XProxy-" + version + ".exe" }
+
+func checkManualAppRelease(ctx context.Context, c *http.Client, current string) (*manualAppReleaseOffer, error) {
+	if _, ok := parseAppReleaseVersion(current); !ok {
+		return nil, errors.New("Не удалось определить текущую версию XProxy")
+	}
+	var raw bytes.Buffer
+	if err := appUpdateRequest(ctx, c, appManualReleaseListURL, &raw, 2<<20); err != nil {
+		return nil, err
+	}
+	var releases []appGitHubRelease
+	if err := json.Unmarshal(raw.Bytes(), &releases); err != nil {
+		return nil, errors.New("Не удалось прочитать список выпусков")
+	}
+	latest := current
+	var chosen *appGitHubRelease
+	duplicate := false
+	for i := range releases {
+		r := &releases[i]
+		version := strings.TrimPrefix(r.Tag, "v")
+		v, ok := parseAppReleaseVersion(version)
+		if !ok || r.Tag != "v"+version || v[3] != 1_000_000_000 || r.Draft || r.Prerelease || !appIsNewer(version, current) {
+			continue
+		}
+		if version == latest && chosen != nil {
+			duplicate = true
+		} else if appIsNewer(version, latest) {
+			latest, chosen, duplicate = version, r, false
+		}
+	}
+	if chosen == nil {
+		return nil, nil
+	}
+	// The manual asset name is deliberately different from the one consumed
+	// by previously published automatic updaters. Never treat a legacy
+	// -x64/Setup alias as a manual offer, and never fall back to a lower tag.
+	name := manualAppReleaseAssetName(latest)
+	var selected appGitHubAsset
+	count := 0
+	for _, a := range chosen.Assets {
+		if a.Name == name {
+			selected = a
+			count++
+		} else if strings.HasSuffix(strings.ToLower(a.Name), ".exe") {
+			return nil, errors.New("Не подтверждён переносной выпуск только для ручного обновления XProxy")
+		}
+	}
+	if duplicate || count != 1 || selected.State != "uploaded" ||
+		selected.Size < 1024 || selected.Size > appUpdateMaxBinary ||
+		selected.BrowserDownloadURL != appDownloadURL(appUpdateTrust{repo: appManualReleaseRepo}, chosen.Tag, name) ||
+		!strings.HasPrefix(selected.Digest, "sha256:") || !appUpdateDigestPattern.MatchString(strings.TrimPrefix(selected.Digest, "sha256:")) {
+		return nil, errors.New("Не подтверждён файл ручного обновления XProxy и его контрольная сумма")
+	}
+	return &manualAppReleaseOffer{Version: latest, tag: chosen.Tag}, nil
+}
+
+func manualAppReleaseMessage(r *manualAppReleaseOffer, err error) string {
+	if err != nil {
+		return "Не удалось проверить наличие новой версии XProxy: " + err.Error() + ". Файлы не скачивались."
+	}
+	if r == nil {
+		return "Более новой стабильной версии XProxy на официальном GitHub нет. Проверка завершена; файлы не скачивались."
+	}
+	v, valid := parseAppReleaseVersion(r.Version)
+	if !valid || v[3] != 1_000_000_000 || !appIsNewer(r.Version, appVersion) || r.tag != "v"+r.Version {
+		return "Не удалось подтвердить новую стабильную версию XProxy. Файлы не скачивались."
+	}
+	return "Доступна версия XProxy " + r.Version + ". Для обновления скачайте новый переносной EXE вручную. Программа не будет скачивать или заменять файлы автоматически.\n\nhttps://github.com/" + appManualReleaseRepo + "/releases/tag/" + r.tag
+}
+
+func appReleaseClient() *http.Client {
+	c := appUpdateClient()
+	if appLocalManualRelease {
+		c.Transport = appManualReleaseTransport{}
+	}
+	return c
+}
+
+func appReleaseBinaryClient() *http.Client {
+	c := appUpdateBinaryClient()
+	if appLocalManualRelease {
+		c.Transport = appManualReleaseTransport{}
+	}
+	return c
 }
 
 func appUpdateClient() *http.Client {

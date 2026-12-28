@@ -22,6 +22,7 @@ const (
 	settingsProfilePreviousLeaf     = "profiles.previous.dpapi"
 	settingsPreferencesPreviousLeaf = "preferences.previous.dpapi"
 	settingsPreUpdateLeaf           = "settings.pre-update.dpapi"
+	settingsManualArchiveLeaf       = "settings.pre-update.manual-archive.dpapi"
 	settingsVersionLeaf             = "settings.version.dpapi"
 	settingsProfileRejectedLeaf     = "profiles.rejected.dpapi"
 	settingsPreferencesRejectedLeaf = "preferences.rejected.dpapi"
@@ -283,42 +284,54 @@ func unprotectLocalSettings(raw localSettingsRaw, value any) error {
 }
 
 func readSettingsSnapshot(root, sid string) (settingsSnapshot, bool, error) {
-	var s settingsSnapshot
 	raw, err := localSettingsRead(root, settingsPreUpdateLeaf, settingsMaxSnapshot)
 	if err != nil || !raw.Present {
-		return s, raw.Present, err
+		return settingsSnapshot{}, raw.Present, err
 	}
+	s, err := decodeSettingsSnapshot(raw, sid)
+	return s, true, err
+}
+
+// Decode the exact captured encrypted file; manual archival must use the
+// very same bytes whose SID, format, version and embedded pair were verified.
+func decodeSettingsSnapshot(raw localSettingsRaw, sid string) (settingsSnapshot, error) {
+	var s settingsSnapshot
 	if err := unprotectLocalSettings(raw, &s); err != nil {
-		return s, true, err
+		return s, err
 	}
 	if s.Format != 1 || s.SID != sid || !appUpdateVersionPattern.MatchString(s.Version) ||
 		!appUpdateVersionPattern.MatchString(s.NextVersion) ||
 		(!s.Files.Profiles.Present && len(s.Files.Profiles.Data) != 0) ||
 		(!s.Files.Preferences.Present && len(s.Files.Preferences.Data) != 0) {
-		return settingsSnapshot{}, true, errSettingsBackup
+		return settingsSnapshot{}, errSettingsBackup
 	}
 	if _, err := decodeLocalProfile(s.Files.Profiles); err != nil {
-		return settingsSnapshot{}, true, errSettingsBackup
+		return settingsSnapshot{}, errSettingsBackup
 	}
 	if _, err := decodeLocalPrefs(s.Files.Preferences, preferences{}); err != nil {
-		return settingsSnapshot{}, true, errSettingsBackup
+		return settingsSnapshot{}, errSettingsBackup
 	}
-	return s, true, nil
+	return s, nil
 }
 
 func readSettingsVersion(root, sid string) (settingsVersionMarker, bool, error) {
-	var m settingsVersionMarker
 	raw, err := localSettingsRead(root, settingsVersionLeaf, settingsMaxSnapshot)
 	if err != nil || !raw.Present {
-		return m, raw.Present, err
+		return settingsVersionMarker{}, raw.Present, err
 	}
+	m, err := decodeSettingsVersion(raw, sid)
+	return m, true, err
+}
+
+func decodeSettingsVersion(raw localSettingsRaw, sid string) (settingsVersionMarker, error) {
+	var m settingsVersionMarker
 	if err := unprotectLocalSettings(raw, &m); err != nil {
-		return m, true, err
+		return m, err
 	}
 	if m.Format != 1 || m.SID != sid || !appUpdateVersionPattern.MatchString(m.Version) {
-		return settingsVersionMarker{}, true, errSettingsBackup
+		return settingsVersionMarker{}, errSettingsBackup
 	}
-	return m, true, nil
+	return m, nil
 }
 
 func localSettingsPreviousLeaf(profile bool) string {
@@ -394,6 +407,21 @@ func localSettingsMissingKnown(root, sid string, profile bool) error {
 	}
 	if exists && (profile && m.HadProfiles || !profile && m.HadPreferences) {
 		return errSettingsBackupPresent
+	}
+	// The manual handoff archive is recovery evidence too. Its presence
+	// must never allow a missing known primary to be treated as new.
+	archived, err := localSettingsRead(root, settingsManualArchiveLeaf, settingsMaxSnapshot)
+	if err != nil {
+		return errSettingsBackup
+	}
+	if archived.Present {
+		s, err := decodeSettingsSnapshot(archived, sid)
+		if err != nil {
+			return errSettingsBackup
+		}
+		if profile && s.Files.Profiles.Present || !profile && s.Files.Preferences.Present {
+			return errSettingsBackupPresent
+		}
 	}
 	return nil
 }
@@ -640,7 +668,11 @@ func checkpointSettingsOnLaunchMode(readOnlyOnMetadataError bool) (*settingsRead
 		return nil, err
 	}
 	root := localDir()
-	err = checkpointSettingsPairLocked(root, sid, p)
+	if appLocalManualRelease && readOnlyOnMetadataError {
+		err = checkpointManualSettingsPairLocked(root, sid, p, manualSettingsIdle)
+	} else {
+		err = checkpointSettingsPairLocked(root, sid, p)
+	}
 	if err == nil || !readOnlyOnMetadataError || !p.Profiles.Present {
 		return nil, err
 	}
@@ -660,6 +692,245 @@ func checkpointSettingsOnLaunchMode(readOnlyOnMetadataError bool) (*settingsRead
 	return &settingsReadOnlySnapshot{profile: profile, prefs: prefs}, err
 }
 
+// A local manual launch is not an authenticated updater handoff. A pending
+// snapshot for an abandoned download is evidence, not an instruction to roll
+// back a healthy current profile. A disagreement for this exact target still
+// needs proof or the user's explicit choice. The strict updater path above
+// never calls this branch.
+var errSettingsManualPendingRecovery = errors.New("обнаружено незавершённое восстановление XProxy; сначала запустите прежнюю версию, завершите восстановление и выйдите")
+var errSettingsManualArchive = errors.New("не удалось сохранить прежнюю проверенную копию настроек; существующая копия не изменена")
+
+type manualSettingsChoice struct {
+	root, sid         string
+	primary           localSettingsPair
+	version, snapshot localSettingsRevision
+}
+
+func (c *manualSettingsChoice) Error() string {
+	return "найдена незавершённая попытка обновления, её копия отличается от текущих проверенных настроек"
+}
+
+func (c *manualSettingsChoice) Unwrap() error { return errSettingsUnexpectedChange }
+
+// Recheck the protected runtime, as well as local recovery. Merely not
+// seeing a journal when the workspace has not been authenticated is not
+// evidence of absence.
+func manualSettingsIdle() bool {
+	if active != nil || hasBrowserProxyJournal() || browserProxyShuttingDown.Load() {
+		return false
+	}
+	ready, err := checkRuntimeWorkspace(false)
+	return err == nil && (!ready || !hasJournal() && !anyFilterComponentUpdatePending())
+}
+
+func manualSettingsProofLocked(root, sid string, p localSettingsPair, version, snapshot localSettingsRevision, allowBlocked bool) (localSettingsRaw, localSettingsRaw, error) {
+	var zero localSettingsRaw
+	currentSID, currentRoot, err := verifiedStateIdentity()
+	actualSID, sidErr := localSettingsSID()
+	g := localSettingsGuardFor(root)
+	if err != nil || sidErr != nil || currentSID != sid || actualSID != sid ||
+		!strings.EqualFold(currentRoot, root) || !strings.EqualFold(localDir(), root) ||
+		g == nil || g.sid != sid || g.blocked && !allowBlocked ||
+		g.profiles != p.Profiles.revision() || g.preferences != p.Preferences.revision() {
+		return zero, zero, errSettingsUnexpectedChange
+	}
+	fresh, err := readLocalSettingsPair(root, sid)
+	if err != nil || !localSettingsPairsEqual(fresh, p) {
+		g.blocked = true
+		return zero, zero, errSettingsUnexpectedChange
+	}
+	v, e1 := localSettingsRead(root, settingsVersionLeaf, settingsMaxSnapshot)
+	s, e2 := localSettingsRead(root, settingsPreUpdateLeaf, settingsMaxSnapshot)
+	if e1 != nil || e2 != nil || v.revision() != version || s.revision() != snapshot {
+		g.blocked = true
+		return zero, zero, errSettingsUnexpectedChange
+	}
+	return v, s, nil
+}
+
+// Preserve exactly one bounded DPAPI snapshot. There is no overwrite of an
+// existing archive, even if a different file appeared during creation.
+func preserveManualSettingsArchive(root, sid string, old localSettingsRaw) error {
+	if !old.Present || len(old.Data) == 0 || len(old.Data) > settingsMaxSnapshot {
+		return errSettingsManualArchive
+	}
+	if _, err := decodeSettingsSnapshot(old, sid); err != nil {
+		return errSettingsManualArchive
+	}
+	have, err := localSettingsRead(root, settingsManualArchiveLeaf, settingsMaxSnapshot)
+	if err != nil {
+		return errSettingsManualArchive
+	}
+	if have.Present {
+		if bytes.Equal(have.Data, old.Data) {
+			return nil // interrupted retry; preserve the already verified copy
+		}
+		return errSettingsManualArchive
+	}
+	// The app's pinned, authenticated profile directory is held for the
+	// entire operation. Verify ownership again at the actual write boundary.
+	h, _, closeRoot, err := appFullUninstallCoreOpenAccess(root, true, false, true, false)
+	if err != nil {
+		return errSettingsManualArchive
+	}
+	defer closeRoot()
+	if appLegacyCleanupProfileOwner(h, sid) != nil {
+		return errSettingsManualArchive
+	}
+	f, err := os.CreateTemp(root, ".xproxy-manual-backup-*")
+	if err != nil {
+		return errSettingsManualArchive
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	n, writeErr := f.Write(old.Data)
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if writeErr != nil || n != len(old.Data) || syncErr != nil || closeErr != nil {
+		return errSettingsManualArchive
+	}
+	// Write-through, no cross-volume fallback, and without REPLACE_EXISTING.
+	if err := appUpdateMove(tmp, filepath.Join(root, settingsManualArchiveLeaf), false); err != nil {
+		// A previous attempt may already have completed. Read it below;
+		// never retry with replace=true.
+	}
+	have, err = localSettingsRead(root, settingsManualArchiveLeaf, settingsMaxSnapshot)
+	if err != nil || !have.Present || !bytes.Equal(have.Data, old.Data) {
+		return errSettingsManualArchive
+	}
+	return nil
+}
+
+// Finish the normal version checkpoint using a still-unchanged current pair.
+// The pre-update snapshot is archived first; a crash between archive and
+// replacement is a safe identical-copy retry. A crash after replacement is
+// the ordinary exact-current-target snapshot path on next launch.
+func finishManualSettingsCheckpointLocked(c *manualSettingsChoice, allowBlocked bool, idle func() bool) error {
+	if idle == nil || !idle() {
+		return errSettingsManualPendingRecovery
+	}
+	v, old, err := manualSettingsProofLocked(c.root, c.sid, c.primary, c.version, c.snapshot, allowBlocked)
+	if err != nil {
+		return err
+	}
+	m, err := decodeSettingsVersion(v, c.sid)
+	if err != nil || !old.Present {
+		return errSettingsBackup
+	}
+	if err := preserveManualSettingsArchive(c.root, c.sid, old); err != nil {
+		return err
+	}
+	if !idle() {
+		return errSettingsManualPendingRecovery
+	}
+	if _, _, err := manualSettingsProofLocked(c.root, c.sid, c.primary, c.version, c.snapshot, allowBlocked); err != nil {
+		return err
+	}
+	if err := writeSettingsSnapshot(c.root, c.sid, m.Version, appVersion, c.primary); err != nil {
+		return err
+	}
+	// The primary still must match the captured guard. Re-read the new
+	// metadata too before publishing the version marker.
+	fresh, err := localSettingsRead(c.root, settingsPreUpdateLeaf, settingsMaxSnapshot)
+	if err != nil {
+		return errSettingsBackup
+	}
+	s, err := decodeSettingsSnapshot(fresh, c.sid)
+	if err != nil || s.Version != m.Version || s.NextVersion != appVersion || !localSettingsPairsEqual(s.Files, c.primary) {
+		return errSettingsBackup
+	}
+	if _, _, err := manualSettingsProofLocked(c.root, c.sid, c.primary, c.version, fresh.revision(), allowBlocked); err != nil {
+		return err
+	}
+	if !idle() {
+		return errSettingsManualPendingRecovery
+	}
+	if err := commitSettingsVersionLocked(c.root, c.sid, c.primary); err != nil {
+		return err
+	}
+	// Only the confirmed manual transition may lift the read-only guard.
+	p, err := readLocalSettingsPair(c.root, c.sid)
+	if err != nil || !localSettingsPairsEqual(p, c.primary) {
+		return errSettingsUnexpectedChange
+	}
+	return nil
+}
+
+func checkpointManualSettingsPairLocked(root, sid string, p localSettingsPair, idle func() bool) error {
+	v, err := localSettingsRead(root, settingsVersionLeaf, settingsMaxSnapshot)
+	if err != nil {
+		return errSettingsBackup
+	}
+	var m settingsVersionMarker
+	if v.Present {
+		m, err = decodeSettingsVersion(v, sid)
+		if err != nil {
+			return errSettingsBackup
+		}
+		if m.Version == appVersion {
+			return nil
+		}
+	}
+	raw, err := localSettingsRead(root, settingsPreUpdateLeaf, settingsMaxSnapshot)
+	if err != nil {
+		return errSettingsBackup
+	}
+	if !raw.Present {
+		return checkpointSettingsPairLocked(root, sid, p)
+	}
+	s, err := decodeSettingsSnapshot(raw, sid)
+	if err != nil {
+		return errSettingsBackup
+	}
+	if s.NextVersion == appVersion && localSettingsPairsEqual(s.Files, p) {
+		// Also covers the successful snapshot write before a power loss
+		// that interrupted the final version marker commit.
+		return checkpointSettingsPairLocked(root, sid, p)
+	}
+	if v.Present && s.NextVersion == m.Version {
+		// An already committed ordinary checkpoint is not a stale handoff.
+		return checkpointSettingsPairLocked(root, sid, p)
+	}
+	// Unrelated stale target without authenticated version metadata is not
+	// sufficient proof that this is a coherent previous-version transition.
+	if !v.Present || !p.Profiles.Present {
+		return errSettingsUnexpectedChange
+	}
+	if idle == nil || !idle() {
+		return errSettingsManualPendingRecovery
+	}
+	c := &manualSettingsChoice{root: root, sid: sid, primary: p, version: v.revision(), snapshot: raw.revision()}
+	if _, _, err := manualSettingsProofLocked(root, sid, p, c.version, c.snapshot, false); err != nil {
+		return err
+	}
+	if !localSettingsPairsEqual(s.Files, p) {
+		return c
+	}
+	return finishManualSettingsCheckpointLocked(c, false, idle)
+}
+
+// Called by the ordinary GUI launch after a single explicit user decision;
+// no prompt is shown while the profile guard mutex is held.
+func acceptManualSettingsChoice(choice *manualSettingsChoice) error {
+	localSettingsMu.Lock()
+	defer localSettingsMu.Unlock()
+	return acceptManualSettingsChoiceLocked(choice, manualSettingsIdle)
+}
+
+func acceptManualSettingsChoiceLocked(c *manualSettingsChoice, idle func() bool) error {
+	if !appLocalManualRelease || c == nil {
+		return errSettingsUnexpectedChange
+	}
+	g := localSettingsGuardFor(c.root)
+	if g == nil || !g.blocked {
+		return errSettingsUnexpectedChange
+	}
+	if err := finishManualSettingsCheckpointLocked(c, true, idle); err != nil {
+		return err
+	}
+	g.blocked = false
+	return nil
+}
 func checkpointSettingsPairLocked(root, sid string, p localSettingsPair) error {
 	m, exists, err := readSettingsVersion(root, sid)
 	if err != nil {

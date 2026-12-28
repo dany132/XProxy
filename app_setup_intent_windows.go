@@ -174,10 +174,7 @@ func appSetupClearRemovalIntent(base string) error {
 }
 
 func appSetupRecoverRemovalLaunch(exe string) bool {
-	if appReleaseIsGitHubPortable(appVersion) {
-		return false // Never resume an installed product's pending removal.
-	}
-	base, err := appSetupInstalledBasePath()
+	base, err := appUpdateBasePath()
 	if err != nil || !strings.EqualFold(exe, filepath.Join(base, appUpdateInstalledName)) || appUpdateProtectedDir(base, false) != nil {
 		return false
 	}

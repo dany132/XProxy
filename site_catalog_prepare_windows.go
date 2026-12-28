@@ -197,7 +197,13 @@ func prepareSiteCatalogs(ctx context.Context) preparedSiteCatalogs {
 	if _, _, selected := selectedCoreUpdate(); selected {
 		return preparedSiteCatalogs{err: fmt.Errorf("Каталоги выбранного обновления Xray недоступны. Верните встроенный Xray в настройках или переустановите обновление ядра.")}
 	}
-	if e := ensureXrayContext(ctx); e != nil {
+	ensure := ensureXrayContext
+	if appLocalManualRelease {
+		// The catalog editor was explicitly opened. Repair the pinned assets
+		// if needed now that the ordinary launch no longer downloads them.
+		ensure = portableCore
+	}
+	if e := ensure(ctx); e != nil {
 		return preparedSiteCatalogs{err: e}
 	}
 	if e := ctx.Err(); e != nil {

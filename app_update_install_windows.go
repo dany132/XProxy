@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	appUpdateInstalledDir  = "App"
+	appUpdateInstalledDir  = "XProxyApp"
 	appUpdateInstalledName = "XProxy.exe"
 	appUpdateStagedName    = "payload.exe"
 	appUpdateSetupPartial  = "setup.download"
@@ -55,31 +55,7 @@ func appUpdatePathCheck(p string, dir bool) error {
 	return nil
 }
 
-const appUpdatePortableAnchor = "XProxyApp"
-
-// The 0.7.34-42 updaters stage their successor in the protected cache beside
-// this anchor. It is not created and does not become an installed app. Never
-// derive the portable namespace from an installer registry key or environment.
 func appUpdateBasePath() (string, error) {
-	if !appReleaseIsGitHubPortable(appVersion) {
-		return appSetupInstalledBasePath()
-	}
-	pf, err := appUpdateNativeProgramFiles()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(pf, appUpdatePortableAnchor), nil
-}
-
-func defaultBase043() (string, error) {
-	pf, err := appUpdateNativeProgramFiles()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(pf, "XProxy", appUpdateInstalledDir), nil
-}
-
-func appUpdateNativeProgramFiles() (string, error) {
 	// FOLDERID_ProgramFilesX64. Do not trust inherited environment variables
 	// for any directory from which the elevated updater executes code.
 	id := syscall.GUID{Data1: 0x6d809377, Data2: 0x6af0, Data3: 0x444b, Data4: [8]byte{0x89, 0x57, 0xa3, 0x77, 0x3f, 0x02, 0x20, 0x0e}}
@@ -114,17 +90,14 @@ func appUpdateNativeProgramFiles() (string, error) {
 			break
 		}
 	}
-	return s, nil
+	return filepath.Join(s, appUpdateInstalledDir), nil
 }
 
 // Keep the existing Task Scheduler command stable. Once the scheduled copy is
 // update-aware, it forwards its requested startup mode to the actual updater
 // target. An arbitrary portable EXE cannot forward with elevated permissions.
 func appUpdateScheduledCopy(base string) string {
-	if strings.EqualFold(filepath.Base(base), appUpdatePortableAnchor) {
-		return filepath.Join(filepath.Dir(base), "XProxy", "startup", "XProxy.exe")
-	}
-	return filepath.Join(filepath.Dir(base), "startup", "XProxy.exe")
+	return filepath.Join(filepath.Dir(base), "XProxy", "startup", "XProxy.exe")
 }
 
 func forwardAppUpdateStartup() bool {
@@ -350,6 +323,9 @@ func makeAppUpdateStageDirWith(base string, create func(string) error) (string, 
 }
 
 func createAppUpdateStage(ctx context.Context, trust appUpdateTrust, r appRelease, progress func(int64), verifying func()) (string, string, error) {
+	if appLocalManualRelease {
+		return "", "", errAppManualRelease
+	}
 	base, err := appUpdateBasePath()
 	if err != nil {
 		return "", "", err
@@ -411,7 +387,7 @@ func createAppUpdateStage(ctx context.Context, trust appUpdateTrust, r appReleas
 
 func downloadAppUpdatePayload(ctx context.Context, path string, trust appUpdateTrust, r appRelease, progress func(int64), verifying func()) error {
 	if appUpdateRequiresSetup(r.Version) {
-		return stageAppUpdateFromSetup(ctx, appUpdateBinaryClient(), path, trust, r, progress, verifying)
+		return stageAppUpdateFromSetup(ctx, appReleaseBinaryClient(), path, trust, r, progress, verifying)
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	if err != nil {
@@ -495,7 +471,7 @@ func receiveAppUpdatePayload(ctx context.Context, f *os.File, trust appUpdateTru
 	if appUpdateRequiresSetup(r.Version) {
 		return errAppUpdateSetupRequired
 	}
-	err := appUpdateBinaryRequest(ctx, appUpdateBinaryClient(), appDownloadURL(trust, r.tag, r.Asset), f, r.Size, appUpdateBinaryIdle, progress)
+	err := appUpdateBinaryRequest(ctx, appReleaseBinaryClient(), appDownloadURL(trust, r.tag, r.Asset), f, r.Size, appUpdateBinaryIdle, progress)
 	if err == nil && verifying != nil {
 		verifying()
 	}
@@ -784,7 +760,26 @@ func appendAppUpdateIntegrityHandle(args []string, handles []syscall.Handle, h s
 	return append(args, appUpdateIntegrityMarker, strconv.FormatUint(uint64(h), 10)), append(handles, h)
 }
 
+// The local portable program has no worker/installer/uninstaller command
+// line. Do not query old installer registration or interpret path-based
+// launcher receipts. Ordinary launch and the explicitly secured --startup
+// route remain separate. The reserved --xproxy-* namespace is retired.
+func localManualObsoleteInvocation(exe, distribution string, args []string) bool {
+	if distribution != "" || strings.EqualFold(filepath.Base(exe), appSetupUninstallLauncherName) {
+		return true
+	}
+	for _, arg := range args {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(arg)), "--xproxy-") {
+			return true
+		}
+	}
+	return false
+}
+
 func runAppUpdateInstaller(args []string) error {
+	if appLocalManualRelease {
+		return errAppManualRelease
+	}
 	if len(args) >= 3 && args[2] == appUpdatePortableAutoMode {
 		return runAppUpdatePortableInstaller(args)
 	}
@@ -1002,6 +997,12 @@ func finishAppUpdateRestart(dest, prior string, existing, ready, exited bool, er
 }
 
 func appUpdateRestartHandle(args []string) (h syscall.Handle, resume appUpdateResume, intended bool) {
+	if appLocalManualRelease {
+		if len(args) > 0 && (args[0] == appUpdatePortableRestartMode || args[0] == appUpdateReadyMode) {
+			appUpdateRestartProtocolError = errAppManualRelease
+		}
+		return 0, resume, false
+	}
 	if len(args) > 0 && args[0] == appUpdatePortableRestartMode {
 		return appUpdatePortableRestartHandle(args)
 	}

@@ -327,7 +327,7 @@ func appSetupMatchHistoricalProof(trust appUpdateTrust, proofs []appSetupProof, 
 // The detached official pins substitute for a lost ARP/update receipt, not
 // for proof of path, file identity, ownership, or a valid newer offer.
 func appSetupHistoricalPriorVersion(base, dest string, trust appUpdateTrust) string {
-	known, err := appSetupInstalledBasePath()
+	known, err := appUpdateBasePath()
 	if err != nil || !strings.EqualFold(base, known) || !strings.EqualFold(dest, filepath.Join(known, appUpdateInstalledName)) ||
 		appUpdateProtectedDir(known, false) != nil || appSetupCheckExecutable(dest) != nil {
 		return ""
@@ -365,12 +365,7 @@ func appSetupIdleGuard(base string) (func(), error) {
 	close := func() { kernel.NewProc("CloseHandle").Call(h); closeSetup() }
 	// Do not change any sessions/configuration from Setup or another
 	// Windows account. Leave existing recovery to a normal XProxy launch.
-	standard, e := defaultBase043()
-	if e != nil {
-		close()
-		return nil, e
-	}
-	root := filepath.Dir(standard)
+	root := filepath.Join(filepath.Dir(base), "XProxy")
 	for _, path := range []string{filepath.Join(root, "session.json"), filterUpdateJournalPath(root), externalFilterJournal(root)} {
 		if _, err := os.Lstat(path); !os.IsNotExist(err) {
 			close()
@@ -988,7 +983,6 @@ type appSetupWizardInfo struct {
 }
 
 type appSetupWizardOptions struct {
-	Destination       string
 	StartMenuShortcut bool
 	DesktopShortcut   bool
 }
@@ -1058,9 +1052,6 @@ func appSetupMakeWizardInstall(path string, initial appReleaseManifest, info app
 		}
 		appSetupReportStage(report, appSetupStagePrepare)
 		base := info.Destination
-		if options.Destination != "" {
-			base = options.Destination
-		}
 		unlock, err := backend.idle(base)
 		if err != nil {
 			return result, err
@@ -1092,11 +1083,6 @@ func appSetupMakeWizardInstall(path string, initial appReleaseManifest, info app
 				warnings = append(warnings, "Ярлык на рабочем столе не создан. Существующие ярлыки не изменены.")
 			}
 		}
-		if actual, e := appSetupInstalledBasePath(); e == nil && base == actual && appSetupDistribution == "1" {
-			if err := finishUnified043(base); err != nil {
-				warnings = append(warnings, err.Error())
-			}
-		}
 		result.Warning = strings.Join(warnings, "\n\n")
 		return result, nil
 	}
@@ -1119,7 +1105,7 @@ func appSetupRun() error {
 	if !admin() {
 		return shellOpen("runas", path, "")
 	}
-	base, err := appSetupInstalledBasePath()
+	base, err := appUpdateBasePath()
 	if err != nil {
 		return err
 	}
@@ -1128,9 +1114,7 @@ func appSetupRun() error {
 	install := appSetupMakeWizardInstall(path, m, info, appSetupWizardBackend{
 		verify: appSetupReadPayload, idle: appSetupInstallIdleGuard,
 		install: func(base string, c setupbundle.Contents, m appReleaseManifest, options appSetupWizardOptions, report func(appSetupWizardStage)) error {
-			return installUnified043(base, func() error {
-				return appSetupInstallWithWizardOptions(base, c, m, appSetupWindowsStore(), options, report)
-			})
+			return appSetupInstallWithWizardOptions(base, c, m, appSetupWindowsStore(), options, report)
 		},
 		launcher: appSetupInstallLauncher, shortcut: appSetupWizardOwnedStartMenu,
 		desktopShortcut: appSetupCreateDesktopShortcut,
@@ -1140,7 +1124,7 @@ func appSetupRun() error {
 func appSetupBeginRemoval() error { return appSetupBeginRemovalMode(false) }
 
 func appSetupBeginRemovalMode(choose bool) (result error) {
-	base, err := appSetupInstalledBasePath()
+	base, err := appUpdateBasePath()
 	if err != nil {
 		return err
 	}
@@ -1436,7 +1420,7 @@ func appSetupFinishRemoval(args []string) error {
 	if !admin() || (len(args) != 4 && !full) {
 		return errors.New("недопустимый запуск удаления XProxy")
 	}
-	base, err := appSetupInstalledBasePath()
+	base, err := appUpdateBasePath()
 	if err != nil {
 		return err
 	}
@@ -1650,11 +1634,6 @@ func appSetupRemoveOwned(base, stage string, store appSetupStore) (bool, error) 
 // This gate is evaluated before main starts any GUI, initializes local data,
 // or queries/restores a network session.
 func appSetupDispatch(args []string) bool {
-	// Never enter setup, invoke the old uninstaller or interpret its worker
-	// arguments in a portable executable. Normal launches do not query HKLM.
-	if appReleaseIsGitHubPortable(appVersion) {
-		return len(args) > 0 && (args[0] == appSetupRemoveFlag || args[0] == appSetupChooseRemovalFlag || args[0] == appSetupRemoveWorker)
-	}
 	var run func() error
 	switch {
 	case appSetupDistribution == "1":
@@ -1674,232 +1653,4 @@ func appSetupDispatch(args []string) bool {
 		message(err.Error(), 0x10)
 	}
 	return true
-}
-
-func launchInstalled043(r appSetupWizardResult) error {
-	base, e := appSetupInstalledBasePath()
-	if e != nil || r.Executable != filepath.Join(base, appUpdateInstalledName) {
-		return errRuntimeWorkspaceUnsafe
-	}
-	unlock, e := holdConfirmedInstalledStartupExecutable(base, r.Executable)
-	if e != nil {
-		return e
-	}
-	defer unlock()
-	return shellOpen("open", r.Executable, "")
-}
-
-func installUnified043(base string, install func() error) error {
-	end := bindGUIRuntimeWorkspace()
-	defer func() { end(); guiRuntimeWorkspace = nil }()
-	if _, e := checkRuntimeWorkspace(true); e != nil {
-		if e = repairRuntimeWorkspaceWithConsent(func() bool { return true }); e != nil {
-			return e
-		}
-		if e = requireRuntimeWorkspace(); e != nil {
-			return e
-		}
-	}
-	standard, e := defaultBase043()
-	if e != nil {
-		return e
-	}
-	if !strings.EqualFold(base, standard) {
-		if e = prepareDestination043(base); e != nil {
-			return e
-		}
-	}
-	old := filepath.Join(filepath.Dir(filepath.Dir(standard)), "XProxyApp")
-	if _, e := os.Lstat(old); e == nil {
-		if v, err := appSetupOwnership(old); err == nil && v != "" {
-			if err = migrateInstalled043(old, base); err != nil {
-				return err
-			}
-		}
-	}
-	return install()
-}
-
-func migrateInstalled043(old, base string) error {
-	if err := appUpdateProtectedDir(old, false); err != nil {
-		return err
-	}
-	if _, err := appLegacyCleanupReadRegistration(old, true); err != nil {
-		return err
-	}
-	exe := filepath.Join(old, appUpdateInstalledName)
-	if _, err := appSetupVerifyInstalledFile(exe); err != nil {
-		return err
-	}
-	if _, err := os.Lstat(base); !os.IsNotExist(err) {
-		return errors.New("Обнаружены две установки XProxy. Профили сохранены.")
-	}
-	files, err := os.ReadDir(old)
-	if err != nil {
-		return err
-	}
-	for _, f := range files {
-		switch f.Name() {
-		case appUpdateInstalledName, appSetupUninstallLauncherName, appSetupUninstallLauncherProof, appSetupDesktopReceipt:
-			if !nonReparse(filepath.Join(old, f.Name()), false) {
-				return errRuntimeWorkspaceUnsafe
-			}
-		default:
-			return fmt.Errorf("Проверьте дополнительный файл в старой установке: %s", f.Name())
-		}
-	}
-	var key syscall.Handle
-	if err = syscall.RegOpenKeyEx(syscall.HKEY_LOCAL_MACHINE, utf(appSetupRegPath), 0, syscall.KEY_SET_VALUE|syscall.KEY_WOW64_64KEY, &key); err != nil {
-		return err
-	}
-	defer syscall.RegCloseKey(key)
-	write := func(dir string) error {
-		return errors.Join(appSetupSetString(key, "InstallLocation", dir), appSetupSetString(key, "DisplayIcon", filepath.Join(dir, appUpdateInstalledName)), appSetupSetString(key, "UninstallString", appSetupUninstallString(dir)))
-	}
-	if err = os.Rename(old, base); err != nil {
-		return err
-	}
-	if err = write(base); err != nil {
-		return errors.Join(err, write(old), os.Rename(base, old))
-	}
-	return nil
-}
-
-func finishUnified043(base string) error {
-	if _, e := appSetupVerifyInstalledFile(filepath.Join(base, appUpdateInstalledName)); e != nil {
-		return e
-	}
-	sid, e := startupUser()
-	if e != nil {
-		return e
-	}
-	status := appFullUninstallCoreReadStartup(sid)
-	if status.unknown || status.other {
-		return errors.New("Не удалось проверить все задания входа. Прежние файлы сохранены.")
-	}
-	if status.on {
-		if _, e = runStartupFrom043(sid, startupEnable, filepath.Join(base, appUpdateInstalledName)); e != nil {
-			return e
-		}
-	}
-	standard, e := defaultBase043()
-	if e != nil {
-		return e
-	}
-	pf := filepath.Dir(filepath.Dir(standard))
-	return retireFolders043(pf, appUpdateProtectedDir)
-}
-func retireFolders043(pf string, verify func(string, bool) error) error {
-	var warnings []error
-	for _, name := range []string{"XProxyStartup", "XProxyPortableDownloads", "XProxyApp"} {
-		root := filepath.Join(pf, name)
-		if _, e := os.Lstat(root); os.IsNotExist(e) {
-			continue
-		}
-		if e := verify(root, false); e != nil {
-			warnings = append(warnings, e)
-			continue
-		}
-		switch name {
-		case "XProxyStartup":
-			dir := filepath.Join(root, "startup")
-			if verify(dir, false) == nil {
-				for _, leaf := range []string{appUpdateInstalledName, startupPortableReceiptLeaf} {
-					p := filepath.Join(dir, leaf)
-					if nonReparse(p, false) {
-						_ = os.Remove(p)
-					}
-				}
-				_ = os.Remove(dir)
-			}
-		case "XProxyPortableDownloads":
-			files, _ := os.ReadDir(root)
-			for _, f := range files {
-				if f.IsDir() && appUpdateStagePattern.MatchString(f.Name()) {
-					appUpdateRemovePortableStageIn(root, filepath.Join(root, f.Name()), verify)
-				}
-			}
-		}
-		if e := os.Remove(root); e != nil {
-			warnings = append(warnings, fmt.Errorf("Остались файлы в %s", root))
-		}
-	}
-	return errors.Join(warnings...)
-}
-
-func appSetupInstalledBasePath() (string, error) {
-	standard, e := defaultBase043()
-	if e != nil {
-		return "", e
-	}
-	var h syscall.Handle
-	e = syscall.RegOpenKeyEx(syscall.HKEY_LOCAL_MACHINE, utf(appSetupRegPath), 0, syscall.KEY_QUERY_VALUE|syscall.KEY_WOW64_64KEY, &h)
-	if errors.Is(e, syscall.ERROR_FILE_NOT_FOUND) {
-		return standard, nil
-	}
-	if e != nil {
-		return "", e
-	}
-	defer syscall.RegCloseKey(h)
-	base, e := appSetupReadString(h, "InstallLocation")
-	if e != nil || strings.EqualFold(base, standard) || strings.EqualFold(base, filepath.Join(filepath.Dir(filepath.Dir(standard)), "XProxyApp")) {
-		return standard, nil
-	}
-	if _, e = appSetupOwnership(base); e != nil {
-		return "", e
-	}
-	if e = validateDestination043(base); e != nil {
-		return "", e
-	}
-	if e = appUpdateProtectedDir(filepath.Dir(base), false); e != nil {
-		return "", e
-	}
-	return base, nil
-}
-func validateDestination043(base string) error {
-	bad := errors.New("Выберите отдельную папку на локальном диске, например D:\\XProxy. Родительская папка должна быть защищена от подмены.")
-	dir := filepath.Dir(base)
-	if !appFullUninstallCorePathValid(base) || len(filepath.VolumeName(dir)) != 2 || filepath.Base(base) != "App" || filepath.Dir(dir) == dir || len(syscall.StringToUTF16(base)) > 180 || strings.ContainsAny(dir[2:], ":*?<>|") {
-		return bad
-	}
-	drive, _, _ := kernel.NewProc("GetDriveTypeW").Call(uintptr(unsafe.Pointer(utf(filepath.VolumeName(dir) + "\\"))))
-	if drive != 3 {
-		return bad
-	}
-	for p := filepath.Dir(dir); ; p = filepath.Dir(p) {
-		if !nonReparse(p, true) || appSetupCommonDirectoryACL(p, false) != nil {
-			return bad
-		}
-		if p == filepath.Dir(p) {
-			break
-		}
-	}
-	return nil
-}
-func prepareDestination043(base string) error {
-	if e := validateDestination043(base); e != nil {
-		return e
-	}
-	dir := filepath.Dir(base)
-	if e := appUpdateProtectedDir(dir, true); e != nil {
-		return errors.New("Укажите новую папку для установки XProxy. Права существующей папки не изменены.")
-	}
-	return nil
-}
-func finishOptions043(r appSetupWizardResult) error {
-
-	base, e := appSetupInstalledBasePath()
-	if e != nil || !strings.EqualFold(base, r.Destination) {
-		return errRuntimeWorkspaceUnsafe
-	}
-	end, e := appSetupIdleGuard(base)
-	if e != nil {
-		return e
-	}
-	defer end()
-	m, e := appSetupVerifyInstalledFile(r.Executable)
-	if e != nil || m.Version != appVersion {
-		return errRuntimeWorkspaceUnsafe
-	}
-	return appSetupCreateDesktopShortcut(base, m)
 }

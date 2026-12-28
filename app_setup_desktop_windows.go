@@ -247,7 +247,7 @@ func appSetupWriteDesktopClaim(base string, claim appSetupDesktopClaim, replace 
 }
 
 func appSetupCreateDesktopShortcut(base string, expected appReleaseManifest) error {
-	canonical, err := appSetupInstalledBasePath()
+	canonical, err := appUpdateBasePath()
 	if err != nil || base != canonical || appUpdateProtectedDir(base, false) != nil {
 		return errSetupDesktopUnsafe
 	}
@@ -314,7 +314,7 @@ func appSetupCreateDesktopShortcut(base string, expected appReleaseManifest) err
 // after canonical XProxy ownership and actual removal were confirmed. Unknown,
 // edited, nonlocal or foreign-SID shortcuts are left untouched.
 func appSetupRemoveDesktopShortcut(base string) error {
-	canonical, err := appSetupInstalledBasePath()
+	canonical, err := appUpdateBasePath()
 	if err != nil || base != canonical || appUpdateProtectedDir(base, false) != nil {
 		return errSetupDesktopUnsafe
 	}

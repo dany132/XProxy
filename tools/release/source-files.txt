@@ -30,8 +30,6 @@ app_legacy_cleanup_vendor_windows.go
 app_legacy_cleanup_vendor.go
 app_legacy_cleanup_windows_test.go
 app_legacy_cleanup_windows.go
-app_portable_reset_windows.go
-app_portable_reset_windows_test.go
 app_setup_desktop_windows_test.go
 app_setup_desktop_windows.go
 app_setup_fixtures_windows_test.go
@@ -230,8 +228,6 @@ site_rules_windows_test.go
 site_rules_windows.go
 site_rules.go
 speed_windows_test.go
-startup_launch_image_windows.go
-startup_launch_image_windows_test.go
 startup_portable_origin_windows_test.go
 startup_portable_origin_windows.go
 startup_scheduler_migration_qa_windows_test.go
@@ -252,7 +248,6 @@ tools/release/key_other.go
 tools/release/key_windows.go
 tools/release/main_test.go
 tools/release/main.go
-tools/release/portable_reset.go
 tools/release/portable_test.go
 tools/release/portable.go
 tools/release/publish_test.go
@@ -263,8 +258,6 @@ tools/release/setup_test.go
 tools/release/setup.go
 tools/release/source-files.txt
 tools/release/stage-public.ps1
-tools/release/toolchain.go
-tools/release/toolchain_test.go
 tray_windows.go
 vendor042_windows_test.go
 web_ping_windows_test.go

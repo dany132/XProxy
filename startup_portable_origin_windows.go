@@ -22,17 +22,7 @@ const startupPortableReceiptLeaf = "portable-origin.dpapi"
 const startupPortableReceiptLimit = 64 << 10
 
 func protectedStartupCopy(base string) string {
-	return filepath.Join(startupProgramFiles(base), "XProxyStartup", "startup", "XProxy.exe")
-}
-
-// 0.7.42 portable and 0.7.43 setup had different runtime base shapes.
-// Keep the .42 protected EXE and receipt location stable across upgrades.
-func startupProgramFiles(base string) string {
-	parent := filepath.Dir(base)
-	if strings.EqualFold(filepath.Base(base), "App") && strings.EqualFold(filepath.Base(parent), "XProxy") {
-		return filepath.Dir(parent)
-	}
-	return parent
+	return filepath.Join(filepath.Dir(base), "XProxyStartup", "startup", "XProxy.exe")
 }
 
 func isStartupScheduledCopy(base, source string) bool {
@@ -229,21 +219,11 @@ func holdConfirmedPortableStartupExecutable(base, sid string) (func(), error) {
 }
 
 func startupReadVerifiedBinary(path string, m appReleaseManifest) ([]byte, error) {
-	return startupReadVerifiedLaunchBinary(path, m, nil)
-}
-
-func startupReadVerifiedLaunchBinary(path string, m appReleaseManifest, expected *syscall.ByHandleFileInformation) ([]byte, error) {
 	h, info, closeAll, err := appFullUninstallCoreOpenAccess(path, false, false, false, true)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, errStartupLaunchMoved
-		}
 		return nil, errors.New("Не удалось безопасно прочитать исходный EXE для автозапуска. Запустите официальный XProxy с обычного локального диска и повторите")
 	}
 	defer closeAll()
-	if expected != nil && !sameStartupLaunchFile(*expected, info) {
-		return nil, errStartupLaunchMoved
-	}
 	if !appLegacyCleanupStartupFileMatches(h, info, m) {
 		return nil, errors.New("Исходный EXE для автозапуска не совпадает с проверенным выпуском XProxy")
 	}
@@ -310,6 +290,9 @@ func restorePortableStartupOrigin() bool {
 // Read only the official exact-tag signed metadata for our own version,
 // never a link or a path taken from an unverified origin receipt.
 func startupFetchPortableProof(trust appUpdateTrust, version string) (appSetupProof, error) {
+	if appLocalManualRelease {
+		return appSetupProof{}, errStartupLocalPair
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	client := appUpdateClient()
@@ -416,6 +399,22 @@ func startupCurrentPortableProof(base, source string, trust appUpdateTrust, know
 	return startupFetchPortableProof(trust, appVersion)
 }
 
+func startupEnsurePrivateDirectory(target string) error {
+	dir, root := filepath.Dir(target), filepath.Dir(filepath.Dir(target))
+	if !appFullUninstallCorePrivate(root, true) || verifyBootstrapFilterRoot(root) != nil {
+		return errStartupPortableConflict
+	}
+	if err := appUpdatePathCheck(dir, true); os.IsNotExist(err) {
+		if err := appUpdateProtectedDir(dir, true); err != nil {
+			return errStartupPortableConflict
+		}
+	}
+	if !appFullUninstallCorePrivate(dir, true) {
+		return errStartupPortableConflict
+	}
+	return nil
+}
+
 // Never repair or repurpose the old potentially user-writable filter root.
 // The sibling itself and its child are created with their final protected
 // permissions; an existing lookalike or a reparse point is rejected.
@@ -423,24 +422,7 @@ func startupCurrentPortableProof(base, source string, trust appUpdateTrust, know
 // XProxyStartup directories, but also the parent chain against unprivileged
 // deletion/reparse or ACL changes. Stock create-only directory rights are OK.
 func holdProtectedStartupParents(base string) (func(), error) {
-	return holdStartupTaskParent(startupTaskParentPath(base, false))
-}
-
-// The historical installed EXE sits in an App subdirectory. Its parent
-// (including a custom install root) must not lose its strict leaf-ACL and
-// held-path checks merely because the portable startup lives beside it.
-func holdProtectedInstalledStartupParents(base string) (func(), error) {
-	return holdStartupTaskParent(startupTaskParentPath(base, true))
-}
-
-func startupTaskParentPath(base string, installed bool) string {
-	if installed {
-		return filepath.Dir(base)
-	}
-	return startupProgramFiles(base)
-}
-
-func holdStartupTaskParent(parent string) (func(), error) {
+	parent := filepath.Dir(base)
 	_, _, unlock, err := appFullUninstallCoreOpenAccess(parent, true, false, false, false)
 	if err != nil {
 		return nil, errors.New("Не удалось проверить системный каталог Program Files для автозапуска")
@@ -540,26 +522,13 @@ func startupAccountScope(sid string) error {
 // name. Commit receipt first; a crash between moves is a visible proof
 // mismatch, never a silently authorized origin or stale legacy forward.
 func startupWritePortableCopy(base, target, sid string, trust appUpdateTrust) error {
-	// Even internal callers cannot write a new elevated helper or receipt
-	// into a previous (potentially mutable) startup location.
-	if !strings.EqualFold(target, protectedStartupCopy(base)) {
-		return errStartupLegacyTarget
-	}
-	if _, err := startupEnableAction(base, ownExe); err != nil {
-		return err
+	if appLocalManualRelease || !strings.EqualFold(target, protectedStartupCopy(base)) {
+		return errStartupLocalLegacy
 	}
 	if err := startupAccountScope(sid); err != nil {
 		return err
 	}
 	origin, source := startupPortableSource(base, ownExe, appUpdatePortableOriginPath)
-	var launchID *syscall.ByHandleFileInformation
-	if appUpdatePortableOriginPath == "" && portableStartupOriginShape(base, source) {
-		resolved, id, resolveErr := checkedStartupLaunchSource(base, source, startupManualLaunch)
-		if resolveErr != nil {
-			return resolveErr
-		}
-		origin, source, launchID = resolved, resolved, id
-	}
 	if !portableStartupOriginShape(base, origin) {
 		return errors.New("Исходная папка переносного XProxy не подтверждена для автозапуска. Откройте официальный EXE с локального диска")
 	}
@@ -608,13 +577,17 @@ func startupWritePortableCopy(base, target, sid string, trust appUpdateTrust) er
 			return errors.New("Не подтверждено, что прежний EXE автозапуска принадлежит XProxy. Файл не заменён")
 		}
 	}
-	b, err := startupReadVerifiedLaunchBinary(source, m, launchID)
+	b, err := startupReadVerifiedBinary(source, m)
 	if err != nil {
 		return err
 	}
 	defer clear(b)
-	if err := ensureProtectedStartupSibling(base, target); err != nil {
-		return err
+	if strings.EqualFold(target, protectedStartupCopy(base)) {
+		if err := ensureProtectedStartupSibling(base, target); err != nil {
+			return err
+		}
+	} else if err := startupEnsurePrivateDirectory(target); err != nil {
+		return errors.New("Старая папка автозапуска XProxy не защищена. Запустите текущий переносной EXE вручную и включите автозапуск из него")
 	}
 	schema := 1
 	if appReleaseIsGitHubPortable(m.Version) {

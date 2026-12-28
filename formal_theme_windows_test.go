@@ -200,7 +200,11 @@ func TestSettingsMenuKeepsOneActionableAppUpdate(t *testing.T) {
 					t.Fatalf("obsolete Settings row: %+v", row)
 				case idAppUpdate:
 					apps++
-					if row.label != tc.wantLabel || row.flags&3 != 0 {
+					wantLabel := tc.wantLabel
+					if appLocalManualRelease {
+						wantLabel = "Проверить обновления"
+					}
+					if row.label != wantLabel || row.flags&3 != 0 {
 						t.Fatalf("app update action changed: %+v", row)
 					}
 				case idCheckComponents:

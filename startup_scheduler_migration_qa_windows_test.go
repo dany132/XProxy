@@ -20,7 +20,8 @@ $otherSid = 'S-1-5-21-111-222-333-1002'
 $taskName = 'XProxy Logon ' + $expectedSid
 $exe = 'C:\Program Files\XProxy\startup\XProxy.exe'
 $portableExe = 'C:\Program Files\XProxyStartup\startup\XProxy.exe'
-$installedExe = 'C:\Program Files\XProxy\App\XProxy.exe'
+$localExe = 'C:\Program Files\XProxy\startup-local\XProxy.exe'
+$installedExe = 'C:\Program Files\XProxyApp\XProxy.exe'
 function NewFixtureTask([string]$command, [string]$arguments, [string]$principal, [string]$trigger) {
     $xml = @"
 <Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -40,8 +41,6 @@ func TestStartupMigrationUsesThreeExactOwnedTaskActions(t *testing.T) {
 		name, input, want string
 	}{
 		{"missing-task", "$task = $null", "none"},
-		{"previous-043-portable", `$task = NewFixtureTask 'C:\Program Files\XProxy\Portable\startup\XProxy.exe' '--startup' $expectedSid $expectedSid`, "legacy"},
-		{"previous-installed", `$task = NewFixtureTask 'C:\Program Files\XProxyApp\XProxy.exe' '--startup' $expectedSid $expectedSid`, "legacy"},
 		{"stock-legacy-action", "$task = NewFixtureTask $exe '--startup' $expectedSid $expectedSid", "legacy"},
 		{"stock-portable-action", "$task = NewFixtureTask $portableExe '--startup' $expectedSid $expectedSid", "portable"},
 		{"stock-installed-action", "$task = NewFixtureTask $installedExe '--startup' $expectedSid $expectedSid", "installed"},
@@ -84,6 +83,7 @@ $stockSDDL = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;CI;0x00120116;;;AU)(A;CI;0x00120
 $identity = [pscustomobject] @{ Name = 'fixture' }
 $requestedStartupAction = 'portable'
 function ExpectedFixtureTarget {
+    if ($requestedStartupAction -ceq 'local') { return $localExe }
     if ($requestedStartupAction -ceq 'installed') { return $installedExe }
     return $portableExe
 }
@@ -156,9 +156,14 @@ function New-ScheduledTaskTrigger { param([switch]$AtLogOn, $User) return $User 
 function New-ScheduledTaskPrincipal { param($UserId, $LogonType, $RunLevel) return $UserId }
 function New-ScheduledTaskSettingsSet { param($ExecutionTimeLimit, [switch]$AllowStartIfOnBatteries, [switch]$DontStopIfGoingOnBatteries) return 'synthetic settings' }
 function Register-ScheduledTask {
-    # Never allow the obsolete convenience-cmdlet fallback in this fixture.
+    param($TaskPath, $TaskName, $Action, $Trigger, $Principal, $Settings, $Description, [switch]$Force)
+    if ($Force -or $TaskPath -cne '\' -or $TaskName -cne ('XProxy Logon ' + $expectedSid) -or $script:fixtureCurrent -or
+        $Action.Path -cne $portableExe -or $Action.Args -cne '--startup') {
+        throw 'Fixture requires create-only portable action.'
+    }
     $script:fixtureCreates++
-    throw 'Legacy task registration is prohibited.'
+    $script:fixtureCurrent = NewMigratingFixtureTask $portableExe
+    $script:fixtureCurrent.Enabled = $true
 }
 $script:fixtureCurrent = NewMigratingFixtureTask $exe
 `
@@ -168,11 +173,12 @@ func TestStartupMigrationSchedulerMutationIsBounded(t *testing.T) {
 		name, input, want string
 	}{
 		{"fresh-create-only", "$script:fixtureCurrent = $null", "portable:true:0:1"},
-		{"legacy-fresh-refused", "$requestedStartupAction = 'legacy'; $script:fixtureCurrent = $null", "refused:legacy-target:false:0:0"},
-		{"legacy-disabled-refused", "$requestedStartupAction = 'legacy'", "refused:legacy-target:false:0:0"},
-		{"legacy-enabled-untouched", "$requestedStartupAction = 'legacy'; $script:fixtureCurrent.Enabled = $true", "refused:legacy-target:true:0:0"},
-		{"legacy-from-protected-refused", "$requestedStartupAction = 'legacy'; $script:fixtureCurrent = NewMigratingFixtureTask $portableExe", "refused:legacy-target:false:0:0"},
-		{"unknown-target-refused", "$requestedStartupAction = 'unknown'; $script:fixtureCurrent = $null", "refused:legacy-target:false:0:0"},
+		{"local-fresh-create-protected", "$requestedStartupAction='local'; $script:fixtureCurrent=$null", "local:true:0:1"},
+		{"local-existing-enable-protected", "$requestedStartupAction='local'; $script:fixtureCurrent=NewMigratingFixtureTask $localExe", "local:true:0:0"},
+		{"local-disabled-previous-portable", "$requestedStartupAction='local'; $script:fixtureCurrent=NewMigratingFixtureTask $portableExe", "local:true:1:0"},
+		{"local-previous-enabled-untouched", "$requestedStartupAction='local'; $script:fixtureCurrent=NewMigratingFixtureTask $portableExe; $script:fixtureCurrent.Enabled=$true", "refused:legacy-enabled:true:0:0"},
+		{"local-previous-foreign-acl-refused", "$requestedStartupAction='local'; $script:fixtureCurrent.SDDL+='(A;;FW;;;AU)'", "refused:task-security:false:0:0"},
+		{"legacy-mode-refused", "$requestedStartupAction='legacy'", "refused:legacy-target:false:0:0"},
 		{"disabled-legacy-update-only", "", "portable:true:1:0"},
 		{"existing-portable-enable-only", "$script:fixtureCurrent = NewMigratingFixtureTask $portableExe", "portable:true:0:0"},
 		{"new-portable-dacl-modified-stays-disabled", "$script:fixtureCurrent = $null; $script:fixtureMode = 'new-dacl-modified'", "refused:task-security:false:0:1"},
@@ -183,7 +189,6 @@ func TestStartupMigrationSchedulerMutationIsBounded(t *testing.T) {
 		{"untrusted-installed-to-portable-refused", "$script:fixtureCurrent = NewMigratingFixtureTask $installedExe; $script:fixtureCurrent.SDDL += '(A;;FW;;;AU)'", "refused:task-security:false:0:0"},
 		{"new-installed-create-disabled-first", "$requestedStartupAction = 'installed'; $script:fixtureCurrent = $null", "installed:true:0:1"},
 		{"new-installed-dacl-modified-stays-disabled", "$requestedStartupAction = 'installed'; $script:fixtureCurrent = $null; $script:fixtureMode = 'new-dacl-modified'", "refused:task-security:false:0:1"},
-		{"setup-enabled-legacy", "$migrateSetup043 = $true; $requestedStartupAction = 'installed'; $script:fixtureCurrent.Enabled = $true", "installed:true:1:0"},
 		{"disabled-legacy-to-installed", "$requestedStartupAction = 'installed'", "installed:true:1:0"},
 		{"disabled-portable-to-installed", "$requestedStartupAction = 'installed'; $script:fixtureCurrent = NewMigratingFixtureTask $portableExe", "installed:true:1:0"},
 		{"enabled-legacy-not-migrated-implicitly", "$requestedStartupAction = 'installed'; $script:fixtureCurrent.Enabled = $true", "refused:legacy-enabled:true:0:0"},

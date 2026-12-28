@@ -21,6 +21,7 @@ const (
 )
 
 type appUpdateResult struct {
+	manualOffer       *manualAppReleaseOffer
 	release           *appRelease
 	err               error
 	stage, mode       string
@@ -106,6 +107,12 @@ func showAppUpdateDownloadProgress(kind, _ uintptr) {
 func startAppUpdateCheck(manual bool) { startAppUpdateCheckMode(manual, !manual) }
 
 func startAppUpdateCheckMode(manual, startup bool) {
+	if appLocalManualRelease {
+		if manual && !startup {
+			startManualAppReleaseCheck()
+		}
+		return
+	}
 	if appLegacyCleanupExitRequested {
 		return
 	}
@@ -144,9 +151,32 @@ func startAppUpdateCheckMode(manual, startup bool) {
 		}
 		r, proof, err, proofErr := checkAppUpdateAndPortableProof(context.Background(), 25*time.Second, 25*time.Second,
 			trust, appVersion, cached, launched, func(ctx context.Context) (*appRelease, error) {
-				return checkAppRelease(ctx, appUpdateClient(), trust, appVersion)
+				return checkAppRelease(ctx, appReleaseClient(), trust, appVersion)
 			}, readCurrent)
 		postAppUpdate(w, appUpdateResult{release: r, err: err, startup: startup, portableProof: proof, portableProofErr: proofErr})
+	}()
+}
+
+func manualAppUpdateMenuItem() menuItem {
+	i := item(idAppUpdate, "Проверить обновления")
+	if appUpdateCheckPending {
+		i.flags |= 3
+	}
+	return i
+}
+
+func startManualAppReleaseCheck() {
+	if appUpdateCheckPending || exitRequested || appLegacyCleanupExitRequested {
+		return
+	}
+	appUpdateCheckPending = true
+	appUpdateManual = true
+	w := win
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		r, err := checkManualAppRelease(ctx, appManualMetadataClient(), appVersion)
+		postAppUpdate(w, appUpdateResult{manualOffer: r, err: err})
 	}()
 }
 
@@ -177,6 +207,15 @@ func showAppUpdateResult(h, kind, value uintptr) {
 	select {
 	case r = <-appUpdateResults:
 	default:
+		return
+	}
+	if appLocalManualRelease {
+		// In the local edition even a delayed/unexpected worker result never
+		// starts a download, an installation, a replacement or a restart.
+		appUpdateCheckPending, appUpdateManual = false, false
+		if !r.download && !exitRequested {
+			message(manualAppReleaseMessage(r.manualOffer, r.err), 0x40)
+		}
 		return
 	}
 	if r.download {
@@ -231,10 +270,6 @@ func showAppUpdateResult(h, kind, value uintptr) {
 	var portableErr error
 	if mode == appUpdatePortableMode {
 		candidate, e := captureAppUpdatePortablePlan()
-		if e == errAppPortableManagedTarget {
-			message(e.Error(), 0x30)
-			return
-		}
 		if e == nil {
 			_, e = checkRuntimeWorkspace(false)
 		}
@@ -261,7 +296,7 @@ func showAppUpdateResult(h, kind, value uintptr) {
 		}
 	}
 	if portable != nil {
-		msg = "Обновить переносной XProxy до версии " + version + "? Приложение скачает и проверит EXE с официального GitHub, сохранит резервную копию настроек и заменит прежний EXE. После перезапуска оно попробует восстановить прежнее подключение."
+		msg = "Установить новую версию XProxy " + version + " в прежнюю папку? После скачивания с официального GitHub и проверки файла приложение сохранит резервную копию настроек, перезапустится из защищённого пакета и попробует восстановить прежнее подключение."
 	} else if mode == appUpdatePortableMode {
 		reason := appUpdatePortableFallbackReason(portableErr)
 		if portableErr == errRuntimeWorkspaceUnsafe {

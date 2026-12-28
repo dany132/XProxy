@@ -12,6 +12,15 @@ import (
 
 func TestSiteCatalogPackaged(t *testing.T) {
 	c, e := readBundledSiteCatalog()
+	if len(xrayArchive) == 0 {
+		// public_release intentionally contains no third-party binaries.
+		// A clean offline launch must report the missing catalog, not
+		// silently acquire it before a connection or explicit preparation.
+		if e == nil || len(c) != 0 {
+			t.Fatal("package-only catalog unexpectedly available without archive")
+		}
+		return
+	}
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -57,7 +66,8 @@ func TestSiteCatalogMalformedAndSelection(t *testing.T) {
 }
 
 func TestSiteCatalogChoosesRuntimeFile(t *testing.T) {
-	t.Setenv("ProgramFiles", t.TempDir())
+	pf := t.TempDir()
+	t.Setenv("ProgramFiles", pf)
 	dir := t.TempDir()
 	filename := filepath.Join(dir, "geosite.dat")
 	if e := fixtureGeoSite(filename); e != nil {
@@ -75,7 +85,25 @@ func TestSiteCatalogChoosesRuntimeFile(t *testing.T) {
 		t.Fatal("did not report corrupt active file")
 	}
 	c, e = loadSiteCatalog(nil)
+	if len(xrayArchive) == 0 {
+		if e == nil || len(c) != 0 {
+			t.Fatal("clean public release unexpectedly provided an unprepared catalog")
+		}
+		// Model the catalog after an explicitly requested preparation. All
+		// files here are synthetic and stay within the test Program Files.
+		core := filepath.Join(pf, "XProxy", "core-v26.11.9")
+		if filepath.Dir(coreExe()) != core {
+			t.Fatal("fixture is not using isolated Program Files")
+		}
+		if e := os.MkdirAll(core, 0700); e != nil {
+			t.Fatal(e)
+		}
+		if e := os.WriteFile(filepath.Join(core, "geosite.dat"), stagedGeoSiteFixture("YOUTUBE", "TELEGRAM"), 0600); e != nil {
+			t.Fatal(e)
+		}
+		c, e = loadSiteCatalog(nil)
+	}
 	if e != nil || !c["youtube"] {
-		t.Fatal("built-in fallback did not load")
+		t.Fatal("available prepared or bundled fallback did not load", e)
 	}
 }

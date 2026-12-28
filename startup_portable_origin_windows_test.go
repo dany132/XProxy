@@ -18,7 +18,7 @@ func startupOriginTestFixture(t *testing.T) (target, base, origin string) {
 	t.Helper()
 	target = appLegacyStartupTestPath(t)
 	root := filepath.Dir(filepath.Dir(filepath.Dir(target)))
-	return target, filepath.Join(root, "XProxy", appUpdateInstalledDir), filepath.Join(root, "Portable", "XProxy executable.exe")
+	return target, filepath.Join(root, appUpdateInstalledDir), filepath.Join(root, "Portable", "XProxy executable.exe")
 }
 
 func TestPortableStartupReceiptBindsSIDOriginVersionAndPublisher(t *testing.T) {

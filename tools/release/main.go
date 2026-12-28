@@ -64,7 +64,7 @@ func run(args []string, out io.Writer) error {
 		source = fs.String("source", ".", "clean audited XProxy source directory")
 		dist = fs.String("out", "", "new release output directory outside source")
 		repo = fs.String("repo", "", "canonical GitHub owner/repository")
-		goTool = fs.String("go", "", "explicit absolute path to the verified local Go compiler")
+		goTool = fs.String("go", "go", "path to trusted local Go compiler")
 	}
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
@@ -250,10 +250,6 @@ func buildAndSign(source, outDir, repo, goTool, key string, priv ed25519.Private
 	if releaseGitHubPortable(version) {
 		return errors.New("current portable releases must use the keyless GitHub build")
 	}
-	goTool, e = releaseCheckedCompiler(goTool, s)
-	if e != nil {
-		return e
-	}
 	asset := assetName(version)
 	stage, e := os.MkdirTemp(parent, ".xproxy-release-")
 	if e != nil {
@@ -313,16 +309,10 @@ func buildAndSign(source, outDir, repo, goTool, key string, priv ed25519.Private
 
 func isolatedBuildEnv(env []string) []string {
 	set := map[string]string{"GOOS": "windows", "GOARCH": "amd64", "GOAMD64": "v1", "CGO_ENABLED": "0", "GOFLAGS": "", "GOENV": "off", "GOTOOLCHAIN": "local", "GOWORK": "off", "GOPROXY": "off", "GOSUMDB": "off", "GOEXPERIMENT": "", "GODEBUG": ""}
-	// Do not let a caller's environment redirect the checked executable to
-	// another toolchain tree, an external cache provider/authentication helper,
-	// or custom Go package discovery/network policy. The trusted caller may
-	// select its private GOCACHE/GOPATH/GOMODCACHE/TEMP directories.
-	drop := map[string]bool{"GOROOT": true, "GOTOOLDIR": true, "GOCACHEPROG": true, "GOAUTH": true, "GOPACKAGESDRIVER": true, "GOFIPS140": true, "GOPRIVATE": true, "GONOPROXY": true, "GONOSUMDB": true, "GOINSECURE": true}
 	out := make([]string, 0, len(env)+len(set))
 	for _, entry := range env {
 		key, _, _ := strings.Cut(entry, "=")
-		key = strings.ToUpper(key)
-		if _, ok := set[key]; !ok && !drop[key] {
+		if _, ok := set[strings.ToUpper(key)]; !ok {
 			out = append(out, entry)
 		}
 	}

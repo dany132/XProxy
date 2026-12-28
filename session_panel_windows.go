@@ -124,7 +124,6 @@ func sessionQuantity(a, b, unit uint64, small, large string) string {
 	}
 	return fmt.Sprintf("%d,%d %s", whole, tenth, label)
 }
-
 func conflictNames(paths []string) string {
 	names := map[string]bool{}
 	for _, path := range paths {
