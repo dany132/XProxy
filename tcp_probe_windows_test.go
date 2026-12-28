@@ -25,7 +25,7 @@ func TestRestoredTCPProbeUsesServerPort(t *testing.T) {
 		accepted <- e == nil
 	}()
 	p := Profile{Host: "127.0.0.1", Port: l.Addr().(*net.TCPAddr).Port}
-	short, detail, err := probeServer(p, nil, idTCP)
+	short, detail, err := probeServer(p, idTCP)
 	if err != nil || !strings.Contains(short, "мс") || !strings.HasPrefix(detail, "TCP до сервера:") {
 		t.Fatalf("unexpected TCP result %q %q %v", short, detail, err)
 	}

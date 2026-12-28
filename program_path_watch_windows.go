@@ -61,7 +61,7 @@ func newProgramPathWatch(r *coreRun, rules []Rule, applied programRulePaths, now
 	added := make(map[string]bool, len(applied))
 	for _, rule := range rules {
 		key := activityKey(rule.Path)
-		if got := applied.lookup(rule.Path); got.path != "" && !added[key] {
+		if got := applied.lookup(rule.Path); !added[key] {
 			added[key] = true
 			probes = append(probes, programPathWatchProbe{anchor: rule.Path, applied: got.path, identity: got.identity})
 		}
@@ -82,7 +82,7 @@ func detectProgramPathChange(p programPathWatchProbe, resolve func(string) ruleP
 	}
 	// A resolver error or inaccessible registration isn't alone evidence
 	// that the applied executable has moved or can no longer be started.
-	if definitelyMissing(p.applied) {
+	if p.applied != "" && definitelyMissing(p.applied) {
 		return programPathWatchObservation{missing: true}
 	}
 	return programPathWatchObservation{}
@@ -226,7 +226,7 @@ func pollProgramPathWatch(now time.Time, run *coreRun, allowed bool) {
 }
 
 func refreshMovedRules(next *State, probes []programPathWatchProbe, paths programRulePaths) bool {
-	if _, err := paths.effectiveState(*next); err != nil {
+	if _, err := paths.effectiveAvailable(*next); err != nil {
 		return false
 	}
 	changed := false
@@ -236,7 +236,7 @@ func refreshMovedRules(next *State, probes []programPathWatchProbe, paths progra
 			continue
 		}
 		for _, p := range probes {
-			if strings.EqualFold(p.anchor, rule.Path) && strings.EqualFold(p.expected, got.path) && !strings.EqualFold(p.applied, got.path) && strings.EqualFold(filepath.Base(p.applied), filepath.Base(got.path)) {
+			if strings.EqualFold(p.anchor, rule.Path) && strings.EqualFold(p.expected, got.path) && !strings.EqualFold(p.applied, got.path) && strings.EqualFold(filepath.Base(p.anchor), filepath.Base(got.path)) {
 				next.Rules[i].Path = got.path
 				changed = true
 				break

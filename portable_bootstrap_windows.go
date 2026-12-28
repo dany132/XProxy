@@ -62,7 +62,41 @@ func portableCore(ctx context.Context) error {
 	return nil
 }
 
-func portableSetup() error {
+// Preserve an existing selection even if the pinned fallback needed repair.
+func firstCoreUpgrade(sites SiteRules) string {
+	root, err := trustedComponentRoot()
+	if err != nil {
+		return ""
+	}
+	snap, err := readComponentCoreSelection(root)
+	if err != nil || snap.present {
+		return ""
+	}
+	ctx, stop := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer stop()
+	offer := getComponentUpdate(ctx, githubComponentClient(false), xrayRepo, embeddedXrayVersion)
+	const fallback = " Используется базовый Xray. Повторите проверку обновлений компонентов позже."
+	if offer.Issue != "" {
+		return fallback
+	}
+	if !offer.Found {
+		return ""
+	}
+	if !verifiedComponentCoreOffer(offer) {
+		return fallback
+	}
+	candidate, err := prepareComponentCore(ctx, offer, sites)
+	if err != nil || candidate == nil {
+		return fallback
+	}
+	defer candidate.Discard()
+	if candidate.previous.present || candidate.Activate() != nil || candidate.Commit() != nil {
+		return fallback
+	}
+	return " Установлен Xray " + offer.Latest + "."
+}
+
+func portableSetup(notice *string) error {
 	if err := requireRuntimeWorkspace(); err != nil {
 		return err
 	}
@@ -88,7 +122,8 @@ func portableSetup() error {
 	if len(c.disabledNames()) != 0 {
 		return fmt.Errorf("Системный компонент отключён. Нажмите «Подключить» для подтверждения включения")
 	}
-	if !c.filterPresent {
+	firstFilter := !c.filterPresent
+	if firstFilter {
 		if err := installFilter(); err != nil {
 			return err
 		}
@@ -118,6 +153,30 @@ func portableSetup() error {
 		return fmt.Errorf("Не подтверждена готовность службы ProxiFyre и драйвера")
 	}
 	v, _ := managedFilterVersionForUpdate(c.filter)
+	if firstFilter && v == embeddedFilterVersion {
+		offer, check := officialFilterZip(ctx, githubComponentClient(false), v)
+		if check != nil || offer.Found {
+			*notice = " Используется базовый ProxiFyre. Повторите проверку компонентов позже."
+		}
+		if check == nil && validFilterZipMetadata(offer) {
+			tx, stageErr := stageFilterComponentUpdateContext(ctx, offer)
+			if stageErr == nil && tx != nil {
+				defer tx.discard()
+				applyErr := tx.activate()
+				if applyErr == nil {
+					applyErr = tx.commit()
+				}
+				if applyErr == nil {
+					*notice = " Установлен ProxiFyre " + offer.Latest + "."
+				}
+				if applyErr != nil {
+					if recovery := tx.rollback(); recovery != nil {
+						return fmt.Errorf("ProxiFyre: %v, восстановление: %w", applyErr, recovery)
+					}
+				}
+			}
+		}
+	}
 	if v == "" || portableNeedsUpdate(v) {
 		return fmt.Errorf("Не удалось подтвердить версию штатного ProxiFyre. Неизвестные файлы сохранены")
 	}

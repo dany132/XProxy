@@ -1107,6 +1107,8 @@ func assignJob(job uintptr, pid int) error {
 }
 
 type coreRun struct {
+	meterPort                int
+	routePaths               map[string]activityRoute
 	cmd                      *exec.Cmd
 	done                     chan struct{}
 	dir                      string
@@ -1203,7 +1205,12 @@ func startCoreWithMode(s State, ids []string, incident [8]byte, existingOnly boo
 		if existingOnly && appUpdateCorePresent(binary) != nil {
 			return nil, nil, fmt.Errorf("выбранное ядро Xray недоступно")
 		}
-		r, f, e := startCoreBinary(s, ids, incident, binary, selected.Version)
+		var r *coreRun
+		var f obj
+		e := verifyReceipt(filepath.Dir(filepath.Dir(binary)), selected)
+		if e == nil {
+			r, f, e = startCoreBinary(s, ids, incident, binary, selected.Version)
+		}
 		if e == nil {
 			return r, f, nil
 		}
@@ -1240,6 +1247,10 @@ func startCoreBinary(s State, ids []string, incident [8]byte, binary, version st
 		}
 	}
 	keys := append([]string(nil), ids...)
+	meter := incident != ([8]byte{}) && (len(activity) > 0 || s.Sites.Enabled)
+	if meter {
+		keys = append(keys, "@stats")
+	}
 	for _, a := range activity {
 		keys = append(keys, a.tag)
 	}
@@ -1285,6 +1296,14 @@ func startCoreBinary(s State, ids []string, incident [8]byte, binary, version st
 	if e != nil {
 		return nil, nil, e
 	}
+	if meter {
+		configureMeter(x, allPorts["@stats"])
+	}
+	if childRouting.Load() {
+		for _, p := range f["proxies"].([]obj) {
+			p["includeChildren"] = true
+		}
+	}
 	base := filepath.Join(protectedDir(), "runtime")
 	releaseRuntime, e := openRuntimeChildDir(base)
 	if e != nil {
@@ -1295,7 +1314,7 @@ func startCoreBinary(s State, ids []string, incident [8]byte, binary, version st
 	if e != nil {
 		return nil, nil, e
 	}
-	r := &coreRun{dir: dir, ports: ports, diagnosticID: incident}
+	r := &coreRun{dir: dir, ports: ports, diagnosticID: incident, meterPort: allPorts["@stats"], routePaths: activity}
 	if incident != ([8]byte{}) {
 		// Different core attempts (including a fallback binary) never share
 		// one session identifier, even inside one connection incident.
@@ -1325,7 +1344,21 @@ func startCoreBinary(s State, ids []string, incident [8]byte, binary, version st
 	check := hidden(ctx, binary, "run", "-test", "-c", cfg)
 	check.Dir = filepath.Dir(binary)
 	check.Env = append(os.Environ(), "XRAY_LOCATION_ASSET="+check.Dir)
+	var summary coreDiagnosticBuffer
+	check.Stderr = &summary
+	check.Stdout = &summary
+	defer clear(summary.data[:])
 	if e = check.Run(); e != nil {
+		if ctx.Err() != nil {
+			return nil, nil, fmt.Errorf("Xray не завершил проверку конфигурации за 20 секунд")
+		}
+		var exit *exec.ExitError
+		if !errors.As(e, &exit) {
+			return nil, nil, fmt.Errorf("Windows не запустила Xray для проверки. Проверьте доступность файла ядра")
+		}
+		if reason := summary.reason(); reason != "" {
+			return nil, nil, fmt.Errorf("Xray отклонил конфигурацию. %s", reason)
+		}
 		if s.Sites.Enabled {
 			return nil, nil, fmt.Errorf("Xray отклонил конфигурацию. Проверьте параметры сервера и теги в правилах сайтов")
 		}
@@ -1367,7 +1400,10 @@ func startCoreBinary(s State, ids []string, incident [8]byte, binary, version st
 			return nil, nil, fmt.Errorf("Xray завершился при запуске")
 		}
 		all := true
-		for _, p := range allPorts {
+		for key, p := range allPorts {
+			if key == "@stats" {
+				continue
+			}
 			if !socksReady(p) {
 				all = false
 				break
@@ -1438,14 +1474,20 @@ func measureProxyGETDelay(transport *http.Transport, target string) (string, str
 	return fmt.Sprintf("%d мс", n), fmt.Sprintf("GET-пинг: %d мс (HTTP 204)", n), nil
 }
 func downloadSpeed(port int) (string, string, error) {
+	return downloadSpeedLimit(context.Background(), port, 100)
+}
+func downloadSpeedLimit(ctx context.Context, port, mb int) (string, string, error) {
+	if mb != 5 && mb != 25 && mb != 100 {
+		return "", "", fmt.Errorf("Выберите 5, 25 или 100 МБ")
+	}
 	const warmupBytes = 2_000_000
-	const totalBytes = 100_000_000
+	totalBytes := int64(mb) * 1_000_000
 	const measurementWindow = 15 * time.Second
 	proxyURL := &url.URL{Scheme: "socks5h", Host: fmt.Sprintf("127.0.0.1:%d", port)}
 	transport := &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableCompression: true, TLSHandshakeTimeout: 8 * time.Second, ResponseHeaderTimeout: 12 * time.Second}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 55 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return measureDownload(client, "https://speed.cloudflare.com/__down", warmupBytes, totalBytes, 25_000_000, measurementWindow)
+	return measureDownloadCtx(ctx, client, "https://speed.cloudflare.com/__down", warmupBytes, totalBytes, 25_000_000, measurementWindow)
 }
 
 func speedBlock(ctx context.Context, client *http.Client, target string, size int64) (io.ReadCloser, error) {
@@ -1472,8 +1514,11 @@ func speedBlock(ctx context.Context, client *http.Client, target string, size in
 }
 
 func measureDownload(client *http.Client, target string, warmupBytes, totalBytes, blockBytes int64, measurementWindow time.Duration) (string, string, error) {
+	return measureDownloadCtx(context.Background(), client, target, warmupBytes, totalBytes, blockBytes, measurementWindow)
+}
+func measureDownloadCtx(parent context.Context, client *http.Client, target string, warmupBytes, totalBytes, blockBytes int64, measurementWindow time.Duration) (string, string, error) {
 	windowEnded := fmt.Errorf("measurement window ended")
-	ctx, cancel := context.WithCancelCause(context.Background())
+	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	var started time.Time
 	var measured int64
@@ -1514,9 +1559,10 @@ func measureDownload(client *http.Client, target string, warmupBytes, totalBytes
 	speed := fmt.Sprintf("%.1f Мбит/с", float64(measured)*8/1e6/seconds)
 	return speed, fmt.Sprintf("Загрузка: %s (%.1f МБ за %.2f с после разогрева)", speed, float64(measured)/1e6, seconds), nil
 }
-func tcpDelay(p Profile) (string, string, error) {
+func tcpDelay(p Profile) (string, string, error) { return tcpDelayCtx(context.Background(), p) }
+func tcpDelayCtx(ctx context.Context, p Profile) (string, string, error) {
 	start := time.Now()
-	c, e := net.DialTimeout("tcp", net.JoinHostPort(p.Host, strconv.Itoa(p.Port)), 5*time.Second)
+	c, e := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(p.Host, strconv.Itoa(p.Port)))
 	if e != nil {
 		return "", "", probeDiagnosticError{"TCP-подключение к серверу не удалось", classifyProbeError(e)}
 	}

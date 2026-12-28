@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"time"
 )
 
 // The UI owns these fields. The task worker only observes its context and
@@ -64,6 +65,7 @@ func recoverPendingFilterComponentUpdates() error {
 
 // The only entry point is the Components window. Its warning is already
 // visible next to this explicit action; never start from launch/check alone.
+var componentRate, componentETA atomic.Int32
 var componentDownloadPercent, componentPreparingRow atomic.Int32
 var componentSelectedRows componentInstallPlan
 
@@ -97,6 +99,16 @@ func startComponentInstall(plan componentInstallPlan, id int) {
 	saved := cloneState()
 	gate := &componentPreparationGate{}
 	target := win
+	ctx = context.WithValue(ctx, transferStatsKey{}, func(bytes, left int64, elapsed time.Duration) {
+		if elapsed < time.Second || bytes <= 0 {
+			componentRate.Store(0)
+			componentETA.Store(0)
+			return
+		}
+		rate := float64(bytes) / elapsed.Seconds()
+		componentRate.Store(int32(rate / 1024))
+		componentETA.Store(int32(float64(left) / rate))
+	})
 	ctx = context.WithValue(ctx, downloadCallbackKey{}, func(p int32) {
 		if componentDownloadPercent.Swap(p) != p {
 			call("PostMessageW", target, wmComponentInstallPhase, 0, 0)
@@ -116,7 +128,8 @@ func startComponentInstall(plan componentInstallPlan, id int) {
 		siteApplyOperation = componentInstallOverviewStatus
 	}
 	log(siteApplyOperation)
-	task(func() taskResult { return runComponentInstall(ctx, current, saved, gate, target, plan) })
+	checkHTTPS := prefs.CheckRoute
+	task(func() taskResult { return runComponentInstall(ctx, current, saved, gate, target, plan, checkHTTPS) })
 	renderComponentOverview()
 }
 
@@ -153,7 +166,7 @@ func cancelComponentInstallFromOverview() {
 	}
 }
 
-func runComponentInstall(ctx context.Context, current *coreRun, saved State, gate *componentPreparationGate, target uintptr, plan componentInstallPlan) taskResult {
+func runComponentInstall(ctx context.Context, current *coreRun, saved State, gate *componentPreparationGate, target uintptr, plan componentInstallPlan, checkHTTPS bool) taskResult {
 	if err := requireRuntimeWorkspace(); err != nil {
 		return taskResult{err: err}
 	}
@@ -432,6 +445,13 @@ func runComponentInstall(ctx context.Context, current *coreRun, saved State, gat
 	result.msg = "Компоненты обновлены: " + strings.Join(names, ", ") + "."
 	if current != nil {
 		result.msg += " Соединение с прежним сервером запущено и проверено локально."
+		if checkHTTPS && live != nil && live.ports[globalServer(saved)] > 0 {
+			if probeSelectedHTTPS(ctx, live.ports[globalServer(saved)]) {
+				result.msg += " HTTPS через выбранный сервер работает."
+			} else {
+				result.msg += " Проверка HTTPS через выбранный сервер не прошла. Проверьте доступность сервера."
+			}
+		}
 	}
 	return result
 }

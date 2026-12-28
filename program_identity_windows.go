@@ -204,7 +204,13 @@ func (r programRuleResolver) resolveWithIdentity(path string, known programPacka
 	return resolved
 }
 
-func (p programRulePaths) effectiveState(s State) (State, error) {
+func (p programRulePaths) effectiveState(s State) (State, error) { return p.resolveAvailable(s, false) }
+func absentRuleFile(path string) bool                            { _, absent := programWatchLocalPath(path); return absent }
+func (p programRulePaths) effectiveAvailable(s State) (State, error) {
+	return p.resolveAvailable(s, true)
+}
+func (p programRulePaths) resolveAvailable(s State, partial bool) (State, error) {
+	missing := 0
 	out := make([]Rule, 0, len(s.Rules))
 	seen := make(map[string]string, len(s.Rules))
 	for _, rule := range s.Rules {
@@ -213,6 +219,10 @@ func (p programRulePaths) effectiveState(s State) (State, error) {
 		}
 		found := p.lookup(rule.Path)
 		if found.path == "" {
+			if partial && !found.ambiguous && !found.accessDenied && !found.unconfirmed && (found.waiting || absentRuleFile(rule.Path)) && missing+1 < len(s.Rules) {
+				missing++
+				continue
+			}
 			name := filepath.Base(rule.Path)
 			switch {
 			case found.ambiguous:

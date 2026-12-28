@@ -32,7 +32,7 @@ func TestServerProbeAllUsesTCPGETAndSpeed(t *testing.T) {
 	if steps := selectedServerProbeSteps(207); len(steps) != 0 {
 		t.Fatal("obsolete plain HTTP check is still available")
 	}
-	if _, _, e := probeServer(Profile{}, nil, 207); e == nil {
+	if _, _, e := probeServer(Profile{}, 207); e == nil {
 		t.Fatal("obsolete ID was accepted")
 	}
 }

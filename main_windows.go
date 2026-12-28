@@ -216,8 +216,6 @@ func makeUI() {
 	updateSiteCard()
 }
 
-var localBuild string
-
 func mainWindowTitle() string { return "XProxy " + appVersion }
 func uiFont(size, weight uintptr) uintptr {
 	h, _, _ := gdi.NewProc("CreateFontW").Call(^size+1, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(utf("Segoe UI"))))
@@ -278,7 +276,7 @@ func refreshWithServerRow(i int) {
 	if active == nil || !active.alive() {
 		displayedRulePaths = resolveStateProgramRules(state, windowsProgramRuleResolver())
 	}
-	if i < 0 && len(state.Profiles) > 0 {
+	if (i < 0 || i >= len(state.Profiles)) && len(state.Profiles) > 0 {
 		i = 0
 		for index, profile := range state.Profiles {
 			if profile.ID == globalServer(state) {
@@ -343,10 +341,12 @@ func status() {
 			enable = !settingsCheckpointBlocked && (!busy || siteApplyCancel != nil && !siteApplyStopRequested) && (active != nil || recovery)
 		}
 		switch i {
-		case idTCP, idTest, idSpeed, idCheckAll, idServerCheckMenu:
+		case idTCP, idTest, idSpeed:
+			enable = enable && hasSelection
+		case idCheckAll, idServerCheckMenu:
 			enable = enable && len(state.Profiles) > 0
 		case idRemove:
-			enable = enable && hasSelection
+			enable = enable && hasSelection && canRemoveDashboardProfile(state.Profiles[profile].ID, recovery)
 		case idDelRule:
 			enable = enable && hasRule
 		case idBrowse, idRunning:
@@ -355,7 +355,7 @@ func status() {
 			enable = enable && canSwitch
 		}
 		if i != idStop && i != idHelp && i != idSettings && i != idServerCheckMenu && i != idTCP && i != idTest && i != idSpeed && i != idCheckAll && i != idSitesInMain && (active != nil || recovery) {
-			enable = enable && (i == idSwitch || i == idAdd || i == idExport || i == idBrowse || i == idRunning || i == idDelRule)
+			enable = enable && (i == idSwitch || i == idAdd || i == idExport || i == idBrowse || i == idRunning || i == idDelRule || i == idRemove)
 			enable = enable && !busy && !locked && active != nil && active.alive()
 		}
 		if i == idStart {
@@ -570,7 +570,7 @@ func handle(id int) {
 	}
 	if active != nil || hasJournal() {
 		switch id {
-		case idStop, idServerCheckMenu, idTCP, idTest, idSpeed, idCheckAll, idHelp, idSwitch, idAdd, idExport, idSettings, idBrowse, idRunning, idDelRule, idSitesInMain:
+		case idStop, idServerCheckMenu, idTCP, idTest, idSpeed, idCheckAll, idHelp, idSwitch, idAdd, idRemove, idExport, idSettings, idBrowse, idRunning, idDelRule, idSitesInMain:
 		default:
 			return
 		}
@@ -581,28 +581,15 @@ func handle(id int) {
 	case idSitesInMain:
 		openSiteRules()
 	case idRemove:
-		p, ok := chosen()
-		if !ok {
-			return
-		}
-		if !confirm(deleteServerPrompt(state, p.ID)) {
-			return
-		}
-		s := cloneState()
-		s.Profiles = s.Profiles[:0]
-		for _, v := range state.Profiles {
-			if v.ID != p.ID {
-				s.Profiles = append(s.Profiles, v)
+		current := func() (State, string, bool) {
+			i := sel(idProfiles)
+			if i < 0 || i >= len(state.Profiles) {
+				return state, "", false
 			}
+			id := state.Profiles[i].ID
+			return state, id, canRemoveDashboardProfile(id, hasJournal())
 		}
-		if globalServer(state) == p.ID {
-			replacement := ""
-			if len(s.Profiles) != 0 {
-				replacement = s.Profiles[0].ID
-			}
-			s = withGlobalServer(s, replacement)
-		}
-		if save(s) {
+		if removeConfirmedProfile(current, confirm, save) {
 			log("Профиль удалён")
 		}
 	case idBrowse, idRunning:
@@ -699,7 +686,7 @@ func handle(id int) {
 	case idSettings:
 		settingsMenu()
 	case idHelp:
-		message("Добавьте ссылки, выберите сервер и добавьте EXE из файла или запущенных программ. Поиск по списку: Ctrl+F; закрыть и сбросить: Esc. Чтобы поменять сервер для всего списка, выберите его и нажмите «Выбрать». При добавлении или удалении программы XProxy сам переподключает фильтр.\n\nПункты TCP-пинг, GET-пинг и «Скорость загрузки» в меню «Проверки» проверяют все серверы по очереди. GET-пинг отправляет запрос через прокси и измеряет время до ответа. «Проверить всё» запускает все проверки. Замер загрузки использует до 100 МБ на сервер. Журнал показывает адреса запросов и ошибки соединения. «Экспорт настроек» сохраняет серверы и их подключения, подписки, правила программ и сайтов, выбранный сервер и DNS в файл .xproxy. Данные доступа в этом файле не зашифрованы. «Импорт настроек» также открывает прежние .xproxy и списки JSON для восстановления правил. Открывайте только доверенные файлы.\n\nПри запуске XProxy проверяет компоненты. Недостающие Xray, ProxiFyre 2.11.0, драйвер и библиотеки загружаются автоматически с сайтов издателей. Нужен интернет.\n\nSOCKS5: socks5://user:password@host:1080#Name\n\nПеред подключением закройте другие программы перехвата трафика. DNS и ICMP могут идти напрямую. Kill Switch отсутствует.\n\nЕсли правила сайтов работают в Edge, но не в Chrome, проверьте расширения, которые задают собственный прокси (например, SmartProxy). Они могут переопределять параметры Windows."+releaseNoticeSummary(), 0x40)
+		message("Добавьте ссылки, выберите сервер и добавьте EXE из файла или запущенных программ. Поиск по списку: Ctrl+F; закрыть и сбросить: Esc. Чтобы поменять сервер для всего списка, выберите его и нажмите «Выбрать». При добавлении или удалении программы XProxy сам переподключает фильтр.\n\nПункты TCP-пинг, GET-пинг и «Скорость загрузки» в меню «Проверки» проверяют только выделенную строку. Рабочее соединение не переключается. GET-пинг отправляет запрос через прокси и измеряет время до ответа. «Проверить всё» запускает все три проверки для каждого сервера. Замер загрузки использует до 100 МБ на сервер. Правой кнопкой на «Скорость» выберите 5, 25 или 100 МБ. Esc останавливает проверку. Журнал показывает адреса запросов и ошибки соединения. «Экспорт настроек» сохраняет серверы и их подключения, подписки, правила программ и сайтов, выбранный сервер в файл .xproxy. Данные доступа в этом файле не зашифрованы. «Импорт настроек» также открывает прежние .xproxy и списки JSON для восстановления правил. Открывайте только доверенные файлы.\n\nПри запуске XProxy проверяет компоненты. Недостающие Xray, ProxiFyre 2.11.0, драйвер и библиотеки загружаются автоматически с сайтов издателей. Нужен интернет.\n\nSOCKS5: socks5://user:password@host:1080#Name\n\nПеред подключением закройте другие программы перехвата трафика. DNS и ICMP могут идти напрямую. Kill Switch отсутствует.\n\nЕсли правила сайтов работают в Edge, но не в Chrome, проверьте расширения, которые задают собственный прокси (например, SmartProxy). Они могут переопределять параметры Windows."+releaseNoticeSummary(), 0x40)
 	case idStart:
 		if err := requireRuntimeWorkspace(); err != nil {
 			err = repairRuntimeWorkspaceWithConsent(func() bool {
@@ -804,7 +791,7 @@ func startConnectionsCoreMode(s State, installed, existingOnly bool, filter *app
 	resolved := resolveStateProgramRules(s, windowsProgramRuleResolver())
 	defer func() { result.programPaths = resolved }()
 	var err error
-	s, err = resolved.effectiveState(s)
+	s, err = resolved.effectiveAvailable(s)
 	if err != nil {
 		failure(programRuleDiagnosticKind(err))
 		return taskResult{err: err}
@@ -1015,6 +1002,10 @@ func wnd(h, m, w, l uintptr) uintptr {
 	case 0x133, 0x134, 0x138:
 		return controlColors(int(m), w, l)
 	case 0x7b: // WM_CONTEXTMENU
+		if w != 0 && w == controls[idSpeed] {
+			chooseSpeedSize()
+			return 0
+		}
 		if int(w) != 0 && (w == controls[idProfiles] || w == controls[idRules]) && !busy && !locked {
 			listReorderMenu(w, l)
 			return 0
@@ -1046,6 +1037,7 @@ func wnd(h, m, w, l uintptr) uintptr {
 			siteApplyCancel = nil
 		}
 		busy = false
+		dashboardCancel = nil
 		if r.portableChecked && !exitRequested {
 			checkComponentsInJournal()
 			startStartupUpdateChecks()
@@ -1071,6 +1063,11 @@ func wnd(h, m, w, l uintptr) uintptr {
 		}
 		if r.run != nil && (r.err == nil || r.componentResumeReady) {
 			activeProgramPathWatch = newProgramPathWatch(r.run, state.Rules, r.programPaths, time.Now())
+			for _, rule := range state.Rules {
+				if result, ok := r.programPaths[activityKey(rule.Path)]; ok && result.path == "" {
+					journalLine("Правило ожидает появления "+filepath.Base(rule.Path)+". До восстановления правила программа может выйти в сеть напрямую.", true)
+				}
+			}
 		} else if r.stopped || r.run != nil {
 			activeProgramPathWatch = nil
 		}
@@ -1142,6 +1139,7 @@ func wnd(h, m, w, l uintptr) uintptr {
 		pollProgramPathWatch(now, active, !busy && !locked && !exitRequested)
 		checkActiveBrowserLease(now)
 		activeRouteProbe.step(now, selectedRouteProbeKey(), !busy, probeSelectedHTTPS)
+		pollSessionPanel(now)
 		if !busy {
 			status()
 		}
@@ -1358,6 +1356,7 @@ func main() {
 			log("Не удалось прочитать параметры запуска: " + e.Error())
 		}
 	}
+	childRouting.Store(prefs.Children)
 	prepareTray()
 	if startup && prefs.StartInTray && !locked {
 		if !trayReady {
@@ -1434,8 +1433,18 @@ func main() {
 						return taskResult{err: fmt.Errorf("Не удалось восстановить обновление ProxiFyre: %w", err)}
 					}
 				}
-				if err := portableSetup(); err != nil {
+				_, baseError := os.Lstat(filepath.Dir(coreExe()))
+				fresh := os.IsNotExist(baseError)
+				notice := ""
+				if err := portableSetup(&notice); err != nil {
 					return taskResult{err: fmt.Errorf("Подготовка компонентов: %w", err)}
+				}
+				if fresh {
+					notice += firstCoreUpgrade(saved.Sites)
+				}
+				pruneVerifiedCores()
+				if root, e := managedFilterRoot(); e == nil {
+					newFilterComponentUpdate(root).prunePrior(time.Now())
 				}
 				if auto {
 					if err := requireRuntimeWorkspace(); err != nil {
@@ -1453,7 +1462,7 @@ func main() {
 					}
 					return startConnections(saved, true)
 				}
-				return taskResult{msg: "Компоненты готовы. Импортируйте настройки или нажмите «Подключить»."}
+				return taskResult{msg: "Компоненты готовы. Импортируйте настройки или нажмите «Подключить»." + notice}
 			})
 		}
 	}

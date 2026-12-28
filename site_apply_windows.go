@@ -360,7 +360,7 @@ func preflightProgramRuleCandidate(ctx context.Context, s State, probe func(cont
 	}
 	s = withGlobalServer(s, id)
 	var err error
-	s, err = resolveStateProgramRules(s, windowsProgramRuleResolver()).effectiveState(s)
+	s, err = resolveStateProgramRules(s, windowsProgramRuleResolver()).effectiveAvailable(s)
 	if err != nil {
 		return err
 	}

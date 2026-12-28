@@ -1,6 +1,7 @@
 package main
 
 import (
+	"reflect"
 	"testing"
 )
 
@@ -25,25 +26,10 @@ func TestDNSRoutingIsolation(t *testing.T) {
 	if filter["dns"].(obj)["mode"] != "Direct" || filter["bypassLan"] != true {
 		t.Fatal("enabled DNS changed the system filter policy")
 	}
-	routes := x["routing"].(obj)["rules"].([]obj)
-	want := []string{appDNSOutbound, "out-" + profile.ID, "out-" + profile.ID}
-	for i, route := range routes {
-		if route["outboundTag"] != want[i] {
-			t.Fatalf("route %d went to %v", i, route["outboundTag"])
-		}
-	}
-	inbounds := x["inbounds"].([]obj)
-	if inbounds[0]["sniffing"] == nil || inbounds[1]["sniffing"] != nil {
-		t.Fatal("sniffing must apply only to the configured app")
-	}
-	outbounds := x["outbounds"].([]obj)
-	if outbounds[1]["targetStrategy"] != nil || outbounds[2]["targetStrategy"] != "ForceIP" {
-		t.Fatal("the DNS transport must reach its upstream without recursive DNS")
-	}
-	s.DNS.Enabled = false
-	x, _, err = configsWithActivity(s, ports, activity, "")
-	if err != nil || x["dns"] != nil {
-		t.Fatalf("disabled DNS configured a resolver: %v", err)
+	s.DNS = DNSSettings{}
+	normal, direct, err := configsWithActivity(s, ports, activity, "")
+	if err != nil || x["dns"] != nil || !reflect.DeepEqual(normal, x) || !reflect.DeepEqual(direct, filter) {
+		t.Fatalf("legacy DNS changed config: %v", err)
 	}
 }
 

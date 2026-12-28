@@ -101,7 +101,7 @@ func TestSettingsExportAndImportCommandsRoundTrip(t *testing.T) {
 			t.Fatalf("settings import changed saved connection %d", i)
 		}
 	}
-	if saved.DNS != src.DNS || saved.Sites.Enabled != src.Sites.Enabled || saved.Sites.AutoBrowser != src.Sites.AutoBrowser ||
+	if saved.DNS != (DNSSettings{}) || saved.Sites.Enabled != src.Sites.Enabled || saved.Sites.AutoBrowser != src.Sites.AutoBrowser ||
 		!reflect.DeepEqual(saved.Sites.Categories, src.Sites.Categories) ||
 		!reflect.DeepEqual(saved.Sites.Domains, src.Sites.Domains) ||
 		!reflect.DeepEqual(saved.Sites.IPGroups, src.Sites.IPGroups) ||
@@ -284,17 +284,17 @@ func TestWebsiteDNSSettingsTransferralPreservesScopeAndFormat(t *testing.T) {
 
 	t.Setenv("LOCALAPPDATA", filepath.Join(dir, "Destination"))
 	result = importSettingsFile(file, State{})
-	if result.err != nil || result.newState == nil || result.run != nil || !strings.Contains(result.msg, "при следующем подключении") {
+	if result.err != nil || result.newState == nil || result.run != nil || strings.Contains(result.msg, "DNS") {
 		t.Fatalf("v4 import or pending state failed: %v", result.err)
 	}
 	disk, err := loadState()
-	if err != nil || disk.DNS != s.DNS || !disk.Sites.Enabled || !disk.Sites.AutoBrowser || globalServer(disk) == "" {
+	if err != nil || disk.DNS != (DNSSettings{}) || !disk.Sites.Enabled || !disk.Sites.AutoBrowser || globalServer(disk) == "" {
 		t.Fatalf("restored DNS scope, server or site settings lost: %v", err)
 	}
 
 	local := State{DNS: DNSSettings{Enabled: true, DoHURL: "https://existing-dns-fixture.invalid/other-query"}}
 	result = importSettingsFile(file, local)
-	if result.err != nil || result.newState == nil || result.newState.DNS != local.DNS || !strings.Contains(result.msg, "Существующие настройки DNS") {
+	if result.err != nil || result.newState == nil || result.newState.DNS != (DNSSettings{}) || strings.Contains(result.msg, "DNS") {
 		t.Fatal("v4 import overwrote current DNS policy or failed to report preservation")
 	}
 

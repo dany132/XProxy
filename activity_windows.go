@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -29,6 +30,7 @@ type activitySession struct {
 }
 
 type activityWriter struct {
+	observed           sync.Map
 	rules              map[string]string
 	sessions           map[string]activitySession
 	events             chan activityEvent
@@ -174,6 +176,9 @@ func (a *activityWriter) consume(line string) {
 		e := activitySession{protocol: protocol, route: route, expires: now.Add(30 * time.Minute)}
 		if route == diagRouteProgram {
 			e.target, e.label = activityEndpoint(target, false), name
+			if e.target != "" {
+				a.observed.Store(m[2], now)
+			}
 			if e.target != "" {
 				a.emit(fmt.Sprintf("%s → %s · %s · Маршрут: прокси", name, e.target, proto), false)
 			}

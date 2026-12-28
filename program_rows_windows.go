@@ -44,6 +44,9 @@ func drawProgramRow(d *drawItem) {
 		return
 	}
 	row := displayedPrograms[d.item]
+	if prefs.HiddenMetrics&8 != 0 {
+		row.path = routeEvidence(active, row.path)
+	}
 	pathColumn := programPathOffset()
 	col := d.rect
 	col.left += int32(programNameOffset())

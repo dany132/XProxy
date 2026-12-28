@@ -38,6 +38,17 @@ func serverTableCells(row windowRect) (cells [1 + serverMetricCount]windowRect) 
 	measureWidth := min(max(0, width-sc(62)), sc(216)+extra)
 	measureLeft := right - measureWidth
 	bounds := [...]int32{left, measureLeft, measureLeft + measureWidth*28/100, measureLeft + measureWidth*57/100, right}
+	if prefs.HiddenMetrics&7 != 0 {
+		cursor := right
+		for j := 3; j > 0; j-- {
+			if prefs.HiddenMetrics&(1<<(j-1)) == 0 {
+				cursor -= bounds[j+1] - bounds[j]
+			}
+			bounds[j+1] = right
+			right = cursor
+		}
+		bounds[1] = cursor
+	}
 	for i := range cells {
 		start, end := bounds[i], bounds[i+1]
 		gap := min(sc(3)+min(sc(3), extra/10), (end-start)/4)

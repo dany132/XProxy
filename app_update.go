@@ -28,7 +28,7 @@ import (
 // Distribution builds pin the official repository at link time. The public
 // key is retained only for verifying historical signed releases and cleanup.
 // An unconfigured development build does not request application updates.
-var appUpdateRepo string
+var appUpdateRepo = "dany132/XProxy"
 var appUpdatePublicKey string
 
 const (
@@ -713,6 +713,9 @@ func verifyAppGitHubRelease(ctx context.Context, c *http.Client, t appUpdateTrus
 }
 
 func checkAppGitHubPortableRelease(ctx context.Context, c *http.Client, t appUpdateTrust, current string) (*appRelease, error) {
+	return checkPortableChannel(ctx, c, t, current, false)
+}
+func checkPortableChannel(ctx context.Context, c *http.Client, t appUpdateTrust, current string, stableOnly bool) (*appRelease, error) {
 	cv, ok := parseAppReleaseVersion(current)
 	if !ok || !appReleaseIsGitHubPortable(current) || !appUpdateRepoPattern.MatchString(t.repo) {
 		return nil, errors.New("не определена текущая версия или источник обновления XProxy")
@@ -733,7 +736,7 @@ func checkAppGitHubPortableRelease(ctx context.Context, c *http.Client, t appUpd
 		version := strings.TrimPrefix(r.Tag, "v")
 		v, valid := parseAppReleaseVersion(version)
 		if !valid || r.Tag != "v"+version || !appReleaseIsGitHubPortable(version) || r.Draft ||
-			r.Prerelease != (v[3] != 1_000_000_000) || cv[3] == 1_000_000_000 && r.Prerelease || !appIsNewer(version, current) {
+			r.Prerelease != (v[3] != 1_000_000_000) || (stableOnly || cv[3] == 1_000_000_000) && r.Prerelease || !appIsNewer(version, current) {
 			continue
 		}
 		if version == latest && chosen != nil {

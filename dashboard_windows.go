@@ -226,7 +226,11 @@ func updateDashboardProgramHeadings() {
 		caption = fmt.Sprintf("Исполняемый файл · %d из %d", len(displayedPrograms), len(state.Rules))
 	}
 	setText(programCount, caption)
-	setText(mainRuleLabel, "Путь")
+	if prefs.HiddenMetrics&8 != 0 {
+		setText(mainRuleLabel, "Маршрут Xray")
+	} else {
+		setText(mainRuleLabel, "Путь")
+	}
 }
 
 func showProgramSearch(show bool) {
@@ -254,6 +258,22 @@ func dashboardControlVisible(h uintptr) bool {
 func dashboardShortcut(m msg, ctrlDown bool) bool {
 	if m.Message != 0x100 {
 		return false
+	}
+	if m.WParam == 0x1b && dashboardCancel != nil {
+		dashboardCancel()
+		return true
+	}
+	if ctrlDown && m.WParam == 'T' {
+		if m.LParam&(1<<30) == 0 {
+			togglePinned()
+		}
+		return true
+	}
+	if ctrlDown && m.WParam == 'B' {
+		if m.LParam&(1<<30) == 0 {
+			pickBestGET()
+		}
+		return true
 	}
 	if ctrlDown && m.WParam == 'F' {
 		showProgramSearch(true)
@@ -297,7 +317,15 @@ func openServerCheckMenu() {
 	}
 	var r windowRect
 	call("GetWindowRect", h, uintptr(unsafe.Pointer(&r)))
-	if chosen := openMenuAligned(r.right, r.bottom+4, 0x08, serverCheckItems()); chosen != 0 {
+	items := serverCheckItems()
+	if i := sel(idProfiles); i < 0 || i >= len(state.Profiles) {
+		for j := range items {
+			if items[j].id != idCheckAll || len(state.Profiles) == 0 {
+				items[j].flags |= 3
+			}
+		}
+	}
+	if chosen := openMenuAligned(r.right, r.bottom+4, 0x08, items); chosen != 0 {
 		probeServers(chosen)
 	}
 }

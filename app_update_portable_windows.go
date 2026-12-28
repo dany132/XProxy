@@ -99,11 +99,15 @@ func appUpdatePrepareGitHubPortable(ctx context.Context, installedBase string, t
 
 func appUpdatePrepareGitHubPortableWith(ctx context.Context, client *http.Client, installedBase string, trust appUpdateTrust, r appRelease,
 	write func(*os.File, appReleaseManifest) error, storage appUpdatePortableStorage, holdParents func(string) (func(), error)) (string, error) {
-	current, currentOK := parseAppReleaseVersion(appVersion)
+	return preparePortableFromVersion(ctx, client, installedBase, trust, r, write, storage, holdParents, appVersion)
+}
+func preparePortableFromVersion(ctx context.Context, client *http.Client, installedBase string, trust appUpdateTrust, r appRelease,
+	write func(*os.File, appReleaseManifest) error, storage appUpdatePortableStorage, holdParents func(string) (func(), error), version string) (string, error) {
+	current, currentOK := parseAppReleaseVersion(version)
 	next, nextOK := parseAppReleaseVersion(r.Version)
 	if !currentOK || !nextOK || (current[3] == 1_000_000_000 && next[3] != current[3]) ||
 		!appReleaseIsGitHubPortable(r.Version) || len(r.signature) != 0 || r.tag != "v"+r.Version ||
-		!appIsNewer(r.Version, appVersion) {
+		!appIsNewer(r.Version, version) {
 		return "", errors.New("недопустимый выпуск переносного XProxy")
 	}
 	proofCtx, cancel := context.WithTimeout(ctx, 25*time.Second)

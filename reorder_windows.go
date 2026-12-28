@@ -30,7 +30,7 @@ func listReorderMenu(h, l uintptr) {
 			status()
 		}
 	}
-	if index < 0 || index >= count || (id == idProfiles && count < 2) {
+	if index < 0 || index >= count {
 		return
 	}
 	filtered := id == idRules && strings.TrimSpace(textOf(controls[idProgramSearch])) != ""
@@ -43,6 +43,9 @@ func listReorderMenu(h, l uintptr) {
 	}
 	other := index
 	items := []menuItem{a, b}
+	if id == idProfiles {
+		items = append(items, item(825, "TCP для всех серверов"), item(826, "GET для всех серверов"), item(820, "Лучший GET-пинг · Ctrl+B"), item(821, "История проверок"), item(822, "Сортировать по GET"), item(823, "Сортировать по скорости"), item(824, "Сортировать по имени"))
+	}
 	if id == idRules {
 		if filtered {
 			items = nil
@@ -50,6 +53,27 @@ func listReorderMenu(h, l uintptr) {
 		items = append([]menuItem{item(copyPath, "Копировать путь")}, items...)
 	}
 	switch openMenu(x, y, items) {
+	case 825:
+		probeServers(825)
+		return
+	case 826:
+		probeServers(826)
+		return
+	case 820:
+		pickBestGET()
+		return
+	case 821:
+		showMetricHistory(state.Profiles[index])
+		return
+	case 822:
+		sortServers(serverMetricGET, index)
+		return
+	case 823:
+		sortServers(serverMetricSpeed, index)
+		return
+	case 824:
+		sortServers(-1, index)
+		return
 	case copyPath:
 		if id == idRules {
 			i := visibleRuleIndex(index)

@@ -215,13 +215,15 @@ func TestAppUpdate0725PortableProfilePeer(t *testing.T) {
 	if err := json.Unmarshal(nextRaw, &b); err != nil {
 		t.Fatal(err)
 	}
+	delete(a, "DNS")
+	delete(b, "DNS")
 	if !reflect.DeepEqual(a, b) {
 		t.Fatal("0.7.25 saved profile lost or changed fields after current decoding")
 	}
 	if len(got.Profiles) != 2 || len(got.Rules) != 2 || len(got.Subscriptions) != 1 ||
 		len(got.Sites.Categories) != 9 || len(got.Sites.Domains) != 1 || len(got.Sites.IPGroups) != 1 ||
-		!got.Sites.Enabled || !got.Sites.AutoBrowser || !got.DNS.Enabled || got.DNS.SitesEnabled ||
-		got.DNS.DoHURL != "https://dns.example.invalid/dns-query" ||
+		!got.Sites.Enabled || !got.Sites.AutoBrowser || got.DNS.Enabled || got.DNS.SitesEnabled ||
+		got.DNS.DoHURL != "" ||
 		globalServer(got) != "222222222222222222222222" {
 		t.Fatal("legacy state or new DNS default not preserved")
 	}
@@ -287,7 +289,7 @@ func TestAppUpdate0725PortableProfilePeer(t *testing.T) {
 			}
 		}
 	}
-	if !state.DNS.Enabled || state.DNS.SitesEnabled || prefs.AutoConnect {
+	if state.DNS.Enabled || state.DNS.SitesEnabled || prefs.AutoConnect {
 		t.Fatal("native dashboard loading changed old feature preferences")
 	}
 	if err := validateAppUpdateProfileIntegrity(digestBefore); err != nil {

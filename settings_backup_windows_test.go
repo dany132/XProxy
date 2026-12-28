@@ -51,7 +51,7 @@ func TestSettingsEncryptedPreviousAndPreUpdateSnapshot(t *testing.T) {
 	if err := saveState(initial); err != nil {
 		t.Fatal(err)
 	}
-	oldPrefs := preferences{false, true, true}
+	oldPrefs := preferences{StartInTray: false, AutoConnect: true, CheckRoute: true}
 	if err := savePreferences(oldPrefs); err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestSettingsEncryptedPreviousAndPreUpdateSnapshot(t *testing.T) {
 	if err := saveState(next); err != nil {
 		t.Fatal(err)
 	}
-	if err := savePreferences(preferences{true, false, false}); err != nil {
+	if err := savePreferences(preferences{StartInTray: true, AutoConnect: false, CheckRoute: false}); err != nil {
 		t.Fatal(err)
 	}
 	oldCipher := settingsFile(t, root, settingsProfilePreviousLeaf)
@@ -142,7 +142,7 @@ func TestSettingsMissingPrimaryCannotBecomeEmptyAndExplicitRestore(t *testing.T)
 	if err := saveState(want); err != nil {
 		t.Fatal(err)
 	}
-	if err := savePreferences(preferences{true, false, true}); err != nil {
+	if err := savePreferences(preferences{StartInTray: true, AutoConnect: false, CheckRoute: true}); err != nil {
 		t.Fatal(err)
 	}
 	wantCipher := settingsFile(t, root, settingsProfileLeaf)
@@ -190,7 +190,7 @@ func TestSettingsCorruptOriginalRetainedEncryptedBeforeRecovery(t *testing.T) {
 	if err := saveState(settingsFixtureState(t, "keep")); err != nil {
 		t.Fatal(err)
 	}
-	if err := savePreferences(preferences{false, true, true}); err != nil {
+	if err := savePreferences(preferences{StartInTray: false, AutoConnect: true, CheckRoute: true}); err != nil {
 		t.Fatal(err)
 	}
 	beforePrefs := settingsFile(t, root, settingsPreferencesLeaf)
@@ -310,7 +310,7 @@ func TestSettingsNativePinnedFixtureBackup(t *testing.T) {
 	if !bytes.Equal(cipher, settingsFile(t, root, settingsProfilePreviousLeaf)) {
 		t.Fatal("native pinned backup changed")
 	}
-	if err := savePreferences(preferences{true, false, true}); err != nil {
+	if err := savePreferences(preferences{StartInTray: true, AutoConnect: false, CheckRoute: true}); err != nil {
 		t.Fatal(err)
 	}
 	if err := snapshotSettingsBeforeUpdate("1.0.0"); err != nil {
@@ -333,7 +333,7 @@ func TestSettingsCheckpointFailureOffersOnlyVerifiedProfileExport(t *testing.T) 
 	old := confirmedProfileIdentity
 	confirmedProfileIdentity = profileIdentitySession{sid: sid, root: root}
 	defer func() { confirmedProfileIdentity = old; release() }()
-	initial, prevPrefs := settingsFixtureState(t, "verified"), (preferences{true, false, true})
+	initial, prevPrefs := settingsFixtureState(t, "verified"), (preferences{StartInTray: true, AutoConnect: false, CheckRoute: true})
 	if err := saveState(initial); err != nil {
 		t.Fatal(err)
 	}
@@ -458,7 +458,7 @@ func TestSettingsExplicitRecoveryPreservesHealthyOtherLeaf(t *testing.T) {
 	if err := saveState(first); err != nil {
 		t.Fatal(err)
 	}
-	if err := savePreferences(preferences{true, false, false}); err != nil {
+	if err := savePreferences(preferences{StartInTray: true, AutoConnect: false, CheckRoute: false}); err != nil {
 		t.Fatal(err)
 	}
 	if err := initializeSettingsGuard(); err != nil {
@@ -474,7 +474,7 @@ func TestSettingsExplicitRecoveryPreservesHealthyOtherLeaf(t *testing.T) {
 		t.Fatal(err)
 	}
 	snapshot := settingsFile(t, root, settingsPreUpdateLeaf)
-	if err := savePreferences(preferences{false, true, true}); err != nil {
+	if err := savePreferences(preferences{StartInTray: false, AutoConnect: true, CheckRoute: true}); err != nil {
 		t.Fatal(err)
 	}
 	validPrefs := settingsFile(t, root, settingsPreferencesLeaf)

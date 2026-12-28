@@ -130,7 +130,8 @@ func githubComponentClient(download bool) *http.Client {
 	t.DisableKeepAlives = true
 	timeout := 13 * time.Second
 	if download {
-		timeout = 60 * time.Second
+		timeout = 10 * time.Minute
+		t.ResponseHeaderTimeout = 30 * time.Second
 	}
 	return &http.Client{Transport: t, Timeout: timeout, CheckRedirect: func(r *http.Request, via []*http.Request) error {
 		if !download || len(via) > 4 || r.URL.Scheme != "https" || r.URL.User != nil || r.URL.Port() != "" || r.URL.Fragment != "" {
@@ -272,7 +273,7 @@ func fetchVerifiedCore(ctx context.Context, c *http.Client, u componentUpdate) (
 		return nil, fmt.Errorf("в официальных метаданных нет допустимого архива с SHA-256")
 	}
 	observe.emit(diagUpdateCore, diagUpdateDownload, diagUpdateStarted)
-	b, e := readComponentResponse(ctx, c, u.Package.URL, u.Package.Size, false)
+	b, e := transferComponent(packageContext(ctx, u.Package.Digest), c, u.Package.URL, u.Package.Size)
 	observe.finish(diagUpdateCore, diagUpdateDownload, diagUpdateSucceeded, e)
 	if e != nil {
 		return nil, e

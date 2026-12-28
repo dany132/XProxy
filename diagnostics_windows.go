@@ -120,6 +120,7 @@ func refreshDiagPreview() {
 	diagCurrent, diagSnapshotHistory = events, coverage
 	diagSnapshotXray = diagCurrentXrayVersion()
 	var out strings.Builder
+	out.WriteString(sessionReport() + "\r\n\r\n")
 	fmt.Fprintf(&out, "Снимок обновлён %s.\r\n\r\n", diagSnapshotAt.Format("02.01 15:04:05 -07:00"))
 	if coverage.readIncomplete || coverage.retentionBound || coverage.omittedStored > 0 {
 		out.WriteString("История может быть неполной. Показаны доступные записи.\r\n\r\n")

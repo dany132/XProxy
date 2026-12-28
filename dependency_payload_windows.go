@@ -126,6 +126,9 @@ func allowedDependencyURL(u *url.URL) bool {
 }
 
 func downloadPinnedDependency(ctx context.Context, d pinnedDependency) ([]byte, error) {
+	if d == dependencies.core || d == dependencies.filter {
+		return downloadPinnedOnce(ctx, d)
+	}
 	return retryPackage(ctx, func() ([]byte, error) { return downloadPinnedOnce(ctx, d) })
 }
 func retryPackage(ctx context.Context, get func() ([]byte, error)) ([]byte, error) {
@@ -159,6 +162,13 @@ func downloadPinnedOnce(ctx context.Context, d pinnedDependency) ([]byte, error)
 		}
 		return nil
 	}}
+	if d == dependencies.core || d == dependencies.filter {
+		size := int64(16697596)
+		if d == dependencies.filter {
+			size = 1906765
+		}
+		return transferComponent(packageContext(ctx, "sha256:"+d.sha256), client, d.origin, size)
+	}
 	res, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("GitHub недоступен")

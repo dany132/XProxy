@@ -79,7 +79,7 @@ func fetchVerifiedFilterZip(ctx context.Context, c *http.Client, u componentUpda
 	}
 	expected, _ := u.Package.sha256()
 	observe.emit(diagUpdateManagedFilter, diagUpdateDownload, diagUpdateStarted)
-	b, e := readComponentResponse(ctx, c, u.Package.URL, u.Package.Size, false)
+	b, e := transferComponent(packageContext(ctx, u.Package.Digest), c, u.Package.URL, u.Package.Size)
 	observe.finish(diagUpdateManagedFilter, diagUpdateDownload, diagUpdateSucceeded, e)
 	if e != nil {
 		return nil, e

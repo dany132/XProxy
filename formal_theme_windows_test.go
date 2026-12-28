@@ -73,11 +73,12 @@ func TestSettingsMenuGroupOrderAndExportLabel(t *testing.T) {
 	items := settingsMenuItems()
 	want := []int{
 		idAutoStart, idStartupTray, idAutoConnect, 0,
-		idSubscriptionsDialog, idDNSSettings, idSiteRules, 0,
+		idSubscriptionsDialog, idSiteRules, 0,
 		idImport, idExport, 0,
 		idCheckComponents, idComponentUpdates, 0,
-		idAppUpdate, 0, idDiagnostics, idCheckRoute, idHelp,
+		idAppUpdate,
 	}
+	want = append(want, 0, idDiagnostics, idCheckRoute, 840, idHelp)
 	if len(items) != len(want) {
 		t.Fatalf("settings has %d rows, want %d", len(items), len(want))
 	}

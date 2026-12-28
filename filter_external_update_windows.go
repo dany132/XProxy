@@ -458,13 +458,13 @@ func stageExternalFilterComponentUpdate(ctx context.Context, offer componentUpda
 	u.baseline = s.baseline()
 	u.token = id()
 
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
 	c := routedComponentClient(ctx, true)
 	var packages [2][]byte
 	for i, p := range [...]externalFilterPackage{externalFilterFrom, externalFilterTo} {
 		observe.emit(diagUpdateExternalFilter, diagUpdateDownload, diagUpdateStarted)
-		b, err := readComponentResponse(ctx, c, p.url(), p.size, false)
+		b, err := transferComponent(packageContext(ctx, "sha256:"+p.digest), c, p.url(), p.size)
 		observe.finish(diagUpdateExternalFilter, diagUpdateDownload, diagUpdateSucceeded, err)
 		if err != nil {
 			return nil, fmt.Errorf("не удалось подготовить официальный ProxiFyre %s: %w", p.version, err)

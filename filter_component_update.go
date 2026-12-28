@@ -309,8 +309,12 @@ func (u *filterComponentUpdate) commit() error {
 	if err := u.ready(false); err != nil {
 		return err
 	}
-	// This is the sole commit point. Neither directory is removed here.
-	return os.Remove(u.journal())
+	// The journal removal remains the sole commit point.
+	if err := os.Remove(u.journal()); err != nil {
+		return err
+	}
+	u.rememberPrior()
+	return nil
 }
 
 func (u *filterComponentUpdate) rollback() error {

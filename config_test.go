@@ -237,7 +237,7 @@ func TestServerForNewProgramRuleKeepsGlobalSelection(t *testing.T) {
 	}
 }
 
-func TestSiteDNSUsesSeparateOptInAndOrdinarySelectedResolverRoute(t *testing.T) {
+func TestRetiredDNSFlagsCannotAlterSiteOrProgramRoutes(t *testing.T) {
 	for _, raw := range []string{
 		"socks5://proxy-fixture.invalid:1080",
 		vless + "type=tcp&security=tls&sni=proxy-fixture.invalid",
@@ -277,7 +277,7 @@ func TestSiteDNSUsesSeparateOptInAndOrdinarySelectedResolverRoute(t *testing.T) 
 					}
 					disabled := s
 					disabled.DNS = DNSSettings{}
-					_, untouchedFilter, err := configsWithActivity(disabled, ports, activity, "")
+					normal, untouchedFilter, err := configsWithActivity(disabled, ports, activity, "")
 					if err != nil || !reflect.DeepEqual(filter, untouchedFilter) {
 						t.Fatalf("DNS opt-in modified Windows filter config: %v", err)
 					}
@@ -298,19 +298,10 @@ func TestSiteDNSUsesSeparateOptInAndOrdinarySelectedResolverRoute(t *testing.T) 
 							}
 						}
 					}
-					appActive := m.appDNS && m.appRule
-					if appActive || m.siteDNS {
-						dns, ok := x["dns"].(obj)
-						if !ok || dnsCount != 1 || dns["tag"] != dnsQueryTag || !reflect.DeepEqual(dns["servers"], []string{s.DNS.DoHURL}) {
-							t.Fatal("expected exactly one tagged HTTPS resolver, with no system fallback server")
-						}
-					} else if x["dns"] != nil || dnsCount != 0 {
-						t.Fatal("added an implicit resolver without matching scope")
+					if dnsCount != 0 || x["dns"] != nil || !reflect.DeepEqual(x, normal) {
+						t.Fatal("legacy flags changed routing")
 					}
 					domainOut := prefix
-					if m.siteDNS {
-						domainOut = siteDNSOutbound
-					}
 					if rules[siteDomainProxyRuleTag]["outboundTag"] != domainOut ||
 						!reflect.DeepEqual(rules[siteDomainProxyRuleTag]["domain"], []string{"geosite:youtube", "domain:page.fixture.invalid"}) ||
 						rules[siteIPProxyRuleTag]["outboundTag"] != prefix || rules[siteDirectTag]["outboundTag"] != siteDirectTag ||
@@ -319,9 +310,7 @@ func TestSiteDNSUsesSeparateOptInAndOrdinarySelectedResolverRoute(t *testing.T) 
 					}
 					if m.appRule {
 						target := prefix
-						if appActive {
-							target = appDNSOutbound
-						}
+
 						if rules["xproxy-app-1"]["outboundTag"] != target {
 							t.Fatal("site opt-in altered the existing EXE route")
 						}
@@ -333,16 +322,10 @@ func TestSiteDNSUsesSeparateOptInAndOrdinarySelectedResolverRoute(t *testing.T) 
 					if out[prefix]["targetStrategy"] != nil || out[siteDirectTag]["targetStrategy"] != nil {
 						t.Fatal("ordinary or direct connection was forced to use DNS")
 					}
-					if m.siteDNS {
-						clone := out[siteDNSOutbound]
-						if clone["targetStrategy"] != "ForceIP" || !reflect.DeepEqual(clone["settings"], p.Outbound["settings"]) ||
-							!reflect.DeepEqual(clone["streamSettings"], p.Outbound["streamSettings"]) || clone["protocol"] != p.Outbound["protocol"] {
-							t.Fatal("the site DNS clone changed underlying selected server or failed to resolve before dialing")
-						}
-					} else if out[siteDNSOutbound] != nil {
+					if out[siteDNSOutbound] != nil {
 						t.Fatal("created site DNS clone with opt-in off")
 					}
-					if (out[appDNSOutbound] != nil) != appActive {
+					if out[appDNSOutbound] != nil {
 						t.Fatal("EXE DNS did not honor its own opt-in")
 					}
 				})

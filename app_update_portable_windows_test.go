@@ -362,7 +362,7 @@ func TestAppUpdateGitHubPortableStageRejectsPreviewAndReportsRateLimit(t *testin
 			t.Fatal(err)
 		}
 		r := appRelease{appReleaseManifest: m, tag: "v" + version, manifest: appTestGitHubPortableJSON(t, m)}
-		stage, err := appUpdatePrepareGitHubPortableWith(context.Background(), client, base, trust, r, write, testPortableUpdateStorage, hold)
+		stage, err := preparePortableFromVersion(context.Background(), client, base, trust, r, write, testPortableUpdateStorage, hold, "0.7.38")
 		if err == nil || stage != "" {
 			t.Fatal("bad release accepted")
 		}

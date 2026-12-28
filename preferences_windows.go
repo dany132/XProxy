@@ -19,9 +19,12 @@ const (
 )
 
 type preferences struct {
-	StartInTray bool
-	AutoConnect bool
-	CheckRoute  bool
+	Children      bool   `json:",omitempty"`
+	BackupID      string `json:",omitempty"`
+	HiddenMetrics int    `json:",omitempty"`
+	StartInTray   bool
+	AutoConnect   bool
+	CheckRoute    bool
 }
 
 var prefs = preferences{StartInTray: true, AutoConnect: true}
@@ -48,10 +51,6 @@ func queryStartupStatus() {
 // Scheduler inspection and copy recovery run off the UI thread. The updated
 // app announces that it is ready before starting this optional work.
 func beginStartupCopyRefresh(h uintptr) {
-	if localBuild == "true" {
-		go queryStartupStatus()
-		return
-	}
 	pendingUpdateStartupCopy.start(
 		func() startupCopyResult { return refreshConfirmedStartupCopy(startupEnabled, refreshStartupExecutable) },
 		func() { call("PostMessageW", h, wmUpdateStartupCopy, 0, 0) },
@@ -268,7 +267,8 @@ func settingsMenuItems() []menuItem {
 	if startupCopyPending {
 		update.flags |= 3
 	}
-	items = append(items, sep, update, sep, item(idDiagnostics, "Диагностика"), route, item(idHelp, "Справка"))
+	items = append(items, sep, update)
+	items = append(items, sep, item(idDiagnostics, "Диагностика"), route, item(840, "Сеанс, маршруты и столбцы…"), item(idHelp, "Справка"))
 	if !trayReady {
 		items = append(items, sep, item(idTrayExit, "Выход"))
 	}
@@ -333,6 +333,8 @@ func settingsMenu() {
 		openComponentUpdateOverview()
 	case idAppUpdate:
 		handleAppUpdateMenu()
+	case 840:
+		showSessionMenu(bounds.right, bounds.bottom)
 	case idDiagnostics:
 		openDiagnostics()
 	case idTrayExit:

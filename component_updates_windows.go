@@ -432,6 +432,12 @@ func renderOverviewProgress(phase uint32) {
 			label = "Подготовка пакета…"
 			if p := componentDownloadPercent.Load(); p >= 0 {
 				label = fmt.Sprintf("Загрузка · %d%%", p)
+				if speed := componentRate.Load(); speed > 0 && p < 100 {
+					label += fmt.Sprintf("\r\n%d КиБ/с", speed)
+					if sec := componentETA.Load(); sec > 0 {
+						label += fmt.Sprintf(" · ≈ %d:%02d", sec/60, sec%60)
+					}
+				}
 			}
 		}
 		setText([]uintptr{core, filter}[i], label)

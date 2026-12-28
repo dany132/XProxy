@@ -209,7 +209,7 @@ func stageFilterComponentUpdateContext(ctx context.Context, u componentUpdate) (
 	if err := checkManagedFilterCompatibilityContext(ctx, u.Latest); err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
 
 	if !nonReparse(tx.live(), true) {

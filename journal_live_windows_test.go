@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
-	"syscall"
+
 	"testing"
 	"time"
 	"unsafe"
@@ -93,13 +93,26 @@ func TestJournalNativeAppUpdateLiveRow(t *testing.T) {
 	}
 	assertNative := func(wantRows uintptr, wantLast string) {
 		t.Helper()
-		if n := send(h, 0xba, 0, 0); n != wantRows {
-			t.Fatalf("native rows=%d, want %d: %s", n, wantRows, textOf(h))
+		var rows []string
+		withJournalDC(h, func(dc uintptr) {
+			for _, e := range journalTable.entries {
+				if journalTable.visible(e) {
+					rows = append(rows, journalTableLine(e, dc, journalTable.cols))
+				}
+			}
+		})
+		if uintptr(len(rows)) != wantRows || !strings.Contains(rows[len(rows)-1], wantLast) {
+			t.Fatalf("logical rows %q", rows)
 		}
-		raw := journalTestNativeRaw(t, h)
-		_, last := findJournalNativeRow(t, h, raw, wantRows-1)
-		if !strings.Contains(syscall.UTF16ToString(last), wantLast) {
-			t.Fatalf("native last row = %q, want %q", syscall.UTF16ToString(last), wantLast)
+		lines := strings.Split(strings.Join(rows, "\r\n"), "\r\n")
+		if n := send(h, 0xba, 0, 0); n != uintptr(len(lines)) {
+			t.Fatalf("native rows %d want %d", n, len(lines))
+		}
+		for i, want := range lines {
+			_, _, got, ok := journalNativeLine(h, uintptr(i))
+			if !ok || got != want {
+				t.Fatalf("line %d %q want %q", i, got, want)
+			}
 		}
 	}
 	assertNative(3, "15%")

@@ -363,6 +363,11 @@ func (t *componentCoreTransaction) Commit() error {
 	if _, ok := componentCoreBinary(t.root, t.candidate); !ok {
 		return fmt.Errorf("подготовленное ядро Xray недоступно")
 	}
+	if previous, _, ok := selectedCoreFromSnapshot(t.root, t.previous); ok && previous != t.candidate {
+		if err := atomicWrite(filepath.Join(t.root, "previous-xray.json"), jsonBytes(previous)); err != nil {
+			return fmt.Errorf("Не удалось сохранить сведения о предыдущей версии Xray")
+		}
+	}
 	if err := atomicWrite(filepath.Join(t.root, componentCoreSelection), t.candidateSelection().body); err != nil {
 		return fmt.Errorf("не удалось сохранить выбранную версию Xray: %w", err)
 	}
@@ -425,7 +430,7 @@ func prepareComponentCore(ctx context.Context, u componentUpdate, sites SiteRule
 	if current != u.Current {
 		return nil, fmt.Errorf("версия Xray изменилась; повторите проверку обновлений")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
 	b, e := fetchVerifiedCore(ctx, routedComponentClient(ctx, true), u)
 	if e != nil {
@@ -481,6 +486,9 @@ func prepareComponentCore(ctx context.Context, u componentUpdate, sites SiteRule
 		return nil, fmt.Errorf("не удалось проверить каталог обновления")
 	} else if e = os.Rename(work, dir); e != nil {
 		return nil, fmt.Errorf("не удалось сохранить отдельную версию Xray")
+	}
+	if err := recordVerifiedCore(root, candidate); err != nil {
+		return nil, err
 	}
 	return &componentCoreTransaction{root: root, previous: previous, candidate: candidate}, nil
 }

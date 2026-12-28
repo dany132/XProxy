@@ -377,6 +377,7 @@ func testAppUpdateNonAdjacentReplacement(t *testing.T, previous, payload []byte,
 		}
 		// JSON preserves the normalized shape without comparing Go's numeric
 		// representations in dynamic outbound fields.
+		want.DNS = DNSSettings{}
 		if globalServer(have) != p.ID || !bytes.Equal(jsonBytes(have), jsonBytes(want)) {
 			t.Fatal("servers, subscription, rules, DNS or selection did not round-trip")
 		}
@@ -463,7 +464,7 @@ func TestAppUpdateNonAdjacentPeer(t *testing.T) {
 	}
 	s, err := loadState()
 	if err != nil || len(s.Profiles) != 2 || len(s.Subscriptions) != 1 || len(s.Rules) != 1 ||
-		globalServer(s) == "" || !s.Sites.Enabled || !s.DNS.Enabled {
+		globalServer(s) == "" || !s.Sites.Enabled || s.DNS.Enabled {
 		t.Fatal("new process could not read configured fixtures")
 	}
 	if err := readPreferences(); err != nil || prefs.StartInTray || !prefs.AutoConnect {

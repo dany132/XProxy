@@ -431,7 +431,7 @@ func TestCleanupBATSelfStageRunsOnlyAfterVerifiedHelperExit(t *testing.T) {
 // the BAT, any helper EXE, or any elevated command from this test.
 func TestCleanupStageSelfCleanupPowerShellFixtures(t *testing.T) {
 	engine := "pwsh"
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" && os.Getenv("XPROXY_TEST_PWSH7") != "1" {
 		engine = "powershell.exe"
 	}
 	ps, err := exec.LookPath(engine)

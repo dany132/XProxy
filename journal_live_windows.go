@@ -3,6 +3,7 @@
 package main
 
 import (
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -86,12 +87,9 @@ func (v *journalTableView) updateLive(h uintptr, key *journalLiveRow, e journalE
 	if v.external || v.cols[4] <= 0 {
 		return false
 	}
-	line := uintptr(0)
+	count := send(h, 0xba, 0, 0)
 	for i, old := range v.entries {
 		if old.live != key {
-			if v.visible(old) {
-				line++
-			}
 			continue
 		}
 		// Confirm the actual native row still matches the tracked one
@@ -100,7 +98,10 @@ func (v *journalTableView) updateLive(h uintptr, key *journalLiveRow, e journalE
 		var a, b uintptr
 		if v.visible(old) && v.visible(e) {
 			var ok bool
-			a, b, ok = v.checkedNativeRow(h, line, old)
+			if count == 0 || i != len(v.entries)-1 {
+				return false
+			}
+			a, b, ok = v.checkedNativeRow(h, count-1, old)
 			if !ok {
 				v.external = true
 				return false
@@ -190,13 +191,23 @@ func journalReplaceNative(h, start, end uintptr, text string, failed bool, cols 
 }
 
 func (v *journalTableView) checkedNativeRow(h, line uintptr, e journalEntry) (a, b uintptr, ok bool) {
-	a, b, actual, ok := journalNativeLine(h, line)
-	if !ok {
-		return 0, 0, false
-	}
 	var expected string
 	withJournalDC(h, func(dc uintptr) { expected = journalTableLine(e, dc, v.cols) })
-	return a, b, actual == expected
+	parts := strings.Split(expected, "\r\n")
+	if uintptr(len(parts)) > line+1 {
+		return 0, 0, false
+	}
+	for i, part := range parts {
+		start, end, actual, valid := journalNativeLine(h, line+1-uintptr(len(parts))+uintptr(i))
+		if !valid || actual != part {
+			return 0, 0, false
+		}
+		if i == 0 {
+			a = start
+		}
+		b = end
+	}
+	return a, b, true
 }
 
 func (v *journalTableView) insertNativeAheadOfLive(h, a uintptr, e journalEntry) {

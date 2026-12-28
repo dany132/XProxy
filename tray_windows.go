@@ -3,6 +3,7 @@
 package main
 
 import (
+	"strings"
 	"time"
 	"unsafe"
 )
@@ -73,11 +74,35 @@ func trayMenuAt(pt point) {
 		route.id == idStart && (locked || !state.hasRoutes() || globalServer(state) == "") {
 		route.flags = 3
 	}
-	id := openNativeTrayMenu(pt, []menuItem{item(idTrayOpen, "Открыть XProxy"), route, {flags: 0x800}, item(idTrayExit, "Выход")})
+	items := []menuItem{item(idTrayOpen, "Открыть XProxy"), route, checked(810, "Поверх других окон", dashboardPinned)}
+	var targets []string
+	if canQuickSwitch() {
+		for _, p := range state.Profiles {
+			if len(targets) >= 10 {
+				break
+			}
+			if p.SubscriptionStale || p.ID == globalServer(state) {
+				continue
+			}
+			if len(targets) == 0 {
+				items = append(items, menuItem{flags: 0x800})
+			}
+			items = append(items, item(900+len(targets), "Выбрать · "+strings.ReplaceAll(p.Name, "&", "&&")))
+			targets = append(targets, p.ID)
+		}
+	}
+	items = append(items, menuItem{flags: 0x800}, item(idTrayExit, "Выход"))
+	id := openNativeTrayMenu(pt, items)
+	if !appLegacyCleanupExitRequested && id >= 900 && id-900 < len(targets) {
+		quickSwitch(targets[id-900])
+		return
+	}
 	if appLegacyCleanupExitRequested {
 		return
 	}
 	switch id {
+	case 810:
+		togglePinned()
 	case idTrayOpen:
 		showMainWindow()
 	case idTrayExit:

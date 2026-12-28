@@ -24,7 +24,28 @@ func matchingProgramRulesWithPaths(rules []Rule, query string, resolved programR
 	needle := key(strings.TrimSpace(query))
 	indices := make([]int, 0, len(rules))
 	for i, r := range rules {
-		if strings.Contains(key(r.Path), needle) || strings.Contains(key(resolved.lookup(r.Path).path), needle) {
+		found, known := resolved[activityKey(r.Path)]
+		match := true
+		for _, term := range strings.Fields(needle) {
+			switch term {
+			case ":нет":
+				match = known && found.path == ""
+			case ":есть":
+				match = found.path != ""
+			case ":обновлено":
+				match = found.path != "" && !strings.EqualFold(found.path, r.Path)
+			default:
+				negative := strings.HasPrefix(term, "-") && len(term) > 1
+				if negative {
+					term = term[1:]
+				}
+				match = (strings.Contains(key(r.Path), term) || strings.Contains(key(found.path), term)) != negative
+			}
+			if !match {
+				break
+			}
+		}
+		if match {
 			indices = append(indices, i)
 		}
 	}
