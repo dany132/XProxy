@@ -17,7 +17,7 @@ import (
 func TestGitHubPortableReleasePolicy(t *testing.T) {
 	for version, want := range map[string]bool{
 		"0.7.30": false, "0.7.31": false, "0.7.32": false, "0.7.33": false,
-		"0.7.34": true, "0.7.34-preview.1": true, "0.8.0": true, "1.0.0": true, "bad": false,
+		"0.7.34": true, "0.7.34-preview.1": true, "0.7.42": true, "0.7.43": false, "0.8.0": false, "1.0.0": false, "bad": false,
 	} {
 		if got := releaseGitHubPortable(version); got != want {
 			t.Errorf("%s GitHub portable=%t, want %t", version, got, want)

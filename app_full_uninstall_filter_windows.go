@@ -171,11 +171,11 @@ func fullFilterObserve() (appFullUninstallFilterPlanState, error) {
 	if hasJournal() || anyFilterComponentUpdatePending() {
 		return retain("сначала требуется восстановление сетевого сеанса или обновления")
 	}
-	base, err := appUpdateBasePath()
+	base, err := defaultBase043()
 	if err != nil {
 		return retain("не подтверждён системный путь установки")
 	}
-	root := filepath.Join(filepath.Dir(base), "XProxy")
+	root := filepath.Join(filepath.Dir(base))
 	s, err := fullFilterInspectSCM()
 	if err != nil {
 		return retain("Windows не подтвердила состояние или зависимости службы")

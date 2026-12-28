@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	appUpdateInstalledDir  = "XProxyApp"
+	appUpdateInstalledDir  = "App"
 	appUpdateInstalledName = "XProxy.exe"
 	appUpdateStagedName    = "payload.exe"
 	appUpdateSetupPartial  = "setup.download"
@@ -55,7 +55,7 @@ func appUpdatePathCheck(p string, dir bool) error {
 	return nil
 }
 
-func appUpdateBasePath() (string, error) {
+func defaultBase043() (string, error) {
 	// FOLDERID_ProgramFilesX64. Do not trust inherited environment variables
 	// for any directory from which the elevated updater executes code.
 	id := syscall.GUID{Data1: 0x6d809377, Data2: 0x6af0, Data3: 0x444b, Data4: [8]byte{0x89, 0x57, 0xa3, 0x77, 0x3f, 0x02, 0x20, 0x0e}}
@@ -90,14 +90,14 @@ func appUpdateBasePath() (string, error) {
 			break
 		}
 	}
-	return filepath.Join(s, appUpdateInstalledDir), nil
+	return filepath.Join(s, "XProxy", appUpdateInstalledDir), nil
 }
 
 // Keep the existing Task Scheduler command stable. Once the scheduled copy is
 // update-aware, it forwards its requested startup mode to the actual updater
 // target. An arbitrary portable EXE cannot forward with elevated permissions.
 func appUpdateScheduledCopy(base string) string {
-	return filepath.Join(filepath.Dir(base), "XProxy", "startup", "XProxy.exe")
+	return filepath.Join(filepath.Dir(base), "startup", "XProxy.exe")
 }
 
 func forwardAppUpdateStartup() bool {

@@ -19,8 +19,8 @@ $expectedSid = 'S-1-5-21-111-222-333-1001'
 $otherSid = 'S-1-5-21-111-222-333-1002'
 $taskName = 'XProxy Logon ' + $expectedSid
 $exe = 'C:\Program Files\XProxy\startup\XProxy.exe'
-$portableExe = 'C:\Program Files\XProxyStartup\startup\XProxy.exe'
-$installedExe = 'C:\Program Files\XProxyApp\XProxy.exe'
+$portableExe = 'C:\Program Files\XProxy\Portable\startup\XProxy.exe'
+$installedExe = 'C:\Program Files\XProxy\App\XProxy.exe'
 function NewFixtureTask([string]$command, [string]$arguments, [string]$principal, [string]$trigger) {
     $xml = @"
 <Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -40,6 +40,8 @@ func TestStartupMigrationUsesThreeExactOwnedTaskActions(t *testing.T) {
 		name, input, want string
 	}{
 		{"missing-task", "$task = $null", "none"},
+		{"previous-portable", `$task = NewFixtureTask 'C:\Program Files\XProxyStartup\startup\XProxy.exe' '--startup' $expectedSid $expectedSid`, "legacy"},
+		{"previous-installed", `$task = NewFixtureTask 'C:\Program Files\XProxyApp\XProxy.exe' '--startup' $expectedSid $expectedSid`, "legacy"},
 		{"stock-legacy-action", "$task = NewFixtureTask $exe '--startup' $expectedSid $expectedSid", "legacy"},
 		{"stock-portable-action", "$task = NewFixtureTask $portableExe '--startup' $expectedSid $expectedSid", "portable"},
 		{"stock-installed-action", "$task = NewFixtureTask $installedExe '--startup' $expectedSid $expectedSid", "installed"},
@@ -181,6 +183,7 @@ func TestStartupMigrationSchedulerMutationIsBounded(t *testing.T) {
 		{"untrusted-installed-to-portable-refused", "$script:fixtureCurrent = NewMigratingFixtureTask $installedExe; $script:fixtureCurrent.SDDL += '(A;;FW;;;AU)'", "refused:task-security:false:0:0"},
 		{"new-installed-create-disabled-first", "$requestedStartupAction = 'installed'; $script:fixtureCurrent = $null", "installed:true:0:1"},
 		{"new-installed-dacl-modified-stays-disabled", "$requestedStartupAction = 'installed'; $script:fixtureCurrent = $null; $script:fixtureMode = 'new-dacl-modified'", "refused:task-security:false:0:1"},
+		{"setup-enabled-legacy", "$migrateSetup043 = $true; $requestedStartupAction = 'installed'; $script:fixtureCurrent.Enabled = $true", "installed:true:1:0"},
 		{"disabled-legacy-to-installed", "$requestedStartupAction = 'installed'", "installed:true:1:0"},
 		{"disabled-portable-to-installed", "$requestedStartupAction = 'installed'; $script:fixtureCurrent = NewMigratingFixtureTask $portableExe", "installed:true:1:0"},
 		{"enabled-legacy-not-migrated-implicitly", "$requestedStartupAction = 'installed'; $script:fixtureCurrent.Enabled = $true", "refused:legacy-enabled:true:0:0"},

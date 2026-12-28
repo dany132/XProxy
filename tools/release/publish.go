@@ -311,7 +311,7 @@ func signedReleasePlan(source, dist, commit, notes string, pub ed25519.PublicKey
 		return plan, errors.New("release executable is missing the expected repository, public update key or version")
 	}
 	plan = releasePlan{
-		tag: "v" + m.Version, commit: commit, title: "XProxy " + m.Version + " · Windows x64",
+		tag: "v" + m.Version, commit: commit, title: "XProxy " + m.Version,
 		preview: strings.Contains(m.Version, "-preview."),
 	}
 	appendFile := func(name string, data []byte) {

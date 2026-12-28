@@ -21,7 +21,7 @@ import (
 // From 0.7.34 the sole public application asset is the portable GUI executable.
 // GitHub provides its SHA-256 digest; no release signing key, separate manifest,
 // Setup bundle or cleanup BAT is involved.
-func releaseGitHubPortable(version string) bool { return releaseAtLeast(version, 34) }
+func releaseGitHubPortable(version string) bool { return releaseAtLeast(version, 34) && !releaseAtLeast(version, 43) }
 
 var portableBuildDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
@@ -192,7 +192,7 @@ func portableReleasePlan(source, dist, commit, notes, expectedSHA string) (relea
 		return plan, errors.New("portable executable SHA-256 differs from the audited build")
 	}
 	plan = releasePlan{
-		tag: "v" + version, commit: commit, title: "XProxy " + version + " · Windows x64",
+		tag: "v" + version, commit: commit, title: "XProxy " + version,
 		preview: strings.Contains(version, "-preview."),
 		files:   []releaseFile{{name: name, data: data, digest: "sha256:" + digest}},
 	}

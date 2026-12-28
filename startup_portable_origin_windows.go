@@ -22,7 +22,7 @@ const startupPortableReceiptLeaf = "portable-origin.dpapi"
 const startupPortableReceiptLimit = 64 << 10
 
 func protectedStartupCopy(base string) string {
-	return filepath.Join(filepath.Dir(base), "XProxyStartup", "startup", "XProxy.exe")
+	return filepath.Join(filepath.Dir(base), "Portable", "startup", "XProxy.exe")
 }
 
 func isStartupScheduledCopy(base, source string) bool {

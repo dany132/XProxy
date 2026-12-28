@@ -175,7 +175,7 @@ func TestAppUpdateNativeRestartWaitAndFailureModes(t *testing.T) {
 
 func TestAppUpdateScheduledCopyUsesKnownParent(t *testing.T) {
 	pf := filepath.Join(t.TempDir(), "Program Files")
-	base := filepath.Join(pf, appUpdateInstalledDir)
+	base := filepath.Join(pf, "XProxy", appUpdateInstalledDir)
 	want := filepath.Join(pf, "XProxy", "startup", "XProxy.exe")
 	if got := appUpdateScheduledCopy(base); got != want {
 		t.Fatalf("unexpected scheduled source %q, wanted %q", got, want)
@@ -530,7 +530,7 @@ func TestAppUpdateLegacyStartupRequiresIdenticalProtectedSignedBytes(t *testing.
 	for _, name := range []string{"confirmed", "stale-same-length", "missing-proof", "wrong-version", "untrusted-source", "untrusted-target", "hard-linked-target"} {
 		t.Run(name, func(t *testing.T) {
 			source := appLegacyStartupTestPath(t)
-			base := filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(source))), appUpdateInstalledDir)
+			base := filepath.Join(filepath.Dir(filepath.Dir(source)), appUpdateInstalledDir)
 			target := filepath.Join(base, appUpdateInstalledName)
 			if err := os.Mkdir(base, 0700); err != nil {
 				t.Fatal(err)

@@ -69,9 +69,9 @@ var errRuntimeWorkspaceUnsafe = errors.New("Защита рабочей папк
 
 func bindGUIRuntimeWorkspace() func() {
 	w := &runtimeWorkspace{}
-	if base, err := appUpdateBasePath(); err == nil {
+	if base, err := defaultBase043(); err == nil {
 		w.base = base
-		w.root = filepath.Join(filepath.Dir(base), "XProxy")
+		w.root = filepath.Join(filepath.Dir(base))
 	}
 	guiRuntimeWorkspace = w
 	return func() {
@@ -89,7 +89,7 @@ func runtimeProgramFiles() string {
 		if w.base == "" {
 			return ""
 		}
-		return filepath.Dir(w.base)
+		return filepath.Dir(filepath.Dir(w.base))
 	}
 	return os.Getenv("ProgramFiles")
 }
@@ -169,25 +169,25 @@ func checkRuntimeWorkspace(create bool) (bool, error) {
 	if w.release != nil {
 		return true, nil
 	}
-	if w.base == "" || w.root != filepath.Join(filepath.Dir(w.base), "XProxy") {
+	if w.base == "" || w.root != filepath.Dir(w.base) {
 		return false, errRuntimeWorkspaceUnsafe
 	}
 	if _, err := os.Lstat(w.root); os.IsNotExist(err) && !create {
 		// A missing root is harmless for GUI and settings; no journal has
 		// been trusted or modified. Return an error for an untrusted parent.
-		unlock, err := holdProtectedStartupParents(w.base)
+		unlock, err := holdProtectedStartupParents(w.root)
 		if err != nil {
 			return false, errRuntimeWorkspaceUnsafe
 		}
 		unlock()
 		return false, nil
 	}
-	parentUnlock, err := profileOpenDirectoryChain(filepath.Dir(w.base))
+	parentUnlock, err := profileOpenDirectoryChain(filepath.Dir(w.root))
 	if err != nil {
 		return false, errRuntimeWorkspaceUnsafe
 	}
 	defer parentUnlock()
-	parentTrust, err := holdProtectedStartupParents(w.base)
+	parentTrust, err := holdProtectedStartupParents(w.root)
 	if err != nil {
 		return false, errRuntimeWorkspaceUnsafe
 	}
@@ -462,12 +462,12 @@ func repairRuntimeWorkspaceWithConsent(approve func() bool) error {
 	if w == nil || w.root == "" {
 		return errRuntimeWorkspaceUnsafe
 	}
-	parentUnlock, err := profileOpenDirectoryChain(filepath.Dir(w.base))
+	parentUnlock, err := profileOpenDirectoryChain(filepath.Dir(w.root))
 	if err != nil {
 		return errRuntimeWorkspaceUnsafe
 	}
 	defer parentUnlock()
-	parentTrust, err := holdProtectedStartupParents(w.base)
+	parentTrust, err := holdProtectedStartupParents(w.root)
 	if err != nil {
 		return errRuntimeWorkspaceUnsafe
 	}

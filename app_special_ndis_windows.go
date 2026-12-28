@@ -322,7 +322,7 @@ func appSpecialNDISTrustedStage() (string, error) {
 	if !admin() {
 		return "", errors.New("Специальное удаление драйвера требует подтверждённых прав администратора")
 	}
-	base, err := appUpdateBasePath()
+	base, err := defaultBase043()
 	if err != nil {
 		return "", err
 	}
@@ -451,11 +451,11 @@ func appSpecialNDISObserve(ctx context.Context) (ob appSpecialNDISObservation, e
 	if err != nil {
 		return ob, err
 	}
-	base, err := appUpdateBasePath()
+	base, err := defaultBase043()
 	if err != nil {
 		return ob, err
 	}
-	root := filepath.Join(filepath.Dir(base), "XProxy")
+	root := filepath.Join(filepath.Dir(base))
 	ob.recoveryPending = hasBrowserProxyJournal()
 	for _, p := range []string{filepath.Join(root, "session.json"), filterUpdateJournalPath(root), externalFilterJournal(root)} {
 		if _, e := os.Lstat(p); !os.IsNotExist(e) {

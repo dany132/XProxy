@@ -19,11 +19,11 @@ const filterUpdatePrivateSD = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 func managedFilterRoot() (string, error) {
 	// appUpdateBasePath derives real Program Files x64 from the operating
 	// system and rejects network drives and any reparse-point ancestor.
-	base, err := appUpdateBasePath()
+	base, err := defaultBase043()
 	if err != nil {
 		return "", err
 	}
-	root := filepath.Join(filepath.Dir(base), "XProxy")
+	root := filepath.Join(filepath.Dir(base))
 	if !strings.EqualFold(filepath.Clean(protectedDir()), root) || !nonReparse(root, true) {
 		return "", fmt.Errorf("не подтверждена защищённая папка XProxy для обновления ProxiFyre")
 	}

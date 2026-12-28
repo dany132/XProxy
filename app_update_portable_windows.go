@@ -21,7 +21,7 @@ const (
 	appUpdateReplaceMode               = "replace"
 	appUpdatePortableMode              = "portable"
 	appUpdateLegacyInstallMode         = "install"
-	appUpdatePortableDir               = "XProxyPortableDownloads"
+	appUpdatePortableDir               = "Updates"
 	appUpdatePortablePartial           = "payload.download"
 	appUpdatePortableContextDigestLeaf = "origin-context.sha256"
 	// Set the administrator group as owner as well as protecting the DACL.

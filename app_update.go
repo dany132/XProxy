@@ -100,7 +100,7 @@ type appRelease struct {
 // release readers and migration fixtures.
 func appReleaseIsGitHubPortable(version string) bool {
 	v, ok := parseAppReleaseVersion(version)
-	return ok && slices.Compare(v[:3], []int{0, 7, 34}) >= 0
+	return ok && slices.Compare(v[:3], []int{0, 7, 34}) >= 0 && slices.Compare(v[:3], []int{0, 7, 43}) < 0
 }
 
 func appUpdateRequiresSetup(version string) bool {

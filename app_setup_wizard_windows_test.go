@@ -21,7 +21,7 @@ func TestAppSetupWizardSingleExplicitCommit(t *testing.T) {
 			t.Fatalf("command %d committed without Install: %v", id, got)
 		}
 	}
-	if n.page != appSetupWizardWelcome || n.command(appSetupWizardCommit) != appSetupWizardRun || n.page != appSetupWizardInstalling {
+	if n.page != appSetupWizardWelcome || n.command(appSetupWizardCommit) != appSetupWizardNavigate || n.page != appSetupWizardDirectory || n.command(appSetupWizardCommit) != appSetupWizardRun || n.page != appSetupWizardInstalling {
 		t.Fatal("Install did not start exactly one transaction")
 	}
 	for _, id := range []int{appSetupWizardCommit, appSetupWizardCancel, appSetupWizardShortcut, appSetupWizardFinish} {
@@ -80,7 +80,7 @@ func TestAppSetupWizardShowsActualStagesNotPercent(t *testing.T) {
 	}
 }
 
-func TestAppSetupWizardShellDPIAndModernPalette(t *testing.T) {
+func TestAppSetupWizardClassicShellDPI(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	for _, tc := range []struct{ width, height, dpi int }{
@@ -101,10 +101,10 @@ func TestAppSetupWizardShellDPIAndModernPalette(t *testing.T) {
 				x, y int
 				want uintptr
 			}{
-				{g.x(30), g.y(140), c.page},
-				{g.x(54), g.y(52), c.accent},
-				{g.x(54), g.y(35), c.badge},
-				{g.x(282), g.y(155), c.page},
+				{g.x(30), g.y(140), c.footer},
+				{g.x(54), g.y(52), c.page},
+				{g.x(54), g.y(35), c.page},
+				{g.x(282), g.y(155), c.footer},
 				{g.x(220), footer, c.line},
 				{g.x(220), footer + 12, c.footer},
 			} {
@@ -117,12 +117,12 @@ func TestAppSetupWizardShellDPIAndModernPalette(t *testing.T) {
 	}
 }
 
-func TestAppSetupWizardNativeSingleScreenAndDesktopOptOut(t *testing.T) {
+func TestAppSetupWizardFourPagesAndDesktopOptOut(t *testing.T) {
 	for _, checked := range []bool{true, false} {
 		t.Run(fmt.Sprintf("desktop-%t", checked), func(t *testing.T) {
 			runtime.LockOSThread()
 			defer runtime.UnlockOSThread()
-			info := appSetupWizardInfo{Version: "0.7.32", Destination: t.TempDir(), StartMenuAvailable: true}
+			info := appSetupWizardInfo{Version: appVersion, Destination: `C:\Program Files\XProxy\App`, StartMenuAvailable: true}
 			options := make(chan appSetupWizardOptions, 2)
 			permitFinish := make(chan struct{})
 			w, err := newAppSetupWizard(info, func(o appSetupWizardOptions, stage func(appSetupWizardStage)) (appSetupWizardResult, error) {
@@ -151,13 +151,13 @@ func TestAppSetupWizardNativeSingleScreenAndDesktopOptOut(t *testing.T) {
 			}
 			enabled := func(id int) bool { return call("IsWindowEnabled", w.controls[id]) != 0 }
 			checkbox := w.controls[appSetupWizardShortcut]
-			if !visible(appSetupWizardCommit) || !visible(appSetupWizardCancel) || !visible(appSetupWizardShortcut) ||
-				visible(appSetupWizardFinish) || w.defaultID != 0 || w.options.DesktopShortcut ||
-				textOf(w.controls[appSetupWizardHeading]) != "Установка XProxy" ||
-				textOf(w.controls[appSetupWizardVersion]) != "Версия 0.7.32" ||
+			if !visible(appSetupWizardCommit) || !visible(appSetupWizardCancel) || visible(appSetupWizardShortcut) ||
+				visible(appSetupWizardFinish) || w.defaultID != appSetupWizardCommit || w.options.DesktopShortcut ||
+				textOf(w.controls[appSetupWizardHeading]) != "Добро пожаловать в мастер установки XProxy" || visible(appSetupWizardLaunch) || call("SendMessageW", w.controls[appSetupWizardLaunch], 0x00F0, 0, 0) != 1 ||
+				textOf(w.controls[appSetupWizardVersion]) != "Версия "+appVersion ||
 				textOf(checkbox) != "Создать ярлык на рабочем столе" ||
 				call("SendMessageW", checkbox, 0x00F0, 0, 0) != 1 {
-				t.Fatal("welcome needs one checked optional shortcut and two actions; backend intent still false")
+				t.Fatal("welcome must hide both finish options")
 			}
 			for id := range w.controls {
 				if visible(id) && strings.Contains(textOf(w.controls[id]), info.Destination) {
@@ -178,10 +178,19 @@ func TestAppSetupWizardNativeSingleScreenAndDesktopOptOut(t *testing.T) {
 			}
 			initialCommit := controlClientRect(w.hwnd, w.controls[appSetupWizardCommit])
 			w.perform(appSetupWizardCommit)
+			if textOf(w.controls[appSetupWizardPath]) != filepath.Dir(info.Destination) || !visible(appSetupWizardBrowse) || !visible(appSetupWizardPath) || visible(appSetupWizardShortcut) || visible(appSetupWizardLaunch) {
+				t.Fatal("directory page")
+			}
+			if preview := os.Getenv("XPROXY_SETUP_UI_TEST_RENDER_DIR"); preview != "" && checked {
+				renderAppSetupWizardFixture(t, w, filepath.Join(preview, "directory.png"))
+			}
+			w.perform(appSetupWizardBack)
+			w.perform(appSetupWizardCommit)
+			w.perform(appSetupWizardCommit)
 			w.perform(appSetupWizardCommit)
 			select {
 			case got := <-options:
-				if got.DesktopShortcut != checked || !got.StartMenuShortcut {
+				if got.DesktopShortcut || got.Destination != info.Destination || !got.StartMenuShortcut {
 					t.Fatalf("installation received wrong options: %+v", got)
 				}
 			case <-time.After(5 * time.Second):
@@ -204,7 +213,7 @@ func TestAppSetupWizardNativeSingleScreenAndDesktopOptOut(t *testing.T) {
 			if w.nav.page != appSetupWizardDone || w.defaultID != appSetupWizardFinish || !visible(appSetupWizardFinish) ||
 				textOf(w.controls[appSetupWizardFinish]) != "Готово" || visible(appSetupWizardCancel) ||
 				textOf(w.controls[appSetupWizardHeading]) != "XProxy установлен" ||
-				initialCommit.right > finish.left {
+				!visible(appSetupWizardShortcut) || !visible(appSetupWizardLaunch) || initialCommit.right > finish.left {
 				t.Fatal("finish needs a separate close-only action")
 			}
 			if preview := os.Getenv("XPROXY_SETUP_UI_TEST_RENDER_DIR"); preview != "" && checked {
@@ -226,7 +235,7 @@ func renderAppSetupWizardFixture(t *testing.T, w *appSetupWizard, path string) {
 	s := makeTestSurface(t, int(client.right), int(client.bottom))
 	defer s.close()
 	drawAppSetupWizardShell(s.dc, client, mainWindowDPI(w.hwnd))
-	for _, id := range []int{appSetupWizardVersion, appSetupWizardHeading, appSetupWizardBody, appSetupWizardShortcut,
+	for _, id := range []int{appSetupWizardVersion, appSetupWizardHeading, appSetupWizardBody, appSetupWizardBrowse, appSetupWizardBack, appSetupWizardPath, appSetupWizardLaunch, appSetupWizardShortcut,
 		appSetupWizardStageText, appSetupWizardProgress, appSetupWizardDetails, appSetupWizardCommit, appSetupWizardCancel, appSetupWizardFinish} {
 		h := w.controls[id]
 		if call("GetWindowLongW", h, ^uintptr(15))&0x10000000 == 0 {
@@ -245,7 +254,9 @@ func renderAppSetupWizardFixture(t *testing.T, w *appSetupWizard, path string) {
 			if call("IsWindowEnabled", h) == 0 {
 				d.state = 0x0004
 			}
-			w.drawButton(&d)
+			call("SendMessageW", h, 0x0317, s.dc, 0x06)
+		case appSetupWizardPath:
+			call("SendMessageW", h, 0xF, s.dc, 0)
 		case appSetupWizardProgress:
 			old := w.activityFrame
 			w.activityFrame = 20
@@ -264,7 +275,7 @@ func renderAppSetupWizardFixture(t *testing.T, w *appSetupWizard, path string) {
 func TestAppSetupWizardTypographyFitsDPI(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	w, err := newAppSetupWizard(appSetupWizardInfo{Version: "0.7.32", Destination: t.TempDir()}, nil)
+	w, err := newAppSetupWizard(appSetupWizardInfo{Version: appVersion, Destination: t.TempDir()}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +284,7 @@ func TestAppSetupWizardTypographyFitsDPI(t *testing.T) {
 	defer s.close()
 	for _, dpi := range []int{96, 144, 192} {
 		scale := dpi * 1000 / 96
-		for _, page := range []appSetupWizardPage{appSetupWizardWelcome, appSetupWizardInstalling, appSetupWizardDone, appSetupWizardFailed} {
+		for _, page := range []appSetupWizardPage{appSetupWizardWelcome, appSetupWizardDirectory, appSetupWizardInstalling, appSetupWizardDone, appSetupWizardFailed} {
 			w.nav.page = page
 			w.stageLabel = appSetupWizardStageTitle(appSetupStageVerify)
 			w.render()
@@ -281,8 +292,8 @@ func TestAppSetupWizardTypographyFitsDPI(t *testing.T) {
 			for _, m := range []struct{ id, font, width, height int }{
 				{appSetupWizardHeading, 1, 419, 43},
 				{appSetupWizardVersion, 2, 418, 23},
-				{appSetupWizardBody, 0, 480, 58},
-				{appSetupWizardShortcut, 0, 450, 32},
+				{appSetupWizardBody, 0, 462, 110},
+				{appSetupWizardShortcut, 0, 450, 32}, {appSetupWizardLaunch, 0, 450, 32},
 				{appSetupWizardStageText, 0, 480, 23},
 				{appSetupWizardCommit, 0, 112, 34},
 				{appSetupWizardCancel, 0, 112, 34},
@@ -327,5 +338,46 @@ func TestAppSetupWizardFinishUsesOnlyVerifiedShortcut(t *testing.T) {
 	}
 	if got := appSetupWizardSuccessText(appSetupWizardResult{Executable: path}); !strings.Contains(got, dir) || !strings.Contains(got, "XProxy.exe") {
 		t.Fatalf("no shortcut and no direct-path instruction: %s", got)
+	}
+}
+
+func TestUnified043Migration(t *testing.T) {
+	for _, extra := range []bool{false, true} {
+		pf := t.TempDir()
+		stage := filepath.Join(pf, "XProxyPortableDownloads", "stage-"+strings.Repeat("a", 32))
+		startup := filepath.Join(pf, "XProxyStartup", "startup")
+		for _, d := range []string{stage, startup, filepath.Join(pf, "XProxyApp"), filepath.Join(pf, "XProxy", "App")} {
+			if err := os.MkdirAll(d, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		keep := filepath.Join(pf, "profiles.dpapi")
+		for _, path := range []string{keep, filepath.Join(stage, "XProxy.exe"), filepath.Join(startup, "XProxy.exe"), filepath.Join(startup, startupPortableReceiptLeaf)} {
+			if err := os.WriteFile(path, []byte("sample"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if extra {
+			if err := os.WriteFile(filepath.Join(startup, "foreign"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := retireFolders043(pf, func(p string, _ bool) error {
+			if !nonReparse(p, true) {
+				return errRuntimeWorkspaceUnsafe
+			}
+			return nil
+		})
+		if (err != nil) != extra {
+			t.Fatal(err)
+		}
+		for _, d := range []string{"XProxyApp", "XProxyPortableDownloads", "XProxyStartup"} {
+			if _, e := os.Lstat(filepath.Join(pf, d)); os.IsNotExist(e) == (extra && d == "XProxyStartup") {
+				t.Fatal(d, e)
+			}
+		}
+		if b, e := os.ReadFile(keep); e != nil || string(b) != "sample" {
+			t.Fatal("changed settings")
+		}
 	}
 }

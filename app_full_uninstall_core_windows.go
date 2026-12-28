@@ -150,7 +150,7 @@ func appFullUninstallCoreExecute(p appFullUninstallCorePlanState) error {
 
 func appFullUninstallCorePathsNow(purgeProfiles bool) (appFullUninstallCorePaths, error) {
 	var out appFullUninstallCorePaths
-	base, err := appUpdateBasePath()
+	base, err := defaultBase043()
 	if err != nil {
 		return out, err
 	}
@@ -203,7 +203,7 @@ func appFullUninstallCorePathsNow(purgeProfiles bool) (appFullUninstallCorePaths
 			}
 		}
 	}
-	root := filepath.Join(filepath.Dir(base), "XProxy")
+	root := filepath.Join(filepath.Dir(base))
 	if !appFullUninstallCorePathValid(root) || !strings.EqualFold(root, protectedDir()) {
 		return out, errors.New("Не подтверждены штатные системная и локальная папки XProxy")
 	}

@@ -300,7 +300,7 @@ func TestAppUpdateGitHubPortableStageRechecksOfficialTagBeforeAnyWrite(t *testin
 	payload := appUpdateSetupFixturePE(t, 84)
 	// Intentionally list the next release but not the previous tag; the
 	// production stage must make only the exact *incoming* tag request.
-	const version = "1.0.0"
+	const version = "0.7.42"
 	official := appTestGitHubPortableRelease(trust, version, payload)
 	exact := "https://api.github.com/repos/" + trust.repo + "/releases/tags/v" + version
 	m, err := appGitHubPortableManifest(trust, official, version)
@@ -325,7 +325,7 @@ func TestAppUpdateGitHubPortableStageRechecksOfficialTagBeforeAnyWrite(t *testin
 		return err
 	}
 	r := appRelease{appReleaseManifest: forged, tag: "v" + version, manifest: appTestGitHubPortableJSON(t, forged)}
-	if stage, err := appUpdatePrepareGitHubPortableWith(context.Background(), c, base, trust, r, write, testPortableUpdateStorage, hold); err == nil || stage != "" || holds != 0 || writes != 0 {
+	if stage, err := preparePortableFromVersion(context.Background(), c, base, trust, r, write, testPortableUpdateStorage, hold, "0.7.41"); err == nil || stage != "" || holds != 0 || writes != 0 {
 		t.Fatal("forged incoming manifest reached protected storage")
 	}
 	if len(requests) != 1 || requests[0] != exact {
@@ -335,7 +335,7 @@ func TestAppUpdateGitHubPortableStageRechecksOfficialTagBeforeAnyWrite(t *testin
 		t.Fatalf("forged metadata created a cache: %v", err)
 	}
 	r = appRelease{appReleaseManifest: m, tag: "v" + version, manifest: appTestGitHubPortableJSON(t, m)}
-	stage, err := appUpdatePrepareGitHubPortableWith(context.Background(), c, base, trust, r, write, testPortableUpdateStorage, hold)
+	stage, err := preparePortableFromVersion(context.Background(), c, base, trust, r, write, testPortableUpdateStorage, hold, "0.7.41")
 	if err != nil || stage == "" || holds != 1 || writes != 1 {
 		t.Fatalf("official stage not created: %v %d %d", err, holds, writes)
 	}
@@ -355,7 +355,7 @@ func TestAppUpdateGitHubPortableStageRejectsPreviewAndReportsRateLimit(t *testin
 	})}
 	hold := func(string) (func(), error) { t.Fatal("bad metadata reached protected storage"); return nil, nil }
 	write := func(*os.File, appReleaseManifest) error { t.Fatal("bad metadata reached download"); return nil }
-	for _, version := range []string{"1.0.0-preview.1", "1.0.0"} {
+	for _, version := range []string{"0.7.42-preview.1", "0.7.42"} {
 		official := appTestGitHubPortableRelease(trust, version, payload)
 		m, err := appGitHubPortableManifest(trust, official, version)
 		if err != nil {
@@ -366,10 +366,10 @@ func TestAppUpdateGitHubPortableStageRejectsPreviewAndReportsRateLimit(t *testin
 		if err == nil || stage != "" {
 			t.Fatal("bad release accepted")
 		}
-		if version == "1.0.0-preview.1" && requests != 0 {
+		if version == "0.7.42-preview.1" && requests != 0 {
 			t.Fatal("stable app requested preview")
 		}
-		if version == "1.0.0" && (!errors.Is(err, errAppUpdateRateLimited) || requests != 1) {
+		if version == "0.7.42" && (!errors.Is(err, errAppUpdateRateLimited) || requests != 1) {
 			t.Fatalf("rate-limit lost: %v requests=%d", err, requests)
 		}
 	}

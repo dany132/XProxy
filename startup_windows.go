@@ -105,8 +105,10 @@ if ($identity.User.Value -cne $expectedSid) { throw 'Identity check failed.' }
 $taskName = 'XProxy Logon ' + $expectedSid
 $stage = 'query'
 $exe = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxy\startup\XProxy.exe'
-$portableExe = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxyStartup\startup\XProxy.exe'
-$installedExe = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxyApp\XProxy.exe'
+$portableExe = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxy\Portable\startup\XProxy.exe'
+$installedExe = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxy\App\XProxy.exe'
+$xpRegistered = [Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\Software\Microsoft\Windows\CurrentVersion\Uninstall\XProxy.{F89A7C80-F3A1-4CC3-B99A-3B6D64D3C42B}','InstallLocation','')
+if ($xpRegistered -and [IO.Path]::GetFileName($xpRegistered) -ieq 'App') { $installedExe = Join-Path $xpRegistered 'XProxy.exe' }
 $scheduler = New-Object -ComObject 'Schedule.Service'
 $scheduler.Connect()
 $root = $scheduler.GetFolder('\')
@@ -197,7 +199,9 @@ function ConfirmTask($candidate) {
     }
     $script:startupReason = 'action-path'
     $command = TaskText $action 'Command'
-    if ([string]::Equals($command, $exe, [StringComparison]::OrdinalIgnoreCase)) {
+    if ($command -iin @((Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxyStartup\startup\XProxy.exe'), (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'XProxyApp\XProxy.exe'))) {
+        $script:startupActionKind = 'legacy'
+    } elseif ([string]::Equals($command, $exe, [StringComparison]::OrdinalIgnoreCase)) {
         $script:startupActionKind = 'legacy'
     } elseif ($portableExe -and [string]::Equals($command, $portableExe, [StringComparison]::OrdinalIgnoreCase)) {
         $script:startupActionKind = 'portable'
@@ -387,6 +391,18 @@ function RegisterDisabledProtectedStartupTask {
 }
 
 $stage = 'register'
+if ((Get-Variable -Name migrateSetup043 -ValueOnly -ErrorAction SilentlyContinue) -and $requestedStartupAction -ceq 'installed') {
+    if (!$task -or !$task.Enabled -or $task.GetInstances(0).Count -ne 0) { throw 'Startup changed during setup.' }
+    if ($script:startupActionKind -cne 'installed') {
+        if (!(ProtectedLegacyTaskObject $task) -or !(ProtectedStartupTaskNamespace ([string] $root.GetSecurityDescriptor(5)))) { throw 'Untrusted startup task.' }
+        $priorScope = $script:startupTaskScope
+        $priorKind = $script:startupActionKind
+        $task.Enabled = $false
+        $task = ReadExactTask
+        ConfirmTask $task
+        if (!$task -or $task.Enabled -or $script:startupTaskScope -cne $priorScope -or $script:startupActionKind -cne $priorKind) { throw 'Task changed during setup.' }
+    }
+}
 if ($task) {
     if ($script:startupActionKind -ceq $requestedStartupAction) {
         if ($requestedStartupAction -cin @('installed','portable') -and
@@ -421,6 +437,9 @@ if (!$task -or !$task.Enabled -or $script:startupActionKind -cne $requestedStart
 `
 
 func runStartupTask(sid string, op startupOperation) (bool, error) {
+	return runStartupFrom043(sid, op, ownExe)
+}
+func runStartupFrom043(sid string, op startupOperation, source string) (bool, error) {
 	if len(sid) > 184 || !startupSIDPattern.MatchString(sid) {
 		return false, errStartupIdentityUnknown
 	}
@@ -432,7 +451,7 @@ func runStartupTask(sid string, op startupOperation) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		requested := startupRequestedAction(base)
+		requested := startupRequestedActionFor(base, source)
 		if requested == "portable" {
 			unlock, err := holdProtectedStartupParents(base)
 			if err != nil {
@@ -447,13 +466,16 @@ func runStartupTask(sid string, op startupOperation) (bool, error) {
 			}
 			defer unlockCopy()
 		} else if requested == "installed" {
-			unlock, err := holdConfirmedInstalledStartupExecutable(base, ownExe)
+			unlock, err := holdConfirmedInstalledStartupExecutable(base, source)
 			if err != nil {
 				return false, err
 			}
 			defer unlock()
 		}
 		mutation = "$requestedStartupAction = '" + requested + "'\n" + startupPSEnable
+		if appSetupDistribution == "1" && requested == "installed" {
+			mutation = "$migrateSetup043 = $true\n" + mutation
+		}
 	case startupDisable:
 		mutation = startupPSDisable
 	default:
@@ -592,6 +614,13 @@ func startupPaths() (base, target string, err error) {
 		return "", "", errors.New("Не удалось проверить системный каталог Program Files для автозапуска")
 	}
 	target = appUpdateScheduledCopy(base)
+	standard, e := defaultBase043()
+	if e != nil {
+		return "", "", e
+	}
+	if !strings.EqualFold(base, standard) {
+		target = appUpdateScheduledCopy(standard)
+	}
 	if !strings.EqualFold(filepath.Clean(protectedDir()), filepath.Dir(filepath.Dir(target))) {
 		return "", "", errors.New("Путь к защищённому каталогу XProxy не совпадает с системным каталогом Program Files")
 	}
@@ -756,8 +785,9 @@ func refreshStartupExecutableFor(kind, requested string, copyExe func(string) er
 }
 
 func copyStartupExecutableFor(base, kind string) error {
+	source := ownExe
 	if kind == "installed" {
-		unlock, err := holdConfirmedInstalledStartupExecutable(base, ownExe)
+		unlock, err := holdConfirmedInstalledStartupExecutable(base, source)
 		if err != nil {
 			return err
 		}
