@@ -690,7 +690,7 @@ func handle(id int) {
 	case idStart:
 		if err := requireRuntimeWorkspace(); err != nil {
 			err = repairRuntimeWorkspaceWithConsent(func() bool {
-				return confirm("Обнаружена штатная рабочая папка старого XProxy. Чтобы подключиться, потребуется убрать её прежнее разрешение полного доступа для текущей учётной записи. Права SYSTEM и «Администраторов» сохранятся. Файлы и профили не удаляются. Продолжить?")
+				return confirm("Обнаружена штатная рабочая папка старого XProxy. Чтобы подключиться, потребуется убрать её прежнее разрешение полного доступа для текущей учётной записи. Прежний выбор Xray будет сохранён отдельно, запуск продолжится на проверенной базовой версии. Права SYSTEM и «Администраторов» сохранятся. Файлы и профили не удаляются. Продолжить?")
 			})
 			if err != nil {
 				if !errors.Is(err, errRuntimeWorkspaceRepairCancelled) {
@@ -1371,10 +1371,13 @@ func main() {
 	var workspaceReady bool
 	var workspaceErr error
 	if !settingsCheckpointBlocked {
+		if updateReady == 0 {
+			browserRestoreError = restoreBrowserProxy()
+		}
 		workspaceReady, workspaceErr = checkRuntimeWorkspace(false)
 		if workspaceErr != nil && !locked && !startup && updateReady == 0 {
 			workspaceErr = repairRuntimeWorkspaceWithConsent(func() bool {
-				return confirm("Найдена рабочая папка прежней версии XProxy. Для подготовки компонентов нужно убрать старое прямое разрешение полного доступа для текущей учётной записи. Права SYSTEM и администраторов сохранятся. Продолжить?")
+				return confirm("Найдена рабочая папка прежней версии XProxy. Для подготовки компонентов нужно убрать старое прямое разрешение полного доступа для текущей учётной записи. Прежний выбор Xray будет сохранён отдельно, запуск продолжится на проверенной базовой версии. Права SYSTEM и администраторов сохранятся. Продолжить?")
 			})
 			if workspaceErr == nil {
 				workspaceReady, workspaceErr = checkRuntimeWorkspace(false)
@@ -1388,7 +1391,7 @@ func main() {
 			journalLine(workspaceErr.Error(), true)
 		}
 		if updateReady == 0 {
-			browserRestoreError = restoreBrowserProxy()
+
 			if locked || workspaceErr != nil || (browserRestoreError != nil && !hasJournal() && !anyFilterComponentUpdatePending()) {
 				startStartupUpdateChecks()
 			}

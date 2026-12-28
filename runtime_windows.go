@@ -246,23 +246,61 @@ func runtimeNetworkProcessPresent() (bool, error) {
 func runtimeLegacyRepairIdle(w *runtimeWorkspace, sid string) error {
 	actual, err := startupUser()
 	if err != nil || actual != sid {
-		return errRuntimeWorkspaceRepairPending
+		return errors.New("Восстановление XProxy: запустите программу из исходной учётной записи Windows.")
 	}
 	status := appFullUninstallCoreReadStartup(sid)
-	if status.unknown || status.other {
-		return errRuntimeWorkspaceRepairPending
+	if status.unknown {
+		return errors.New("Не удалось прочитать задания автозапуска XProxy. Проверьте доступность Планировщика заданий Windows.")
 	}
-	if err := appFullUninstallCoreBlockJournal(filepath.Join(localDir(), "browser-proxy-recovery.dpapi"),
-		filterUpdateJournalPath(w.root), externalFilterJournal(w.root),
-		filepath.Join(w.root, componentCoreSelection)); err != nil {
-		return errRuntimeWorkspaceRepairPending
+	if status.other {
+		return errors.New("Найден автозапуск XProxy другой учётной записи. Проверьте её сеанс перед восстановлением.")
+	}
+	for _, entry := range []struct{ path, label string }{
+		{filepath.Join(localDir(), "browser-proxy-recovery.dpapi"), "прокси Windows"},
+		{filterUpdateJournalPath(w.root), "обновления встроенного ProxiFyre"},
+		{externalFilterJournal(w.root), "обновления внешнего ProxiFyre"},
+	} {
+		if appFullUninstallCoreBlockJournal(entry.path) != nil {
+			return fmt.Errorf("Требуется восстановление %s. Проверьте журнал %s", entry.label, filepath.Base(entry.path))
+		}
 	}
 	s, present, err := inspectService(svcName)
-	if err != nil || present && s.State != "Stopped" {
-		return errRuntimeWorkspaceRepairPending
+	if err != nil {
+		return fmt.Errorf("Не удалось проверить службу ProxiFyre: %w", err)
 	}
-	if active, err := runtimeNetworkProcessPresent(); err != nil || active {
-		return errRuntimeWorkspaceRepairPending
+	if present && s.State != "Stopped" {
+		return fmt.Errorf("Служба ProxiFyre в состоянии %s. Завершите её сеанс перед восстановлением", s.State)
+	}
+	active, err := runtimeNetworkProcessPresent()
+	if err != nil {
+		return fmt.Errorf("Не удалось проверить процессы Xray и ProxiFyre: %w", err)
+	}
+	if active {
+		return errors.New("В Windows ещё работает xray.exe или ProxiFyre.exe. Завершите соединение в программе, которая его запустила.")
+	}
+	return nil
+}
+
+// An old writable selection cannot authorize elevated execution. Preserve
+// the descriptor and restart with the verified base package.
+func archiveLegacySelection(root, sid string) error {
+	path := filepath.Join(root, componentCoreSelection)
+	if _, err := os.Lstat(path); os.IsNotExist(err) {
+		return nil
+	}
+	if !nonReparse(path, false) || appLegacyCleanupCheckProfileOwner(path, false, sid) != nil {
+		return errors.New("Не подтверждены права на selected-xray-update.json. Файл сохранён.")
+	}
+	snap, err := readComponentCoreSelection(root)
+	if err != nil {
+		return err
+	}
+	if _, ok := appFullUninstallCoreSelectionShape(snap.body); !ok {
+		return errors.New("Файл выбора версии Xray повреждён. Исходный файл сохранён.")
+	}
+	dst := filepath.Join(root, "saved-xray-"+id()+".json")
+	if err := os.Rename(path, dst); err != nil {
+		return fmt.Errorf("Не удалось сохранить прежний выбор Xray: %w", err)
 	}
 	return nil
 }
@@ -489,6 +527,9 @@ func repairRuntimeWorkspaceWithConsent(approve func() bool) error {
 	if err := runtimeLegacyRepairIdle(w, sid); err != nil {
 		return err
 	}
+	if err := archiveLegacySelection(w.root, sid); err != nil {
+		return err
+	}
 	if err := tightenLegacyBootstrapACL(h, userSID); err != nil {
 		return errRuntimeWorkspaceUnsafe
 	}
@@ -496,6 +537,9 @@ func repairRuntimeWorkspaceWithConsent(approve func() bool) error {
 		return errors.New("Права рабочей папки исправлены, но проверка установленного Xray не завершилась. Запуск ядра остановлен; файлы не удалены")
 	}
 	if err := runtimeLegacyRepairIdle(w, sid); err != nil {
+		return err
+	}
+	if err := appFullUninstallCoreBlockJournal(filepath.Join(w.root, componentCoreSelection)); err != nil {
 		return err
 	}
 	if err := requireRuntimeWorkspace(); err != nil {

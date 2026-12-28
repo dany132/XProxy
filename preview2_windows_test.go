@@ -178,3 +178,20 @@ func TestPreview2Panel(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacySelectionArchive042(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, componentCoreSelection)
+	if err := archiveLegacySelection(root, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("malformed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if archiveLegacySelection(root, "") == nil {
+		t.Fatal("accepted unverified selection")
+	}
+	if b, e := os.ReadFile(path); e != nil || string(b) != "malformed" {
+		t.Fatal("modified original")
+	}
+}
